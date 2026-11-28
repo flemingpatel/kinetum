@@ -1099,11 +1099,12 @@ These counts do not guarantee a later acquisition's accepted prefix.
 
 `RuntimeTelemetry.packet_bindings` (field 20) is present when topology is
 selected. Its `rows` contain one binding per worker in compact index order.
-Each row identifies full-record or direct-native processing. Only a
-direct-native row carries `native_route`, with `rx_stream_id`, `tx_stream_id`
-and `storage_domain_id`. That graph has one worker, two stages (RX and TX),
-and no module contexts or boundaries. The binding is fixed for the runtime
-generation.
+Each worker's `inputs` follow compiled RX stream order. Each input reports
+`rx_stream_id` and its generation-fixed representation, one of `FULL_RECORD`,
+`DIRECT_NATIVE` or `MAPPED_NATIVE_VIEW` under the `WORKER_PACKET_REPRESENTATION_`
+prefix. Both local representations include `local_egress` with the bound
+`tx_stream_id` and original `storage_domain_id`. Workers without RX have an
+empty input list.
 
 `PortStats` carries `logical_port_id`, `logical_name`,
 `io_driver_instance_id`, `driver_port_id`, `observation_state`, and the

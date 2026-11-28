@@ -306,8 +306,8 @@ Driver queue arrays preserve compiled order: the kth RX table corresponds to
 the kth RX row in the ascending stream-fact array, and likewise for TX.
 Components cannot reorder these arrays by native queue number.
 
-`kinetum_packet_record` is the representation for general routing, module
-execution and cross-worker handoff. It has a 48-byte storage
+`kinetum_packet_record` carries the full routing and module state across DATA
+boundaries and through work requiring a provider record. It has a 48-byte storage
 descriptor followed by 80 bytes of metadata, in a 128-byte record aligned to
 64 bytes. Timestamp and epoch occupy offsets 48 and 56 in its first line.
 
@@ -320,15 +320,15 @@ Only the creating provider interprets `native_handle`. Modules receive a
 transient SoA projection through the Module SDK, never an mbuf or native
 storage handle. Byte mutations must update the parsed fields they invalidate.
 
-For a synchronous native handoff, the complete graph consists of one RX stage
-and one TX stage joined by an unconditional local edge. One worker owns the
-sole RX and TX streams, which share an I/O driver and storage domain. The RX
-queue's `receive_native` transfers a prefix of `kinetum_packet_native_view`
-entries. The TX queue's `transmit_native` consumes the accepted prefix. Both
-queues' `native_storage` pointers identify the same
-`kinetum_packet_native_storage_operations` table. Its `verify` and `release`
-callbacks operate on the refused suffix using the original storage owner's
-state. On a full-record-only queue, leave both its native callback and
+For a synchronous worker-local view, the RX queue's `receive_native` transfers
+a prefix of `kinetum_packet_native_view` entries. The bound TX queue's
+`transmit_native` consumes the accepted prefix. Both queues identify the same
+`kinetum_packet_native_storage_operations` owner. Its optional `map_writable`
+grants a contiguous CPU-writable range for each view in the requested prefix.
+A worker can bind an opaque view without mapping only when its operations
+do not access packet bytes. For a drop or TX refusal, the original owner's
+`verify` checks the retained ranges before `release` reclaims them.
+On a full-record-only queue, leave both its native callback and
 `native_storage` null.
 
 Current CPU execution requires one coherent contiguous segment, sufficient

@@ -131,7 +131,7 @@ asynchronous work, including across live transitions.
 | **Region**              | Logical partition slice in the deployment plan. Defined by `plan.regions[i]`.                              |
 | **Runtime worker**       | One busy-poll execution owner for a populated `(region,lane)` slice. Single-lane plans have one worker per region; RSS multi-lane plans may have more. |
 | **Boundary**            | An exact cross-worker handoff defined by `plan.boundaries[i]`, including endpoint stage instances, owner workers, capacities, and NUMA placement. |
-| **Dispatch core**       | Pre-resolved `packet_worker_kernel` methods route full records to stages, TX, boundaries, fan-out or retirement without a provider or string lookup. A worker bound for a direct native handoff services the same RX and TX stage turns using typed local slots. |
+| **Dispatch core**       | Pre-resolved `packet_worker_kernel` methods route full records to stages, TX, boundaries, fan-out or retirement without a provider or string lookup. The same ready keys service worker-local views through their bound RX, parser, passive module and TX operations. |
 | **Snapshot epoch store** | Cold coordinator-owned two-slot owner of exact canonical `ConfigSnapshot` artifacts in EMPTY, PREPARED, PUBLISHED, or RETAINED state. It has no history map, nearby-epoch lookup, allocator, lock, shared ownership, or packet-path reader. |
 | **Module image**        | One canonical, link-closed `.so` loaded by exact path with local symbol scope; `kinetum_module_register` returns its exact descriptor. |
 | **Module context**      | One executable stage-instance state object with a sole owner worker and exact compiled placement.         |
@@ -144,7 +144,7 @@ asynchronous work, including across live transitions.
 | **Worker epoch input staging** | One prefaulted worker-NUMA allocation containing all domain roles. Each role groups packet pointers by exact stage and continuation while sharing one capacity with outstanding reservations. Transition-enabled source domains also own equal-capacity future roles; complete roles exchange by pointer in O(1). |
 | **Boundary future-output hold** | One sender-NUMA, pointer-only queue per boundary. It is preallocated and empty until ordered commit allows local future execution while that boundary's exact ACK gate is closed. |
 | **`packet_private`**    | 80-byte sole metadata authority embedded in every provider-neutral packet record. |
-| **`packet_record`**     | The provider C ABI's 128-byte full record spans two cache lines and contains a 48-byte storage descriptor followed by `packet_private`. General routing, modules and all cross-worker DATA transfers use this representation. |
+| **`packet_record`**     | The provider C ABI's 128-byte full record spans two cache lines and contains a 48-byte storage descriptor followed by `packet_private`. All cross-worker DATA transfers, fan-out clones, active retention and storage transitions use this representation. |
 | **Provider contract**   | One exact typed configuration schema plus canonicalization and capability semantics, identified by its complete canonical type URL. |
 | **Provider component**  | One exact-release, signed-inventory ELF image that realizes one or more provider contracts behind the C provider ABI. |
 | **Compiled provider topology** | Sole semantic result containing compact facilities, drivers, storage, execution, transitions, worker schedules, access proofs, and required component contracts. |
@@ -896,12 +896,12 @@ sets the following admission metadata.
 - exact logical and executable RX stage identities
 - `module_next_stage = INVALID_STAGE_ID`
 
-When the complete graph consists of one RX stage connected directly to one
-TX stage, the worker can bind a synchronous native handoff. The edge must
-be unconditional and local. One worker owns both streams, and their queues
-share the same driver and original storage domain. Each local slot holds the
-opaque buffer handle, original data start and length, timestamp and epoch.
-TX accepts a prefix. The worker compares any refused views with its saved
+Each RX input can bind a synchronous provider view when its reachable work
+stays on the worker and has one storage owner and one terminal TX queue.
+A worker-local receipt holds the original opaque buffer and range, admission
+time and epoch. At the first stage that uses bytes, the storage owner maps
+the live range. Across scheduled calls the worker retains the packet fields
+that later stages can observe. TX accepts a prefix. The worker compares any refused views with its saved
 receipts, then asks the storage owner to verify their live ranges before
 releasing them. It counts accepted bytes from the saved lengths because TX
 may already have reclaimed those buffers. Both paths use the same epoch
@@ -959,10 +959,12 @@ population, and the ready FIFO never owns epoch credits.
 
 The shared passive/ACTIVE bridge admits each input and projects its SoA lane in
 one traversal. It records every epoch mismatch and invokes no callback if any
-input fails. Complete post-callback validation still precedes all metadata
-copy-back.
+input fails. The bridge validates the whole returned prefix before publishing its mutable
+results. An unconditional parser or passive module with one legal successor
+group can dispatch the surviving prefix together, preserving FIFO order and
+releasing each dropped lane through its original owner.
 
-For each serviced key prefix at the exact active epoch:
+For a serviced full-record prefix at the exact active epoch:
 
 ```text
 for each key and its bounded FIFO record prefix:
@@ -1075,8 +1077,8 @@ including ordinary retirement points, see
 
 ### 11. TX and Egress
 
-Full records use the following egress rules. The [direct native handoff](#9-rx-path)
-uses the TX stream bound at construction.
+Full records use the following egress rules. A [worker-local view](#9-rx-path) uses its bound TX
+stream. An explicit egress which can select another stream requires full records.
 
 - `KINETUM_PORT_DROP` makes the TX mechanism reject the packet and routes it to
   storage retirement.
@@ -2138,7 +2140,7 @@ compiled provider-neutral identities:
 | `runtime_io_port_statistics` | Exact logical port, I/O-driver instance, driver-local port, typed availability, and complete optional native counter tuple. |
 | `runtime_traffic_steering_statistics` | Exact admitted steering profile, mechanism, symmetry, and stable stream membership. |
 | `runtime_module_context_domain` | Exact module identity and canonical context membership defining fixed ordinals. |
-| `runtime_worker_packet_binding` | Construction-time representation for one worker, with RX, TX and original storage identities for a direct native route. |
+| `runtime_worker_packet_binding` | The worker's RX inputs and their selected representations. Each local input identifies its TX stream and original storage domain. |
 | `engine_stats` | Plain component-test counters exposed by `dp_engine::stats()` under one serialized caller; not a live runtime source. |
 
 Tests can exercise RPC behavior without opening a listening socket by
