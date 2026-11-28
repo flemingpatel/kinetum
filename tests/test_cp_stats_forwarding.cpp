@@ -575,8 +575,11 @@ TEST_F(CpStatsForwardingTest, forwards_topology_stats_when_requested)
 	for (int index = 0; index < telemetry.worker_counters_size(); ++index) {
 		const auto &row = telemetry.packet_bindings().rows(index);
 		EXPECT_EQ(row.worker_index(), telemetry.worker_counters(index).worker_index());
-		EXPECT_EQ(row.representation(), kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
-		EXPECT_FALSE(row.has_native_route());
+		for (const auto &input : row.inputs()) {
+			EXPECT_EQ(input.representation(),
+				  kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
+			EXPECT_FALSE(input.has_local_egress());
+		}
 	}
 }
 

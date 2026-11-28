@@ -1563,21 +1563,24 @@ def _worker_bindings_are_exact(result: StatsResult, selection: Optional[StatsSel
     bindings = result.packet_bindings
     if selection is not None and (bindings is not None) != selection.include_topology_stats:
         return False
-    if not bindings or bindings[0].rx_stream_id is None:
+    if bindings is None:
         return True
-    route = bindings[0]
-    if result.boundary_count or result.module_context_count:
-        return False
-    if (result.stage_stats or (selection and selection.include_stage_stats)) and len(result.stage_stats) != 2:
-        return False
-    if result.stream_stats or (selection and selection.include_stream_stats):
-        if {row.io_stream_id: row.direction for row in result.stream_stats} != {
-            route.rx_stream_id: "rx", route.tx_stream_id: "tx",
-        }:
-            return False
-    return (not result.storage_domain_stats and not (selection and selection.include_storage_domain_stats)) or any(
-        row.storage_domain_id == route.storage_domain_id for row in result.storage_domain_stats
-    )
+    streams = {s.io_stream_id: (s.worker_index, s.direction) for s in result.stream_stats}
+    with_streams = bool(streams or (selection and selection.include_stream_stats))
+    domains = {d.storage_domain_id for d in result.storage_domain_stats}
+    with_domains = bool(domains or (selection and selection.include_storage_domain_stats))
+    receivers = set()
+    for binding in bindings:
+        for item in binding.inputs:
+            receivers.add(item.rx_stream_id)
+            if with_streams and streams.get(item.rx_stream_id) != (binding.worker_index, "rx"):
+                return False
+            if item.local_egress is not None:
+                if with_streams and streams.get(item.local_egress.tx_stream_id) != (binding.worker_index, "tx"):
+                    return False
+                if with_domains and item.local_egress.storage_domain_id not in domains:
+                    return False
+    return not with_streams or receivers == {name for name, (_, direction) in streams.items() if direction == "rx"}
 
 
 def stats_are_exact(result: StatsResult, selection: Optional[StatsSelection] = None) -> bool:
@@ -1599,6 +1602,112 @@ def stats_are_exact(result: StatsResult, selection: Optional[StatsSelection] = N
         and _provider_topology_rows_are_exact(result)
         and _worker_bindings_are_exact(result, selection)
     )
+
+
+def require_boundary_owners(plan: PlanTopologyMetadata, stats: StatsResult) -> None:
+    """Check the complete selected boundary population against the packed sender and receiver owners."""
+    owners = {w.worker_id: w.worker_index for w in plan.workers}
+    expected = {b.boundary_id: (owners.get(b.sender_worker_id), owners.get(b.receiver_worker_id))
+                for b in plan.boundaries}
+    actual = {b.boundary_id: (b.sender_worker_index, b.receiver_worker_index) for b in stats.boundary_epoch_stats}
+    if (len(expected) != len(plan.boundaries) or len(actual) != len(stats.boundary_epoch_stats)
+            or stats.boundary_count != len(expected) or actual != expected):
+        raise RuntimeError("epoch boundary membership or ownership differs from the compiled plan")
+
+
+def execution_observation(stats: StatsResult) -> dict:
+    """Retain the named terminal, certificate, grace and activation fields checked for this mutation."""
+    def project(row, names):
+        """Select only the fields used in the execution proof, preserving absent publications."""
+        return {name: getattr(row, name) for name in names} if row is not None else None
+
+    return {
+        "runtime_generation": stats.runtime_generation, "snapshot_id": stats.active_snapshot_id,
+        "revision": stats.active_revision, "active_epoch": stats.active_epoch,
+        "expected_workers": stats.expected_workers,
+        "state": stats.transition_state, "success_blocked": stats.transition_success_blocked,
+        "retirement_frozen": stats.retirement_frozen, "execution_count": stats.execution_participant_count,
+        "reader_count": stats.quiescence_reader_count, "boundary_count": stats.boundary_count,
+        "terminal": project(stats.latest_terminal, ("mutation_sequence", "from_epoch", "to_epoch", "outcome",
+                                                    "failure_code")),
+        "certificate": project(stats.certificate, (
+            "runtime_generation", "transition_generation", "from_epoch", "to_epoch", "execution_complete",
+            "execution_total", "reader_complete", "reader_total", "boundary_complete", "boundary_total",
+            "state", "fault",
+        )),
+        "grace": project(stats.grace, ("active", "update_frozen", "finished_monotonic_ns", "readers_complete",
+                                       "readers_total")),
+        "activations": [project(w, ("worker_index", "worker_id", "transition_generation", "from_epoch",
+                                    "to_epoch", "active_epoch", "activation_complete"))
+                        for w in stats.worker_epoch_stats],
+        "boundaries": [project(b, ("boundary_id", "sender_worker_index", "receiver_worker_index"))
+                       for b in stats.boundary_epoch_stats],
+    }
+
+
+def _exact_fields(observed, expected) -> bool:
+    """Compare both value and scalar type, including the distinction between booleans and integer counts."""
+    return (isinstance(observed, dict) and observed.keys() == expected.keys()
+            and all(type(observed[key]) is type(value) and observed[key] == value for key, value in expected.items()))
+
+
+def recorded_execution_complete(plan: PlanTopologyMetadata, row: dict, from_epoch: int, to_epoch: int) -> bool:
+    """Verify the recorded mutation, each planned activation, and both completion populations."""
+    terminal, grace = row["terminal"], row["grace"]
+    if terminal is None or grace is None:
+        return False
+    generation, finished = terminal["mutation_sequence"], grace["finished_monotonic_ns"]
+    if any(not isinstance(value, int) or isinstance(value, bool) or not 0 < value < 1 << 64
+           for value in (generation, finished, row["runtime_generation"])):
+        return False
+    workers = {w.worker_index: w.worker_id for w in plan.workers}
+    by_id = {w.worker_id: w.worker_index for w in plan.workers}
+    size, edges = len(workers), len(plan.boundaries)
+    if size == 0 or len(row["activations"]) != size or len(row["boundaries"]) != edges:
+        return False
+    pair = {"from_epoch": from_epoch, "to_epoch": to_epoch}
+    transition = {"transition_generation": generation, **pair}
+    expected_edges = {b.boundary_id: (by_id[b.sender_worker_id], by_id[b.receiver_worker_id]) for b in plan.boundaries}
+    observed_edges = set()
+    for boundary in row["boundaries"]:
+        identity = boundary["boundary_id"]
+        if identity not in expected_edges or identity in observed_edges:
+            return False
+        sender, receiver = expected_edges[identity]
+        if not _exact_fields(boundary, {"boundary_id": identity, "sender_worker_index": sender,
+                                        "receiver_worker_index": receiver}):
+            return False
+        observed_edges.add(identity)
+    for index, activation in enumerate(row["activations"]):
+        expected = {"worker_index": index, "worker_id": workers.get(index), **transition,
+                    "active_epoch": to_epoch, "activation_complete": True}
+        if not _exact_fields(activation, expected):
+            return False
+    counts = {"expected_workers": size, "execution_count": size, "reader_count": size,
+              "boundary_count": edges, "active_epoch": to_epoch}
+    return all((
+        _exact_fields({key: row[key] for key in counts}, counts),
+        row["state"] == "EPOCH_TRANSITION_STATE_IDLE", row["success_blocked"] is False,
+        row["retirement_frozen"] is False,
+        _exact_fields(terminal, {
+            "mutation_sequence": generation, **pair, "outcome": "EPOCH_TRANSITION_OUTCOME_COMPLETE",
+            "failure_code": "EPOCH_TRANSITION_FAILURE_CODE_NONE",
+        }),
+        _exact_fields(row["certificate"], {
+            "runtime_generation": row["runtime_generation"], **transition, "execution_complete": size,
+            "execution_total": size, "reader_complete": size, "reader_total": size,
+            "boundary_complete": edges, "boundary_total": edges, "state": "EPOCH_CERTIFICATE_STATE_RECLAMATION_READY",
+            "fault": "EPOCH_CERTIFICATE_FAULT_NONE",
+        }),
+        _exact_fields(grace, {"active": False, "update_frozen": False, "finished_monotonic_ns": finished,
+                              "readers_complete": size, "readers_total": size}),
+    ))
+
+
+def execution_transition_is_complete(plan: PlanTopologyMetadata, stats: StatsResult, from_epoch: int,
+                                     to_epoch: int) -> bool:
+    """Evaluate the same participant witnesses used to verify the completed run."""
+    return recorded_execution_complete(plan, execution_observation(stats), from_epoch, to_epoch)
 
 
 def boundary_transition_is_complete(

@@ -9,7 +9,7 @@
  * @author Fleming Patel
  *
  * The mechanism executes already selected RX admission, IPv4 parsing, TX
- * admission, or one exact module view over the dataplane's sole packet record.
+ * admission, or a complete occupied module batch over the worker's admitted packet state.
  * It owns no topology, provider catalog, protobuf object, shared counter, or
  * routing policy. The component-facing `dp_engine` and production worker
  * kernels compose this same implementation with their distinct accounting
@@ -31,6 +31,7 @@
 #include <span>
 #include <type_traits>
 
+#include "src/dp/local_packet.hpp"
 #include "src/dp/module/module_epoch_store.hpp"
 #include "src/dp/packet.hpp"
 
@@ -77,6 +78,37 @@ static_assert(std::is_trivially_copyable_v<module_batch_scratch>, "module batch 
  */
 [[nodiscard]] packet_mechanism_outcome execute_packet_mechanism(packet_mechanism_kind kind,
 								packet_record *packet) noexcept;
+
+/** @brief Parse one admitted CPU range into its caller-owned metadata, including the parser's rejection effects.
+ * @param data Borrowed contiguous Ethernet frame.
+ * @param length Accessible byte extent.
+ * @param[in,out] metadata Parsed tuple, flags and flow hash.
+ * @return The parser's forwarding or rejection disposition.
+ */
+[[nodiscard]] packet_mechanism_outcome parse_packet_ipv4(const uint8_t *data, uint32_t length,
+							 packet_private &metadata) noexcept;
+
+/** @brief Inputs fixed by admission and the fields crossing each side of one local SDK call. */
+struct local_batch_projection {
+	uint16_t ingress{};	       ///< Logical port of the bound receiver.
+	local_packet_fields input{};   ///< Values read at this scheduled call.
+	local_packet_fields output{};  ///< Validated values retained for the next observer.
+};
+
+/** @brief Invoke an ordinary passive SDK callback on mapped local views, preserving the exact occupied batch.
+ * @param local Immutable ingress and field layouts bound to this call.
+ * @return Forwarded lanes; requested next-stage values remain in the validated scratch for dispatch.
+ * @param store Exact owner context and epoch configuration.
+ * @param stage_instance_index Executable identity for diagnostics.
+ * @param region_id Scheduled owner region.
+ * @param now_ns Cached worker turn time.
+ * @param packets FIFO prefix of mapped receipts.
+ * @param[in,out] scratch Transient SDK projection and checked results.
+ */
+[[nodiscard]] uint64_t execute_local_module_batch(module::module_epoch_store &store, uint16_t stage_instance_index,
+						  int32_t region_id, uint64_t now_ns,
+						  std::span<local_packet *const> packets, module_batch_scratch &scratch,
+						  local_batch_projection local) noexcept;
 
 /**
  * @brief Validate one complete active-origin batch before storage effects.

@@ -76,26 +76,48 @@ class TestEpochLoad(unittest.TestCase):
         """Missing failure evidence is allowed; successful or foreign evidence has exact ownership."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            self.assertIsNone(require_epoch_load_artifact(root, False, False))
+            self.assertIsNone(require_epoch_load_artifact(root, False, False, False, None))
             with self.assertRaisesRegex(ValueError, "omitted"):
-                require_epoch_load_artifact(root, True, True)
-            proof = qualified_load_evidence(root)
+                require_epoch_load_artifact(root, True, True, True, 2)
+            proof = qualified_load_evidence(root, record_execution=True)
             path = root / "epoch_load.json"
             path.write_text(json.dumps(proof), encoding="utf-8")
-            self.assertEqual(require_epoch_load_artifact(root, True, True), proof)
+            self.assertEqual(require_epoch_load_artifact(root, True, True, True, 2), proof)
+            for fault in ("runtime_generation", "revision", "missing_cut", "foreign_cut", "foreign_apply"):
+                with self.subTest(fault=fault):
+                    changed = copy.deepcopy(proof)
+                    metrics = root / "transition_metrics.jsonl"
+                    original = metrics.read_text(encoding="utf-8")
+                    row = json.loads(original)
+                    if fault == "runtime_generation":
+                        changed["execution"]["runtime_generation"] = True
+                        changed["execution"]["certificate"]["runtime_generation"] = True
+                    elif fault == "revision":
+                        changed["execution"]["revision"] = True
+                    elif fault == "missing_cut":
+                        row["boundary_epoch_stats"].clear()
+                    elif fault == "foreign_cut":
+                        row["boundary_epoch_stats"][1]["boundary_id"] = "unplanned"
+                    else:
+                        row["counter_observations"]["after"]["snapshot_id"] = "another-snapshot"
+                    metrics.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                    path.write_text(json.dumps(changed), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        require_epoch_load_artifact(root, True, True, True, 2)
+                    metrics.write_text(original, encoding="utf-8")
             proof["failure"] = "capture failed after qualification"
             path.write_text(json.dumps(proof), encoding="utf-8")
-            self.assertIsNotNone(require_epoch_load_artifact(root, True, False))
+            self.assertIsNotNone(require_epoch_load_artifact(root, True, False, True, 2))
             with self.assertRaisesRegex(ValueError, "contradicts"):
-                require_epoch_load_artifact(root, True, True)
+                require_epoch_load_artifact(root, True, True, True, 2)
             proof["run_root"] = str(root / "foreign")
             path.write_text(json.dumps(proof), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "different run"):
-                require_epoch_load_artifact(root, True, False)
+                require_epoch_load_artifact(root, True, False, True, 2)
             path.unlink()
             path.symlink_to(root / "missing")
             with self.assertRaisesRegex(ValueError, "regular file"):
-                require_epoch_load_artifact(root, False, False)
+                require_epoch_load_artifact(root, False, False, False, None)
 
     def test_phased_workers_qualify_three_intervals_with_short_common_coverage(self):
         """One-second owner intervals remain valid with only 0.10 seconds of common coverage."""
@@ -168,6 +190,20 @@ class TestEpochLoad(unittest.TestCase):
         self.assertIsNone(phase.evidence()["last_rejected_interval"])
         self.assertFalse(phase.observe(load_snapshot(14, offsets=offsets)))
         self.assertEqual(phase.evidence()["last_rejected_interval"]["reason"], "excessive_gap")
+
+    def test_lane_targets_detect_imbalance_at_the_correct_port_rate(self):
+        """The same measured port rate qualifies only when both mapped queue targets also hold."""
+        for rates, qualified in (((250, 250), True), ((400, 100), False)):
+            arguments = {"rx_ports": (0, 0), "rates": rates}
+            phase = EpochLoadPhase(load_topology((0, 0)), load_snapshot(10, **arguments), {0: 500},
+                                   {"rx0": 250, "rx1": 250})
+            for step in (11, 12, 13, 14, 15):
+                phase.observe(load_snapshot(step, **arguments))
+            self.assertEqual(phase.complete, qualified)
+            if not qualified:
+                rejected = phase.evidence()["last_rejected_interval"]
+                self.assertEqual(rejected["rates_pps"], {"0": 500})
+                self.assertEqual(rejected["stream_rates_pps"], {"rx0": 400, "rx1": 100})
 
     def test_rss_queues_are_combined_by_port_and_owner(self):
         """Uneven queue rates qualify when each logical ingress meets its own target."""

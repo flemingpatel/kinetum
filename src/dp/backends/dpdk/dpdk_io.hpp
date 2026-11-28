@@ -186,7 +186,7 @@ class dpdk_packet_storage final {
 	 * @return One when every retained native buffer still has its admitted pool and byte range.
 	 */
 	static uint8_t verify_native_(void *state, const kinetum_packet_native_view *views, uint16_t count) noexcept;
-	/** @param state Original storage owner. @param views Verified views to retire. @param count Exact batch size. */
+	/** @param state Original storage owner. @param views Verified views to retire. @param count View count. */
 	static void release_native_(void *state, const kinetum_packet_native_view *views, uint16_t count) noexcept;
 	/**
 	 * @brief Publish one cold approximate native-pool occupancy observation.
@@ -199,7 +199,16 @@ class dpdk_packet_storage final {
 	observe_statistics_(void *state, kinetum_provider_storage_observation *observation,
 			    kinetum_provider_diagnostic *diagnostic) noexcept;
 
-	std::unique_ptr<implementation> state_;				///< Exact native storage ownership.
+	std::unique_ptr<implementation> state_;	 ///< Exact native storage ownership.
+	/** @brief Validate the original contiguous ranges and borrow their CPU addresses for one occupied prefix.
+	 * @param state The bound DPDK storage domain.
+	 * @param views Live buffer and original-range witnesses.
+	 * @param[out] bytes Writable CPU address for each occupied range.
+	 * @param count Number of owned views to map.
+	 * @return One only when the entire prefix is valid.
+	 */
+	static uint8_t map_writable_(void *state, const kinetum_packet_native_view *views, uint16_t count,
+				     uint8_t **bytes) noexcept;
 	kinetum_packet_native_storage_operations native_operations_{};	///< Original native storage authority.
 	kinetum_packet_storage_domain_operations operations_{};		///< Published cache-line-aligned storage table.
 };

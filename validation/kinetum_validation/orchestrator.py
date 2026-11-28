@@ -313,6 +313,7 @@ class TestOrchestrator:
             observed = await self._kinetumctl.get_stats(StatsSelection(include_topology_stats=True))
             if not observed.success or observed.packet_bindings is None:
                 raise RuntimeError("packet-ready runtime did not report its worker bindings")
+            self._plan_topology.check_input_bindings([row.wire_row() for row in observed.packet_bindings])
             self._save_run_metadata(
                 plan_file,
                 bundle_root,

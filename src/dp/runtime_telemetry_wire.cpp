@@ -9,6 +9,8 @@
 
 #include "src/dp/runtime_telemetry_wire.hpp"
 
+#include "src/dp/local_packet.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -912,18 +914,33 @@ common::status populate_runtime_telemetry_wire(const runtime_telemetry_snapshot 
 		}
 		if (!snapshot.packet_bindings.empty()) {
 			auto *bindings = output->mutable_packet_bindings();
-			for (const auto &route : snapshot.packet_bindings) {
+			for (const auto &inputs : snapshot.packet_bindings) {
 				const auto index = static_cast<uint32_t>(bindings->rows_size());
 				auto *row = bindings->add_rows();
 				row->set_worker_index(index);
-				row->set_representation(
-					route ? kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE :
-						kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
-				if (route) {
-					auto *native = row->mutable_native_route();
-					native->set_rx_stream_id(route->rx_stream_id);
-					native->set_tx_stream_id(route->tx_stream_id);
-					native->set_storage_domain_id(route->storage_domain_id);
+				for (const auto &input : inputs) {
+					namespace wire = kinetum::telemetry::v1;
+					auto *target = row->add_inputs();
+					target->set_rx_stream_id(input.rx_stream_id);
+					switch (input.representation) {
+					case worker_packet_representation::FULL_RECORD:
+						target->set_representation(
+							wire::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
+						break;
+					case worker_packet_representation::DIRECT_NATIVE:
+						target->set_representation(
+							wire::WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE);
+						break;
+					case worker_packet_representation::MAPPED_NATIVE_VIEW:
+						target->set_representation(
+							wire::WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW);
+						break;
+					}
+					if (input.local_egress) {
+						auto *egress = target->mutable_local_egress();
+						egress->set_tx_stream_id(input.local_egress->tx_stream_id);
+						egress->set_storage_domain_id(input.local_egress->storage_domain_id);
+					}
 				}
 			}
 		}

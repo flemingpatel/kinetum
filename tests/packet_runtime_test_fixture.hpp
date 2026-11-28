@@ -32,6 +32,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <map>
 #include <new>
 #include <optional>
 #include <span>
@@ -407,6 +408,7 @@ class udp_port_reservation final {
  * @param host_numa_node Exact host-memory NUMA identity.
  * @param rx_port Reserved RX endpoint port.
  * @param tx_port Reserved TX destination port.
+ * @param additional_rx Reserved addresses for additional logical RX inputs.
  * @param buffer_count Exact nonzero packet-storage population.
  * @param context_memory_capacity_bytes Explicit module context-lifetime bound,
  *        or zero only when the pipeline contains no module stage.
@@ -418,7 +420,8 @@ class udp_port_reservation final {
 [[nodiscard]] inline common::status_or<kinetum::gluon::v1::DeploymentBindings>
 make_bindings(const kinetum::axiom::v1::Pipeline &pipeline, int32_t host_numa_node, uint16_t rx_port, uint16_t tx_port,
 	      uint32_t buffer_count, uint64_t context_memory_capacity_bytes, uint64_t epoch_arena_capacity_bytes,
-	      const kinetum::gluon::v1::DeploymentBindings *authored_bindings = nullptr)
+	      const kinetum::gluon::v1::DeploymentBindings *authored_bindings = nullptr,
+	      const std::map<std::string, uint16_t> &additional_rx = {})
 {
 	const auto module_count =
 		std::count_if(pipeline.stages().begin(), pipeline.stages().end(),
@@ -483,6 +486,9 @@ make_bindings(const kinetum::axiom::v1::Pipeline &pipeline, int32_t host_numa_no
 		    port.driver_port_id() == "wan0" && !found_rx) {
 			port.set_port(rx_port);
 			found_rx = true;
+		} else if (binding->direction() == kinetum::gluon::v1::PORT_DIRECTION_RX_ONLY &&
+			   additional_rx.contains(binding->logical_name())) {
+			port.set_port(additional_rx.at(binding->logical_name()));
 		} else if (binding->direction() == kinetum::gluon::v1::PORT_DIRECTION_TX_ONLY) {
 			port.set_port(tx_port);
 			found_tx = true;
@@ -526,6 +532,7 @@ struct compiled_runtime_fixture {
  * @param zero_copy_transitions Exact caller-authored same-domain owner
  *        handoffs; borrowed strings must remain live for this call.
  * @param authored_bindings Optional complete provider intent, consumed by the real planner.
+ * @param additional_rx Reserved UDP endpoints keyed by the other compiled receiver names.
  * @return Canonical plan and its sole compiled provider topology.
  */
 [[nodiscard]] inline common::status_or<compiled_runtime_fixture>
@@ -534,13 +541,15 @@ compile_runtime_fixture(const kinetum::axiom::v1::Pipeline &pipeline, const host
 			const std::optional<packet_runtime_test_transition_timing> &transition_timing = std::nullopt,
 			std::size_t region_count = 1u, uint32_t buffer_count = TEST_RUNTIME_BUFFER_COUNT,
 			std::span<const packet_runtime_test_zero_copy_transition> zero_copy_transitions = {},
-			const kinetum::gluon::v1::DeploymentBindings *authored_bindings = nullptr)
+			const kinetum::gluon::v1::DeploymentBindings *authored_bindings = nullptr,
+			const std::map<std::string, uint16_t> &additional_rx = {})
 {
 	if (region_count == 0u || region_count > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
 		return common::status::invalid_argument("packet-runtime fixture region count is outside int32");
 	}
 	auto bindings_or = make_bindings(pipeline, selection.numa_node, rx_port, tx_port, buffer_count,
-					 context_memory_capacity_bytes, epoch_arena_capacity_bytes, authored_bindings);
+					 context_memory_capacity_bytes, epoch_arena_capacity_bytes, authored_bindings,
+					 additional_rx);
 	if (!bindings_or.is_ok()) {
 		return bindings_or.error();
 	}
@@ -594,11 +603,13 @@ compile_runtime_fixture(const kinetum::axiom::v1::Pipeline &pipeline, const host
  *
  * @param fixture Fixed installed-provider test root.
  * @param host_source Exact host-contract image; may be the admitted short-prefix conformance image.
+ * @param udp_source UDP driver image providing the exercised queue operations.
  * @return OK after canonical inventory publication.
  */
 [[nodiscard]] inline common::status
 stage_provider_inventory(provider_component_test_fixture &fixture,
-			 const std::filesystem::path &host_source = KINETUM_PROVIDER_HOST_COMPONENT_PATH)
+			 const std::filesystem::path &host_source = KINETUM_PROVIDER_HOST_COMPONENT_PATH,
+			 const std::filesystem::path &udp_source = KINETUM_PROVIDER_UDP_COMPONENT_PATH)
 {
 	try {
 		std::vector<provider::v1::ProviderComponentArtifact> components;
@@ -610,7 +621,6 @@ stage_provider_inventory(provider_component_test_fixture &fixture,
 							       std::string(provider::ZERO_COPY_SHARE_TYPE_URL),
 							       std::string(provider::BOUNDED_COPY_TYPE_URL)}));
 
-		const std::filesystem::path udp_source(KINETUM_PROVIDER_UDP_COMPONENT_PATH);
 		const auto udp_staged = fixture.stage_artifact(udp_source, udp_source.filename().string());
 		components.push_back(fixture.component_record(udp_staged, "kinetum.provider.udp",
 							      {std::string(provider::UDP_DRIVER_TYPE_URL)}));
@@ -855,16 +865,18 @@ class packet_runtime_test_owner final {
 	 * @param pipeline Logical graph whose module stages share that exact image/configuration identity.
 	 * @param bindings Provider bindings before fixture-owned host and UDP endpoint placement.
 	 * @param region_count Exact worker-region population, with two additional runtime-service cores.
+	 * @param udp_component Signed UDP conformance or ordinary queue implementation.
 	 * @param host_component Exact host-contract implementation admitted through the signed inventory.
 	 * @return Complete owner after the ordinary planner and runtime admission path.
 	 */
 	[[nodiscard]] static common::status_or<std::unique_ptr<packet_runtime_test_owner>>
 	create(packet_runtime_test_module_intent module, kinetum::axiom::v1::Pipeline pipeline,
 	       const kinetum::gluon::v1::DeploymentBindings &bindings, std::size_t region_count = 1u,
-	       const std::filesystem::path &host_component = KINETUM_PROVIDER_HOST_COMPONENT_PATH)
+	       const std::filesystem::path &host_component = KINETUM_PROVIDER_HOST_COMPONENT_PATH,
+	       const std::filesystem::path &udp_component = KINETUM_PROVIDER_UDP_COMPONENT_PATH)
 	{
 		return create_impl_(std::move(module), std::move(pipeline), std::nullopt, region_count, {}, &bindings,
-				    host_component);
+				    host_component, udp_component);
 	}
 
 	/**
@@ -927,10 +939,13 @@ class packet_runtime_test_owner final {
 	 *
 	 * @param packet Nonempty Ethernet packet bytes within one IPv4 UDP datagram.
 	 * @return OK after one complete datagram send, otherwise a bounded socket status.
+	 * @param ingress Logical receiver of this datagram.
 	 */
-	[[nodiscard]] common::status send_packet_to_rx(std::span<const uint8_t> packet) const
+	[[nodiscard]] common::status send_packet_to_rx(std::span<const uint8_t> packet,
+						       const std::string &ingress = "wan0") const
 	{
-		if (rx_port_ == 0 || packet.empty() ||
+		const auto found = receivers_.find(ingress);
+		if (found == receivers_.end() || packet.empty() ||
 		    packet.size() > packet_runtime_fixture_detail::MAX_UDP_DATAGRAM_BYTES) {
 			return common::status::invalid_argument(
 				"packet-runtime fixture RX packet contract is incomplete");
@@ -943,7 +958,7 @@ class packet_runtime_test_owner final {
 		sockaddr_in address{};
 		address.sin_family = AF_INET;
 		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		address.sin_port = htons(rx_port_);
+		address.sin_port = htons(found->second);
 		const ssize_t sent = ::sendto(descriptor, packet.data(), packet.size(), 0,
 					      reinterpret_cast<const sockaddr *>(&address), sizeof(address));
 		const int send_errno = errno;
@@ -986,6 +1001,7 @@ class packet_runtime_test_owner final {
 	 * @param region_count Exact positive Gluon region count.
 	 * @param zero_copy_transitions Exact explicit same-domain owner handoffs.
 	 * @param authored_bindings Optional complete provider intent before planning.
+	 * @param udp_component Signed UDP conformance or ordinary queue implementation.
 	 * @param host_component Exact host-contract image selected by the test, without an alternate runtime path.
 	 * @return Complete owner; UNAVAILABLE only for insufficient live CPU/NUMA
 	 *         capacity, otherwise the exact failed admission status.
@@ -1001,7 +1017,8 @@ class packet_runtime_test_owner final {
 		     std::optional<packet_runtime_test_transition_timing> timing, std::size_t region_count,
 		     std::span<const packet_runtime_test_zero_copy_transition> zero_copy_transitions = {},
 		     const kinetum::gluon::v1::DeploymentBindings *authored_bindings = nullptr,
-		     const std::filesystem::path &host_component = KINETUM_PROVIDER_HOST_COMPONENT_PATH)
+		     const std::filesystem::path &host_component = KINETUM_PROVIDER_HOST_COMPONENT_PATH,
+		     const std::filesystem::path &udp_component = KINETUM_PROVIDER_UDP_COMPONENT_PATH)
 	{
 		try {
 			if (module.has_value() && authored_pipeline.has_value() && authored_bindings == nullptr) {
@@ -1059,7 +1076,7 @@ class packet_runtime_test_owner final {
 				limits->set_async_cancel_grace_ms(module->async_cancel_grace_ms);
 			}
 			const auto inventory_status = packet_runtime_fixture_detail::stage_provider_inventory(
-				owner->provider_fixture_, host_component);
+				owner->provider_fixture_, host_component, udp_component);
 			if (!inventory_status.is_ok()) {
 				return inventory_status;
 			}
@@ -1080,6 +1097,23 @@ class packet_runtime_test_owner final {
 				}
 				auto tx_reservation = std::move(tx_reservation_or).value();
 				const uint16_t rx_port = rx_reservation.port();
+				std::vector<packet_runtime_fixture_detail::udp_port_reservation> additional_reservations;
+				std::map<std::string, uint16_t> additional_rx;
+				for (const auto &stage : pipeline.stages()) {
+					if (stage.kind() != kinetum::axiom::v1::STAGE_KIND_RX) {
+						continue;
+					}
+					const std::string port(kinetum::axiom::stage_interface(stage));
+					if (port == "wan0" || additional_rx.contains(port)) {
+						continue;
+					}
+					auto extra = packet_runtime_fixture_detail::udp_port_reservation::create();
+					if (!extra.is_ok()) {
+						return extra.error();
+					}
+					additional_rx.emplace(port, extra->port());
+					additional_reservations.push_back(std::move(extra).value());
+				}
 				auto compiled_or = packet_runtime_fixture_detail::compile_runtime_fixture(
 					pipeline, selection_or.value(), rx_port, tx_reservation.port(),
 					module.has_value() ? module->context_memory_capacity_bytes : 0u,
@@ -1087,7 +1121,7 @@ class packet_runtime_test_owner final {
 					region_count,
 					region_count == 1u ? packet_runtime_fixture_detail::TEST_RUNTIME_BUFFER_COUNT :
 							     UINT32_C(16384),
-					zero_copy_transitions, authored_bindings);
+					zero_copy_transitions, authored_bindings, additional_rx);
 				if (!compiled_or.is_ok()) {
 					return compiled_or.error();
 				}
@@ -1133,6 +1167,12 @@ class packet_runtime_test_owner final {
 				if (!rx_release.is_ok()) {
 					return rx_release;
 				}
+				for (auto &extra : additional_reservations) {
+					const auto released = extra.release();
+					if (!released.is_ok()) {
+						return released;
+					}
+				}
 				auto runtime_or = dp::partitioned_runtime::create(std::move(input_or).value());
 				if (!runtime_or.is_ok()) {
 					if (attempt + 1u < packet_runtime_fixture_detail::MAX_UDP_RX_HANDOFF_ATTEMPTS &&
@@ -1145,7 +1185,8 @@ class packet_runtime_test_owner final {
 					return runtime_or.error();
 				}
 				owner->bootstrap_request_ = std::move(bootstrap_or).value();
-				owner->rx_port_ = rx_port;
+				owner->receivers_ = std::move(additional_rx);
+				owner->receivers_.emplace("wan0", rx_port);
 				owner->tx_sink_.emplace(std::move(tx_reservation));
 				owner->runtime_ = std::move(runtime_or).value();
 				return owner;
@@ -1167,7 +1208,7 @@ class packet_runtime_test_owner final {
 	thread_affinity_restore_guard affinity_;	    ///< Original calling-thread affinity, restored last.
 	provider_component_test_fixture provider_fixture_;  ///< Installed component/code lifetime authority.
 	std::optional<packet_runtime_fixture_detail::udp_port_reservation> tx_sink_;  ///< Exact TX destination.
-	uint16_t rx_port_{0};  ///< Exact released RX endpoint used by the materialized driver.
+	std::map<std::string, uint16_t> receivers_;  ///< Released RX addresses bound by the materialized driver.
 	kinetum::dataplane::v1::BootstrapConfigSnapshotRequest bootstrap_request_;  ///< Exact request authority.
 	std::unique_ptr<dp::partitioned_runtime> runtime_;  ///< Retired before component artifacts and affinity.
 };

@@ -59,7 +59,10 @@ from .trex_protocol import (
     REMOTE_REQUEST_KEYS as _REMOTE_REQUEST_KEYS,
     REMOTE_SUCCESS_KEYS as _REMOTE_SUCCESS_KEYS,
     TRexRemoteFailure,
-    generation_flow_expected_tx,
+    REMOTE_TIMESTAMP_SOURCE,
+    generation_counts,
+    generation_expected_count,
+    require_generation_delivery,
     generation_pgid_layout,
     require_generation_flow_plan,
     port_counter_totals,
@@ -84,7 +87,6 @@ _MIN_ACHIEVEMENT_RATIO = 0.95
 _UINT64_MAX = (1 << 64) - 1
 _UINT32_MAX = (1 << 32) - 1
 _GENERATION_TAG_MAX = (1 << 16) - 1
-_REMOTE_TIMESTAMP_SOURCE = "trex_endpoint_monotonic"
 _STDERR_WARNING_TOKENS = (
     "error",
     "warn",
@@ -95,22 +97,6 @@ _STDERR_WARNING_TOKENS = (
     "timeout",
     "refused",
 )
-
-
-def _generation_counts(value: object, context: str) -> Dict[int, int]:
-    """Parse one canonical 16-bit generation-tag counter object."""
-    counts = require_object(value, context)
-    result: Dict[int, int] = {}
-    for tag_text, count_value in counts.items():
-        if not tag_text.isascii() or not tag_text.isdecimal():
-            raise RuntimeError(f"{context} contains a malformed tag")
-        tag = int(tag_text)
-        if str(tag) != tag_text or tag > _GENERATION_TAG_MAX:
-            raise RuntimeError(f"{context} contains a noncanonical tag")
-        result[tag] = require_int(
-            count_value, f"{context} count", minimum=0, maximum=_UINT64_MAX
-        )
-    return result
 
 
 class TRexSender:
@@ -293,7 +279,7 @@ class TRexSender:
                 raw["duration_s"], "TRex elapsed duration", minimum=0.0
             ),
         )
-        stats.generation_tag_counts = _generation_counts(
+        stats.generation_tag_counts = generation_counts(
             raw["generation_tag_counts"], "TRex generation_tag_counts"
         )
         if sum(stats.generation_tag_counts.values()) != stats.tx_count:
@@ -313,6 +299,8 @@ class TRexTrafficDriver(TrafficDriver):
         self._completed_capture_file: Optional[Path] = None
         self._capture_filter: str = ""
         self._last_run: Optional[Dict[str, Any]] = None
+        self._lane_sources: tuple[int, ...] = ()
+        self._marker_ports: tuple[int, ...] = ()
         self._remote_proc: Optional[asyncio.subprocess.Process] = None
         self._remote_kill_task: Optional[asyncio.Task[None]] = None
         self._active_generation_session: Optional[Dict[str, Any]] = None
@@ -397,6 +385,8 @@ class TRexTrafficDriver(TrafficDriver):
         self._completed_capture_file = None
         self._capture_filter = ""
         self._trex_identity = None
+        self._lane_sources = ()
+        self._marker_ports = ()
         log_info("trex", "traffic driver torn down")
 
     async def start_capture(self, pcap_file: Path, filter_expr: str) -> None:
@@ -562,7 +552,7 @@ class TRexTrafficDriver(TrafficDriver):
         """Return generation tags whose exact sidecar counter is positive."""
         return {
             generation_tag
-            for generation_tag, count in _generation_counts(
+            for generation_tag, count in generation_counts(
                 self._last_run[key], "TRex generation counts"
             ).items()
             if count > 0
@@ -587,10 +577,10 @@ class TRexTrafficDriver(TrafficDriver):
         })
         expected_tags = {generation_tag}
         if (
-            set(_generation_counts(
+            set(generation_counts(
                 raw["generation_tag_counts"], "TRex TX generation tags"
             )) != expected_tags
-            or set(_generation_counts(
+            or set(generation_counts(
                 raw["tag_counts"], "TRex RX generation tags"
             )) != expected_tags
         ):
@@ -731,7 +721,7 @@ class TRexTrafficDriver(TrafficDriver):
             == self.config.epoch.overlap_window_ms,
             raw["initial_duration_s_requested"]
             == self.config.epoch.initial_duration_s,
-            set(_generation_counts(
+            set(generation_counts(
                 raw["generation_tag_counts"], "TRex TX generation tags"
             ))
             == {
@@ -741,46 +731,8 @@ class TRexTrafficDriver(TrafficDriver):
         ))
         if not session_echo_exact or not request_echo_exact:
             raise RuntimeError("trex finished session identity disagrees")
-        start_monotonic = require_number(
-            raw["start_monotonic"], "TRex monotonic start", minimum=0.0
-        )
-        initial_pause_monotonic = require_number(
-            raw["initial_pause_monotonic"],
-            "TRex initial pause sample", minimum=0.0,
-        )
-        next_start_monotonic = require_number(
-            raw["next_start_monotonic"],
-            "TRex next start sample", minimum=0.0,
-        )
-        next_pause_monotonic = require_number(
-            raw["next_pause_monotonic"],
-            "TRex next pause sample", minimum=0.0,
-        )
-        measured_active_seconds = (
-            initial_pause_monotonic - start_monotonic
-            + next_pause_monotonic - next_start_monotonic
-        )
-        if measured_active_seconds <= 0.0:
-            raise RuntimeError("trex measured generation intervals regress")
-        expected_tx_count = int(round(
-            float(packet_config.pps) * measured_active_seconds
-        ))
-        if expected_tx_count <= 0 or expected_tx_count > _UINT64_MAX:
-            raise RuntimeError("trex measured expected TX is outside its domain")
-        if require_int(
-            raw["expected_tx_count"], "TRex expected TX", minimum=1,
-            maximum=_UINT64_MAX,
-        ) != expected_tx_count:
-            raise RuntimeError(
-                "trex expected TX disagrees with the local run contract"
-            )
-        result = self._record_run(
-            raw,
-            packet_config,
-            float(session["duration_s"]),
-            expected_tx_count=expected_tx_count,
-        )
-        return result
+        return self._record_run(raw, packet_config, float(session["duration_s"]),
+                                expected_tx_count=generation_expected_count(raw, packet_config.pps))
 
     async def abort_generation_session(self, session: Dict[str, Any]) -> None:
         """Stop the exact active session; an already retired session needs no remote action."""
@@ -815,6 +767,8 @@ class TRexTrafficDriver(TrafficDriver):
             "sport": packet_config.base_sport,
             "dport": packet_config.base_dport,
             "generation_tag": generation_tag,
+            **({"lane_sources": list(self._lane_sources), "marker_ports": list(self._marker_ports)}
+               if self._lane_sources else {}),
             "ports": self._all_port_ids,
             "ingress_streams": self._ingress_streams,
             "egress_ports": self._egress_port_ids,
@@ -917,6 +871,8 @@ class TRexTrafficDriver(TrafficDriver):
                     "tx_pkts": _UINT64_MAX,
                     "rx_pkts": _UINT64_MAX,
                 })
+                if self._lane_sources:
+                    plan_row["source_port"] = 65535
                 plan_row_size = len(json.dumps(
                     plan_row, allow_nan=False, separators=(",", ":")
                 ).encode("utf-8"))
@@ -956,6 +912,28 @@ class TRexTrafficDriver(TrafficDriver):
             "trex_identity": self.traffic_generator_identity,
         })
         return tuple(bytes.fromhex(frame) for frame in result["frames"])
+
+    def bind_epoch_flows(self, source_ports: tuple[int, ...], markers: tuple[int, ...]) -> None:
+        """Freeze the previously probed UDP source ports before the trial takes its counter baseline."""
+        valid_sources = len(source_ports) == len(set(source_ports)) == 64 and all(1 <= p <= 65535 for p in source_ports)
+        valid_markers = len(set(markers)) == len(markers) and set(markers) <= set(source_ports)
+        valid_markers = valid_markers and 1 <= len(markers) <= 2
+        if self._active_generation_session is not None or not valid_sources or not valid_markers:
+            raise ValueError("invalid epoch flow population or active session")
+        self._lane_sources, self._marker_ports = source_ports, markers
+
+    async def sample_epoch_flows(self) -> list[str]:
+        """Capture four consecutive initial-generation frames on each witness flow during the active offer."""
+        session = self._active_generation_session
+        if session is None or not self._marker_ports:
+            raise RuntimeError("epoch marker sampling requires an active measured flow set")
+        result = await self._invoke_remote({
+            "action": "generation_sample", "ports": self._all_port_ids, "egress_ports": self._egress_port_ids,
+            "source_ports": list(self._marker_ports), "generation_tag": session["initial_generation_tag"],
+            "trex_server": self.config.traffic.trex_server, "trex_api_path": self.config.traffic.trex_api_path,
+            "work_dir": self.config.traffic.work_dir,
+        })
+        return result["frames"]
 
     def _minimum_frames(self, dscp: int = 0) -> list[str]:
         """Serialize the 64 untagged Ethernet templates, including both protocol checksums."""
@@ -998,12 +976,26 @@ class TRexTrafficDriver(TrafficDriver):
             raise RuntimeError("UDP exchange hexadecimal bytes are noncanonical")
         validate_udp_exchange(packets, marker_bytes)
 
+    def _require_action_keys(self, spec: dict, action: str) -> None:
+        """Check the request shape and bind any RSS keys to the measured flow population."""
+        uses_mapping = self._lane_sources and action in {"run", "generation_start", "generation_finish"}
+        extra = {"lane_sources", "marker_ports"} if uses_mapping else set()
+        require_exact_keys(spec, _REMOTE_REQUEST_KEYS[action] | extra, f"TRex {action} request")
+        frozen = (list(self._lane_sources), list(self._marker_ports))
+        if extra and (spec["lane_sources"], spec["marker_ports"]) != frozen:
+            raise RuntimeError("generation flow sources differ from the probed RSS mapping")
+        if action == "generation_sample":
+            session = self._active_generation_session
+            if (session is None or spec["source_ports"] != list(self._marker_ports)
+                    or spec["generation_tag"] != session["initial_generation_tag"]):
+                raise RuntimeError("generation sample has no matching live source")
+
     def _validate_remote_request(self, spec: Dict[str, Any]) -> str:
         """Validate one complete endpoint request before starting SSH."""
         action = require_string(spec.get("action"), "TRex action")
         if action not in _REMOTE_REQUEST_KEYS or action not in _REMOTE_SUCCESS_KEYS:
             raise RuntimeError("trex remote action is undeclared")
-        require_exact_keys(spec, _REMOTE_REQUEST_KEYS[action], f"TRex {action} request")
+        self._require_action_keys(spec, action)
         self._require_exact_port_array(
             spec["ports"], self._all_port_ids, "TRex request ports"
         )
@@ -1350,27 +1342,37 @@ class TRexTrafficDriver(TrafficDriver):
             raise RuntimeError("trex admitted PGID demand differs from the workload")
         require_trex_capacity(identity, self._egress_port_ids, demand)
 
+    @staticmethod
+    def _require_captured_frames(payload: dict, counts: range, sizes: range) -> None:
+        """Admit the number, canonical hex encoding and complete Ethernet extent of the capture."""
+        frames = require_array(payload["frames"], "TRex captured frames")
+        if len(frames) not in counts:
+            raise RuntimeError("TRex capture has an invalid packet count")
+        for value in frames:
+            encoded = require_string(value, "TRex captured frame")
+            try:
+                frame = bytes.fromhex(encoded)
+            except ValueError as exc:
+                raise RuntimeError("TRex captured frame is not hexadecimal") from exc
+            if encoded != frame.hex() or len(frame) not in sizes:
+                raise RuntimeError("TRex captured an incomplete or oversized frame")
+
     def _validate_remote_success(
         self, payload: Dict[str, Any], action: str, request: Dict[str, Any]
     ) -> None:
         """Validate one response against its exact local request."""
+        if action == "generation_sample":
+            count, size = 4 * len(self._marker_ports), self.config.packet.packet_size
+            self._require_captured_frames(payload, range(count, count + 1), range(size, size + 1))
+            return
         if action == "minimum_frame":
             require_minimum_observation(payload, self._ingress_port_ids[0], self._egress_port_ids[0],
                                         request["trex_identity"], capture=request["capture"])
             return
         if action == "exchange_udp":
             self._validate_instrument_admission(payload, request)
-            frames = require_array(payload["frames"], "UDP exchange captured frames")
-            if len(frames) > len(request["packets"]) + 1:
-                raise RuntimeError("UDP exchange capture exceeded its packet bound")
-            for value in frames:
-                encoded = require_string(value, "UDP exchange captured frame")
-                try:
-                    frame = bytes.fromhex(encoded)
-                except ValueError as exc:
-                    raise RuntimeError("UDP exchange frame is not hexadecimal") from exc
-                if encoded != frame.hex() or not 14 <= len(frame) <= EXCHANGE_PACKET_BYTES + 14:
-                    raise RuntimeError("UDP exchange captured an incomplete or oversized frame")
+            self._require_captured_frames(payload, range(len(request["packets"]) + 2),
+                                          range(14, EXCHANGE_PACKET_BYTES + 15))
             return
         if action == "probe":
             probe_identity = require_trex_identity(
@@ -1407,10 +1409,10 @@ class TRexTrafficDriver(TrafficDriver):
                 - require_number(payload["start_monotonic"], "TRex start", minimum=0.0)
             ):
                 raise RuntimeError("trex elapsed duration omits the active generation interval")
-            tx_tags = _generation_counts(
+            tx_tags = generation_counts(
                 payload["generation_tag_counts"], "TRex TX generation tags"
             )
-            rx_tags = _generation_counts(
+            rx_tags = generation_counts(
                 payload["tag_counts"], "TRex RX generation tags"
             )
             if sum(tx_tags.values()) != tx_count or sum(rx_tags.values()) != rx_count:
@@ -1493,7 +1495,7 @@ class TRexTrafficDriver(TrafficDriver):
             )
             if require_string(
                 payload["timestamp_source"], "TRex resume timestamp source"
-            ) != _REMOTE_TIMESTAMP_SOURCE:
+            ) != REMOTE_TIMESTAMP_SOURCE:
                 raise RuntimeError("trex resume timestamp source is foreign")
         if action == "generation_pause_initial":
             require_number(payload["initial_pause_time"], "TRex initial pause", minimum=0.0)
@@ -1504,7 +1506,7 @@ class TRexTrafficDriver(TrafficDriver):
             )
             if require_string(
                 payload["timestamp_source"], "TRex pause timestamp source"
-            ) != _REMOTE_TIMESTAMP_SOURCE:
+            ) != REMOTE_TIMESTAMP_SOURCE:
                 raise RuntimeError("trex pause timestamp source is foreign")
         if action == "generation_finish":
             if payload["port_counter_baseline"] != request["port_counter_baseline"]:
@@ -1638,155 +1640,17 @@ class TRexTrafficDriver(TrafficDriver):
         """Apply the shared endpoint/consumer grammar to the admitted request's flow identities."""
         require_generation_flow_plan(
             value, request["ingress_streams"], request["num_flows"],
-            request["initial_generation_tag"], request["next_generation_tag"],
+            request["initial_generation_tag"], request["next_generation_tag"], request.get("lane_sources", ()),
         )
 
-    def _validate_generation_finish(self, payload: Dict[str, Any], request: Dict[str, Any]) -> None:
-        """Validate exact timing and PGID accounting at session completion."""
-        if require_string(
-            payload["generation_overlap_method"], "TRex overlap method"
-        ) != "orchestrator_controlled_sustained_overlap":
-            raise RuntimeError("trex overlap method is foreign")
-        if require_string(
-            payload["overlap_window_timestamp_source"],
-            "TRex overlap timestamp source",
-        ) != _REMOTE_TIMESTAMP_SOURCE:
-            raise RuntimeError("trex overlap timestamp source is foreign")
-        if require_string(
-            payload["expected_tx_count_source"], "TRex expected-TX source"
-        ) != "measured_generation_intervals":
-            raise RuntimeError("trex expected-TX source is not interval-measured")
-        start_sample = require_number(
-            payload["start_monotonic"], "TRex monotonic start", minimum=0.0
-        )
-        next_start = require_number(
-            payload["next_start_monotonic"], "TRex next monotonic start",
-            minimum=0.0,
-        )
-        initial_pause = require_number(
-            payload["initial_pause_monotonic"], "TRex initial pause sample",
-            minimum=0.0,
-        )
-        next_pause = require_number(
-            payload["next_pause_monotonic"], "TRex next pause sample",
-            minimum=0.0,
-        )
-        measured = require_number(
-            payload["overlap_window_ms_measured"], "TRex measured overlap",
-            minimum=0.0,
-        )
-        requested_overlap = require_int(
-            payload["requested_overlap_window_ms"],
-            "TRex requested overlap",
-            minimum=1,
-            maximum=_UINT32_MAX,
-        )
-        if (
-            next_start <= start_sample
-            or initial_pause <= next_start
-            or next_pause <= initial_pause
-            or abs(measured - ((initial_pause - next_start) * 1000.0)) > 0.001
-            or measured + 0.001 < requested_overlap
-        ):
-            raise RuntimeError("trex measured overlap timestamps disagree")
-        require_number(payload["next_start_time"], "TRex next wall start", minimum=0.0)
-        require_number(payload["initial_pause_time"], "TRex initial wall pause", minimum=0.0)
-        require_number(payload["next_pause_time"], "TRex next wall pause", minimum=0.0)
-        if require_int(
-            payload["steady_state_target_pps"], "TRex steady target", minimum=1,
-            maximum=_UINT32_MAX,
-        ) * 2 != require_int(
-            payload["overlap_aggregate_target_pps"],
-            "TRex overlap target", minimum=2, maximum=_UINT64_MAX,
-        ):
-            raise RuntimeError("trex overlap target arithmetic disagrees")
-        require_number(
-            payload["initial_duration_s_requested"],
-            "TRex requested initial duration", minimum=0.0,
-        )
-        plan = require_array(
-            payload["generation_flow_plan"], "TRex generation flow plan"
-        )
-        self._validate_generation_flow_plan(plan, request)
-        if plan != request["generation_flow_plan"]:
+    @staticmethod
+    def _validate_generation_finish(payload: Dict[str, Any], request: Dict[str, Any]) -> None:
+        """Check the completed populations against the exact plan retained at session start."""
+        if payload["generation_flow_plan"] != request["generation_flow_plan"]:
             raise RuntimeError("trex finished flow plan differs from its session")
-        expected_by_role = {
-            "pre_overlap": generation_flow_expected_tx(
-                request["pps"], len(self._ingress_port_ids), request["num_flows"], initial_pause - start_sample,
-            ),
-            "post_overlap": generation_flow_expected_tx(
-                request["pps"], len(self._ingress_port_ids), request["num_flows"], next_pause - next_start,
-            ),
-        }
-        plan_by_pgid = {row["pg_id"]: row for row in plan}
-        observed = require_object(
-            payload["generation_pgid_stats"], "TRex generation PGID stats"
-        )
-        if set(observed) != {str(value) for value in plan_by_pgid}:
-            raise RuntimeError("trex PGID observation membership disagrees")
-        tx_by_tag: Dict[int, int] = {}
-        rx_by_tag: Dict[int, int] = {}
-        for pg_text, item in observed.items():
-            row = require_object(item, "TRex generation PGID row")
-            require_exact_keys(
-                row,
-                {
-                    "generation_tag", "logical_name", "port_id", "flow_id",
-                    "role", "expected_tx", "tx_pkts", "rx_pkts",
-                },
-                "TRex generation PGID row",
-            )
-            expected = plan_by_pgid[int(pg_text)]
-            tag = require_int(
-                row["generation_tag"], "TRex PGID tag", minimum=0,
-                maximum=_GENERATION_TAG_MAX,
-            )
-            normalized_identity = {
-                "generation_tag": tag,
-                "logical_name": require_string(
-                    row["logical_name"], "TRex PGID logical name"
-                ),
-                "port_id": require_int(
-                    row["port_id"], "TRex PGID port", minimum=0,
-                    maximum=_UINT32_MAX,
-                ),
-                "flow_id": require_int(
-                    row["flow_id"], "TRex PGID flow", minimum=0,
-                    maximum=_UINT32_MAX,
-                ),
-                "role": require_string(row["role"], "TRex PGID role"),
-            }
-            if any(
-                observed_value != expected[field]
-                for field, observed_value in normalized_identity.items()
-            ):
-                raise RuntimeError("trex PGID identity disagrees with flow plan")
-            tx_packets = require_int(
-                row["tx_pkts"], "TRex PGID TX", minimum=0,
-                maximum=_UINT64_MAX,
-            )
-            rx_packets = require_int(
-                row["rx_pkts"], "TRex PGID RX", minimum=0,
-                maximum=_UINT64_MAX,
-            )
-            expected_tx = require_int(
-                row["expected_tx"], "TRex PGID expected TX", minimum=1, maximum=_UINT64_MAX,
-            )
-            if expected_tx != expected_by_role[normalized_identity["role"]]:
-                raise RuntimeError("trex PGID expected TX disagrees with its measured interval")
-            if (
-                rx_packets > tx_packets
-                or tx_packets * 100 < expected_tx * 95
-            ):
-                raise RuntimeError("trex PGID traffic achievement is incomplete")
-            tx_by_tag[tag] = tx_by_tag.setdefault(tag, 0) + tx_packets
-            rx_by_tag[tag] = rx_by_tag.setdefault(tag, 0) + rx_packets
-        if tx_by_tag != _generation_counts(
-            payload["generation_tag_counts"], "TRex TX generation tags"
-        ) or rx_by_tag != _generation_counts(
-            payload["tag_counts"], "TRex RX generation tags"
-        ):
-            raise RuntimeError("trex PGID aggregates disagree with generation totals")
+        require_generation_delivery(payload, request["ingress_streams"], request["num_flows"], request["pps"],
+                                    request["initial_generation_tag"], request["next_generation_tag"],
+                                    request.get("lane_sources", ()))
 
     def cancel_remote_action(self) -> None:
         """Request remote cancellation through EOF and retain bounded escalation."""

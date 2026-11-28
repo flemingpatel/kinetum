@@ -42,10 +42,11 @@ struct worker_packet_staging_domain {
 	std::size_t capacity{0u};		     ///< Aggregate active population, including outstanding ownership.
 	std::optional<std::size_t> future_capacity;  ///< Equal capacity for a source future role, or absent.
 	std::span<const packet_work_key> keys;	     ///< Sorted unique stage/phase identities; may be empty.
+	std::span<const uint8_t> local_keys{};	     ///< Optional per-key payload selection, one for a local receipt.
 };
 
 class worker_packet_staging;
-struct native_packet_slot;
+struct local_packet;
 
 /**
  * @brief Borrow one domain's swappable queue roles from the worker allocation.
@@ -70,7 +71,7 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 	template <typename payload>
 	using payload_queue = algo::work_queue_view<payload *>;	 ///< Typed owner-local pointer FIFO.
 	using packet_queue = payload_queue<packet_record>;	 ///< General-routing payload.
-	using native_queue = payload_queue<native_packet_slot>;	 ///< Worker-local native receipt.
+	using native_queue = payload_queue<local_packet>;	 ///< Worker-local native receipt.
 	static_assert(std::is_same_v<packet_queue::storage_type, native_queue::storage_type>);
 	using ready_queue = algo::work_queue_view<uint32_t>;  ///< Shared owner-local ready-key arithmetic.
 	static constexpr uint32_t NO_SERVICE = UINT32_MAX;    ///< No key currently borrowed by a service callback.
@@ -93,7 +94,7 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 		/**
 		 * @param storage Uninitialized pointer slots in the worker mapping.
 		 * @param capacity Exact physical extent shared by either payload type.
-		 * @param native Immutable worker representation selected at construction.
+		 * @param native Representation selected for this key at construction.
 		 */
 		key_state(packet_queue::storage_type *storage, std::size_t capacity, bool native) noexcept
 			: native_payload(native)
@@ -113,16 +114,17 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 				std::destroy_at(&queue.records);
 			}
 		}
-		/** @tparam payload Bound pointer type. @return The live FIFO, failing stop before a foreign-type access. */
+		/** @tparam payload Bound pointer type.
+		 * @return The live FIFO. A mismatched payload type terminates before access.
+		 */
 		template <typename payload>
 		[[nodiscard]] payload_queue<payload> &bound_queue() noexcept
 		{
-			static_assert(std::is_same_v<payload, native_packet_slot> ||
-				      std::is_same_v<payload, packet_record>);
-			if (native_payload != std::is_same_v<payload, native_packet_slot>) {
+			static_assert(std::is_same_v<payload, local_packet> || std::is_same_v<payload, packet_record>);
+			if (native_payload != std::is_same_v<payload, local_packet>) {
 				std::terminate();
 			}
-			if constexpr (std::is_same_v<payload, native_packet_slot>) {
+			if constexpr (std::is_same_v<payload, local_packet>) {
 				return queue.slots;
 			} else {
 				return queue.records;
@@ -300,70 +302,86 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 	template <typename consume_type>
 	void service_active(std::span<packet_record *> scratch, consume_type &&consume) noexcept
 	{
-		service_(scratch, consume);
+		service_(scratch.size(), [&](key_state &state, const auto &drain) noexcept {
+			drain(state.template bound_queue<packet_record>(), scratch, consume);
+		});
 	}
 
-	/**
-	 * @brief Service native slots with the same ready-key and reservation rules as full records.
-	 * @param scratch Worker-owned space for one bounded prefix.
-	 * @param consume Callback retaining or resolving each typed slot's existing reservation.
+	/** @brief Service mixed typed keys in the single original ready order and record budget.
+	 * @param records Caller-owned destinations for full records.
+	 * @param local Equally sized destinations for local receipts.
+	 * @param consume Nonthrowing callback accepting the exact payload bound to the key.
 	 */
 	template <typename consume_type>
-	void service_native(std::span<native_packet_slot *> scratch, consume_type &&consume) noexcept
+	void service_active(std::span<packet_record *> records, std::span<local_packet *> local,
+			    consume_type &&consume) noexcept
 	{
-		service_(scratch, consume);
+		if (!local.empty() && records.size() != local.size()) {
+			std::terminate();
+		}
+		service_(records.size(), [&](key_state &state, const auto &drain) noexcept {
+			if (state.native_payload) {
+				if (local.empty()) {
+					std::terminate();
+				}
+				drain(state.template bound_queue<local_packet>(), local, consume);
+			} else {
+				drain(state.template bound_queue<packet_record>(), records, consume);
+			}
+		});
 	}
 
     private:
-	/**
-	 * @brief Visit each initially ready key at most once using its bound payload type.
-	 * @param scratch Initialized pointer destinations defining the total service budget.
-	 * @param consume Nonthrowing owner callback.
+	/** @brief Visit the initial ready set once, borrowing each key's reservation across its callback.
+	 * @param budget Maximum pointers serviced in this domain this turn.
+	 * @param service Resolves the typed FIFO and its callback.
 	 */
-	template <typename payload, typename consume_type>
-	void service_(std::span<payload *> scratch, consume_type &consume) noexcept
+	template <typename service_type>
+	void service_(std::size_t budget, service_type service) noexcept
 	{
-		static_assert(
-			std::is_nothrow_invocable_v<consume_type &, const packet_work_key &, std::span<payload *const>>);
 		auto &role = *active_;
-		if (role.servicing != NO_SERVICE || scratch.size() > common::runtime_sizing::PACKET_MAX_BURST_SIZE) {
+		if (role.servicing != NO_SERVICE || budget > common::runtime_sizing::PACKET_MAX_BURST_SIZE) {
 			std::terminate();
 		}
-		if (!role.ready.has_value() || scratch.empty()) {
+		if (!role.ready || !budget) {
 			return;
 		}
 		std::size_t remaining_keys = role.ready->size();
-		std::size_t remaining_records = scratch.size();
-		while (remaining_keys != 0u && remaining_records != 0u) {
+		while (remaining_keys && budget) {
 			uint32_t key = NO_SERVICE;
 			if (!role.ready->try_pop(key) || key >= role.keys.size()) {
 				std::terminate();
 			}
 			auto &state = role.keys[key];
-			auto &queue = state.template bound_queue<payload>();
-			if (!state.claimed || queue.empty()) {
-				std::terminate();
-			}
-			const std::size_t count = queue.pop_batch(scratch.data(), remaining_records);
-			if (role.reservations > role.occupied || count > role.occupied - role.reservations) {
-				std::terminate();
-			}
-			role.reservations += count;
-			const bool requeued = !queue.empty();
-			if (requeued && !role.ready->try_push(key)) {
-				std::terminate();
-			}
-			role.servicing = key;
-			consume(keys_[key], std::span<payload *const>(scratch.data(), count));
-			role.servicing = NO_SERVICE;
-			if (!requeued) {
-				if (queue.empty()) {
-					state.claimed = false;
-				} else if (!role.ready->try_push(key)) {
+			service(state, [&](auto &queue, auto scratch, auto &consume) noexcept {
+				using pointer = typename decltype(scratch)::element_type;
+				using prefix_type = std::span<const pointer>;
+				static_assert(std::is_nothrow_invocable_v<decltype(consume), const packet_work_key &,
+									  prefix_type>);
+				if (!state.claimed || queue.empty()) {
 					std::terminate();
 				}
-			}
-			remaining_records -= count;
+				const auto count = queue.pop_batch(scratch.data(), budget);
+				if (role.reservations > role.occupied || count > role.occupied - role.reservations) {
+					std::terminate();
+				}
+				role.reservations += count;
+				const bool requeued = !queue.empty();
+				if (requeued && !role.ready->try_push(key)) {
+					std::terminate();
+				}
+				role.servicing = key;
+				consume(keys_[key], prefix_type(scratch.data(), count));
+				role.servicing = NO_SERVICE;
+				if (!requeued) {
+					if (queue.empty()) {
+						state.claimed = false;
+					} else if (!role.ready->try_push(key)) {
+						std::terminate();
+					}
+				}
+				budget -= count;
+			});
 			--remaining_keys;
 		}
 	}
@@ -513,11 +531,10 @@ class worker_packet_staging final {
 	 * @brief Construct one complete worker staging population before packet admission.
 	 * @param domains Sorted unique domains with exact capacities and sorted unique keys.
 	 * @param numa_node Exact nonnegative worker host-memory node.
-	 * @param native Whether the bound worker uses native slots for every staging key.
 	 * @return Complete owner, or shape/overflow/allocation failure with no live packet ownership.
 	 */
 	[[nodiscard]] static common::status_or<std::unique_ptr<worker_packet_staging>>
-	create(std::span<const worker_packet_staging_domain> domains, int32_t numa_node, bool native = false);
+	create(std::span<const worker_packet_staging_domain> domains, int32_t numa_node);
 	/** @brief A region and its roles have one reclamation owner. */
 	worker_packet_staging(const worker_packet_staging &) = delete;
 	/** @brief Reject duplicate region ownership. */

@@ -16,6 +16,7 @@ from ..engine.json_contract import (
     EXPECTED_TRANSITION_TYPES_BY_TEST,
     MAX_JSON_DOCUMENT_CHARACTERS,
     parse_exact_json_object,
+    read_transition_metrics,
     validate_test_suite_result,
     validate_transition_metric_record,
 )
@@ -386,18 +387,8 @@ class RunArtifacts:
         if not metrics_file.is_file():
             raise ValueError("transition metrics input is not a regular file")
 
-        records = []
-        with open(metrics_file, encoding="utf-8") as f:
-            for line in f:
-                if not line.endswith("\n") or not line[:-1]:
-                    raise ValueError(
-                        "transition metrics contain a malformed record boundary"
-                    )
-                record = parse_exact_json_object(
-                    line[:-1], "transition metrics record"
-                )
-                validate_transition_metric_record(record)
-                records.append(record)
+        with open(metrics_file, encoding="utf-8") as stream:
+            records = list(read_transition_metrics(stream))
 
         if not records:
             return
@@ -910,7 +901,8 @@ class RunArtifacts:
 
     def write_epoch_load(
         self, old: Optional[EpochLoadPhase], new: Optional[EpochLoadPhase],
-        applied: Optional[ApplyConfigResult], failure: str,
+        applied: Optional[ApplyConfigResult], failure: str, *, execution: Optional[dict] = None,
+        rss: Optional[dict] = None,
     ) -> None:
         """Retain bounded load witnesses even when the mutation or qualification fails.
 
@@ -924,6 +916,8 @@ class RunArtifacts:
             "new": new.evidence() if new is not None else None,
             "apply": asdict(applied) if applied is not None else None,
             "load_qualified": qualified, "failure": failure,
+            **({"rss": rss} if rss is not None else {}),
+            **({"execution": execution} if execution is not None else {}),
         }
         validate_epoch_load_evidence(payload)
         encoded = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
@@ -1036,6 +1030,7 @@ class RunArtifacts:
                     "completed_boundaries": result.epoch_test.completed_boundaries,
                     "protocol_faults_observed": result.epoch_test.protocol_faults_observed,
                     "backpressure_events": result.epoch_test.backpressure_events,
+                    "execution_transition_validated": result.epoch_test.execution_transition_validated,
                     "boundary_ordering_validated": (
                         result.epoch_test.boundary_ordering_validated
                     ),
@@ -1108,7 +1103,10 @@ class RunArtifacts:
                     raise RuntimeError("NAT exchange result contradicts its packet evidence")
             self._require_transition_artifacts(result)
             if result.epoch_test is not None and not result.dry_run:
-                require_epoch_load_artifact(self.output_dir, result.epoch_test.load_qualified, result.epoch_test.passed)
+                require_epoch_load_artifact(
+                    self.output_dir, result.epoch_test.load_qualified, result.epoch_test.passed,
+                    result.epoch_test.execution_transition_validated, result.epoch_test.boundary_count,
+                )
 
             with open(results_file, "x", encoding="utf-8") as f:
                 json.dump(data, f, allow_nan=False, indent=2, sort_keys=True)
@@ -1136,18 +1134,8 @@ class RunArtifacts:
         if not is_symlink_free_regular_file(metrics_file):
             raise RuntimeError("successful scenario omitted transition evidence")
 
-        observed = []
         with open(metrics_file, encoding="utf-8") as stream:
-            for line in stream:
-                if not line.endswith("\n") or not line[:-1]:
-                    raise RuntimeError(
-                        "transition evidence contains a malformed record boundary"
-                    )
-                record = parse_exact_json_object(
-                    line[:-1], "transition metrics record"
-                )
-                validate_transition_metric_record(record)
-                observed.append(record["transition_type"])
+            observed = [row["transition_type"] for row in read_transition_metrics(stream)]
         if sorted(observed) != expected:
             raise RuntimeError(
                 "successful scenario transition evidence is incomplete"

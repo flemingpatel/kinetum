@@ -60,18 +60,26 @@ def _configuration(stats: StatsResult) -> dict:
 
 def _plan_facts(plan: PlanTopologyMetadata) -> dict:
     """Return the authored worker placement and ring depths for the selected two-port circuit."""
-    if (not plan.content_hash or len(plan.workers) != 1 or len(plan.io_streams) != 2
-            or len(plan.ports) != 2 or len(plan.storage_domains) != 1):
+    count = len(plan.workers)
+    if (not plan.content_hash or count not in (1, 2) or plan.boundaries
+            or (len(plan.io_streams), len(plan.ports), len(plan.storage_domains)) != (2 * count, 2, 1)):
         raise ValueError("minimum-frame plan lacks its exact worker, port, stream or storage population")
-    worker, = plan.workers
-    directions = {s.direction for s in plan.io_streams}
     domain = plan.storage_domains[0].storage_domain_id
-    if worker.worker_index != 0 or worker.cpu < 0 or directions != {"IO_STREAM_DIRECTION_RX", "IO_STREAM_DIRECTION_TX"}:
-        raise ValueError("minimum-frame plan has foreign worker placement or stream directions")
-    if any(s.owning_worker_id != worker.worker_id or s.descriptor_count <= 0 or s.storage_domain_ids != (domain,)
-           for s in plan.io_streams):
-        raise ValueError("minimum-frame stream lacks its worker, descriptors or original storage domain")
-    return {"content_hash": plan.content_hash, "worker": asdict(worker),
+    if len({w.cpu for w in plan.workers}) != count:
+        raise ValueError("minimum-frame workers share a CPU")
+    for direction in ("RX", "TX"):
+        ports = {p.logical_port_id for p in plan.ports if p.direction == f"PORT_DIRECTION_{direction}_ONLY"}
+        streams = [s for s in plan.io_streams if s.direction == f"IO_STREAM_DIRECTION_{direction}"]
+        if (len(ports) != 1 or {s.logical_port_id for s in streams} != ports
+                or sorted(s.driver_queue_id for s in streams) != list(range(count))):
+            raise ValueError("minimum-frame queues differ from the selected two-port circuit")
+    for index, worker in enumerate(plan.workers):
+        streams = [s for s in plan.io_streams if s.owning_worker_id == worker.worker_id]
+        if (worker.worker_index != index or worker.cpu < 0 or len(streams) != 2
+                or {s.direction for s in streams} != {"IO_STREAM_DIRECTION_RX", "IO_STREAM_DIRECTION_TX"}
+                or any(s.descriptor_count <= 0 or s.storage_domain_ids != (domain,) for s in streams)):
+            raise ValueError("minimum-frame stream lacks its worker, descriptors or original storage domain")
+    return {"content_hash": plan.content_hash, "workers": [asdict(w) for w in plan.workers],
             "descriptors": {s.io_stream_id: s.descriptor_count for s in plan.io_streams}}
 
 
@@ -89,15 +97,17 @@ def _check_configuration(value: object, plan_hash: str) -> None:
 def _check_dut(row: dict, plan: PlanTopologyMetadata, deployment: str) -> None:
     """Correlate the saved binding and every counter used in the reduction with the packed plan."""
     _check_configuration(row["configuration"], plan.content_hash)
-    binding, = packet_binding_rows({"rows": [row["binding"]]}, 1)
-    worker, = plan.workers
-    expected = {s.io_stream_id: (worker.worker_index, worker.region_id, s.logical_port_id, s.driver_queue_id,
+    bindings = packet_binding_rows(row["bindings"], len(plan.workers))
+    plan.check_input_bindings(bindings)
+    workers = {w.worker_id: w for w in plan.workers}
+    expected = {s.io_stream_id: (workers[s.owning_worker_id].worker_index, workers[s.owning_worker_id].region_id,
+                                 s.logical_port_id, s.driver_queue_id,
                                  {"IO_STREAM_DIRECTION_RX": "rx", "IO_STREAM_DIRECTION_TX": "tx"}[s.direction])
                 for s in plan.io_streams}
     streams = require_array(row["streams"], "DUT stream counters")
     membership = {s["io_stream_id"]: (s["worker_index"], s["owning_region_id"], s["logical_port_id"],
                                       s["driver_queue_id"], s["direction"]) for s in streams}
-    if len(streams) != 2 or membership != expected:
+    if len(streams) != len(expected) or membership != expected:
         raise ValueError("DUT stream, queue or worker membership differs from its plan")
     ports = require_array(row["ports"], "DUT port counters")
     port_ids = {(p.logical_port_id, p.logical_name, p.io_driver_instance_id, p.driver_port_id) for p in plan.ports}
@@ -112,12 +122,11 @@ def _check_dut(row: dict, plan: PlanTopologyMetadata, deployment: str) -> None:
     if (observed["storage_domain_id"], observed["host_numa_node"], observed["buffer_count"]) != (
             domain.storage_domain_id, domain.host_numa_node, domain.buffer_count):
         raise ValueError("DUT storage ownership or NUMA placement differs from its plan")
-    if "native_route" in binding:
-        route = binding["native_route"]
-        if (deployment != "passthrough" or route["storage_domain_id"] != domain.storage_domain_id
-                or {s["io_stream_id"]: s["direction"] for s in streams} !=
-                {route["rx_stream_id"]: "rx", route["tx_stream_id"]: "tx"}):
-            raise ValueError("DUT native route differs from the exercised graph")
+    local_mode = ("WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE" if deployment == "passthrough"
+                  else "WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW")
+    if any(item["representation"] not in {local_mode, "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+           for binding in bindings for item in binding["inputs"]):
+        raise ValueError("DUT packet representation contradicts the forwarding workload")
     faults = require_object(row["faults"], "DUT protocol faults")
     require_exact_keys(faults, PROTOCOL_FAULT_CODES, "DUT protocol faults")
     for count in faults.values():
@@ -127,9 +136,9 @@ def _check_dut(row: dict, plan: PlanTopologyMetadata, deployment: str) -> None:
 
 def _dut_observation(stats: StatsResult, plan: PlanTopologyMetadata, deployment: str) -> dict:
     """Keep the native observations used for this endpoint and verify their source identities."""
-    if stats.packet_bindings is None or len(stats.packet_bindings) != 1:
+    if stats.packet_bindings is None:
         raise RuntimeError("minimum-frame workload lacks its actual worker binding")
-    row = {"configuration": _configuration(stats), "binding": stats.packet_bindings[0].wire_row(),
+    row = {"configuration": _configuration(stats), "bindings": {"rows": [b.wire_row() for b in stats.packet_bindings]},
            "collection_ns": stats.collection_monotonic_ns, "streams": [asdict(s) for s in stats.stream_stats],
            "ports": [asdict(p) for p in stats.port_stats], "domains": [asdict(d) for d in stats.storage_domain_stats],
            "engine_drops": stats.dropped_packets, "faults": stats.protocol_fault_counts}
@@ -139,12 +148,13 @@ def _dut_observation(stats: StatsResult, plan: PlanTopologyMetadata, deployment:
 
 def _reconcile(before: dict, after: dict, trial: dict) -> None:
     """Account for every timed frame using independently bracketed tester, NIC and worker observations."""
-    if any(before[key] != after[key] for key in ("configuration", "binding", "faults")):
+    if any(before[key] != after[key] for key in ("configuration", "bindings", "faults")):
         raise RuntimeError("DUT identity or fault counters changed during forwarding")
     ports = {row["logical_port_id"]: row for row in before["ports"]}
     final_ports = {row["logical_port_id"]: row for row in after["ports"]}
     streams = {row["io_stream_id"]: row for row in before["streams"]}
-    deltas = {}
+    stream_deltas = {"rx": [0, 0], "tx": [0, 0]}
+    port_deltas = {}
     opening = require_int(before["collection_ns"], "opening DUT collection", minimum=1, maximum=(1 << 64) - 1)
     closing = require_int(after["collection_ns"], "closing DUT collection", minimum=opening + 1, maximum=(1 << 64) - 1)
 
@@ -168,12 +178,16 @@ def _reconcile(before: dict, after: dict, trial: dict) -> None:
         publication(port, final, "observed_monotonic_ns")
         packets = delta(prior, row, "packets")
         refused = delta(prior, row, "rejected_packets")
-        port_deltas = {key: delta(port, final, key) for key in fields}
+        direction = row["direction"]
+        if direction not in port_deltas:
+            port_deltas[direction] = {key: delta(port, final, key) for key in fields}
         if delta(prior, row, "bytes") != packets * 60:
             raise RuntimeError("minimum-frame stream lengths or packet counters disagree")
-        deltas[row["direction"]] = (packets, refused, port_deltas)
-    received, rx_refused, rx_port = deltas["rx"]
-    accepted, tx_refused, tx_port = deltas["tx"]
+        stream_deltas[direction][0] += packets
+        stream_deltas[direction][1] += refused
+    received, rx_refused = stream_deltas["rx"]
+    accepted, tx_refused = stream_deltas["tx"]
+    rx_port, tx_port = port_deltas["rx"], port_deltas["tx"]
     dropped = delta(before, after, "engine_drops")
     if any((rx_port["rx_errors"], rx_port["rx_no_buffer"], tx_port["tx_errors"])):
         raise RuntimeError("DUT reported hardware errors or RX buffer exhaustion")
@@ -299,7 +313,7 @@ def _check_measured_trial(evidence: dict, run_root: Path, plan: PlanTopologyMeta
     before = evidence["before"]
     topology = metadata["worker_topology"]
     if (topology["runtime_generation"] != before["configuration"]["generation"]
-            or topology["bindings"]["rows"] != [before["binding"]]):
+            or topology["bindings"] != before["bindings"]):
         raise ValueError("minimum-frame worker binding differs from run metadata")
     _reconcile(before, evidence["after"], trial)
     rates = packet_rates(trial)

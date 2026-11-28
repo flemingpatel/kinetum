@@ -57,7 +57,6 @@ from kinetum_validation.config.types import (
 from kinetum_validation.engine.json_contract import (
     EXPECTED_BUILD_FEATURES,
     EXPECTED_PLATFORM_CAPABILITIES,
-    PROTOCOL_FAULT_CODE_ORDER,
     JsonContractError,
     require_object,
     validate_transition_metric_record,
@@ -68,7 +67,7 @@ from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrches
 from kinetum_validation.report.console import ConsoleReporter
 from kinetum_validation.report.artifacts import RunArtifacts
 from tests.traffic_fixtures import complete_trex_identity
-from .epoch_load_fixtures import qualified_load_evidence
+from .epoch_load_fixtures import qualified_load_evidence, transition_metric
 
 
 TREX_IDENTITY = complete_trex_identity()
@@ -76,94 +75,6 @@ TEST_PROCESS_CONFIG = ProcessConfig(
     runtime_root=Path("/opt/kinetum"),
     validation_root=Path("/var/tmp/kinetum-validation"),
 )
-
-
-def _make_record(
-    transition_type: TransitionType,
-    from_epoch: int,
-    to_epoch: int,
-    ack_gate_ns: int,
-    fanout_overflow: int = 0,
-) -> dict:
-    """Build a minimal transition_metrics.jsonl record."""
-    return {
-        "transition_type": transition_type.value,
-        "runtime_generation": 1,
-        "transition_generation": to_epoch,
-        "from_epoch": from_epoch,
-        "to_epoch": to_epoch,
-        "transition_state": "EPOCH_TRANSITION_STATE_IDLE",
-        "transition_success_blocked": False,
-        "counter_observations": {
-            "expected_workers": 1,
-            "before": {
-                "snapshot_id": f"snapshot.{from_epoch}", "active_epoch": from_epoch,
-                "collection_monotonic_ns": 100,
-                "workers": [{
-                    "worker_index": 0, "observation_epoch": from_epoch,
-                    "publication_generation": 1, "published_monotonic_ns": 100,
-                    "rx_packets": 100, "tx_packets": 100, "dropped_packets": 0,
-                    "rx_bytes": 6400, "tx_bytes": 6400, "fanout_overflow": 0,
-                }],
-            },
-            "after": {
-                "snapshot_id": f"snapshot.{to_epoch}", "active_epoch": to_epoch,
-                "collection_monotonic_ns": 200,
-                "workers": [{
-                    "worker_index": 0, "observation_epoch": to_epoch,
-                    "publication_generation": 2, "published_monotonic_ns": 200,
-                    "rx_packets": 1100, "tx_packets": 1100, "dropped_packets": 0,
-                    "rx_bytes": 70400, "tx_bytes": 70400, "fanout_overflow": fanout_overflow,
-                }],
-            },
-        },
-        "rx_packets_delta": 1000,
-        "tx_packets_delta": 1000,
-        "dropped_packets_delta": 0,
-        "protocol_fault_deltas": {
-            code: 0 for code in PROTOCOL_FAULT_CODE_ORDER
-        },
-        "boundary_epoch_stats": [
-            {
-                "boundary_id": "region_0->region_1",
-                "boundary_index": 0,
-                "transition_generation": to_epoch,
-                "from_epoch": from_epoch,
-                "to_epoch": to_epoch,
-                "cut_sequence": 1000,
-                "sender_phase": "BOUNDARY_SENDER_PHASE_OPEN",
-                "receiver_phase": "BOUNDARY_RECEIVER_PHASE_OPEN",
-                "data_enqueued_sequence_delta": 1000,
-                "data_dequeued_sequence_delta": 1000,
-                "cut_delivery_duration_ns": ack_gate_ns // 4,
-                "cut_drain_duration_ns": ack_gate_ns // 2,
-                "ack_gate_duration_ns": ack_gate_ns,
-                "data_backpressure_events_delta": 1,
-            }
-        ],
-        "region_epoch_stats": [
-            {
-                "region_id": 0,
-                "minimum_active_epoch": to_epoch,
-                "maximum_active_epoch": to_epoch,
-                "minimum_source_epoch": to_epoch,
-                "maximum_source_epoch": to_epoch,
-                "active_unretired": 0,
-                "future_unretired": 0,
-                "activated_participants": 1,
-                "worker_count": 1,
-                "fanout_overflow_delta": fanout_overflow,
-            },
-        ],
-        "stage_stats": [
-            {
-                "stage_id": "stage_0",
-                "in_packets_delta": 1000,
-                "out_packets_delta": 1000,
-                "dropped_packets_delta": 0,
-            },
-        ],
-    }
 
 
 def _distribution(value: int) -> dict:
@@ -220,7 +131,7 @@ def _epoch_benchmark_summary() -> dict:
         "trex_identity": None,
         "scenario_metrics": scenario_metrics,
         "transition_metrics": _compute_transition_metrics([
-            _make_record(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
+            transition_metric(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
         ]),
     }
 
@@ -316,7 +227,7 @@ def _epoch_test_result_artifact() -> dict:
             "completed_boundaries": 1,
             "protocol_faults_observed": 0,
             "backpressure_events": 0,
-            "boundary_ordering_validated": True,
+            "execution_transition_validated": True, "boundary_ordering_validated": True,
             "load_qualified": True,
             "message": "exact",
         },
@@ -457,17 +368,17 @@ def _metrics_case():
         # 1 epoch (ack_gate_ns=300), 2 rollback_apply_v1 (100, 500),
         # 1 rollback_full (200), and 1 commit-confirmed timeout rollback (400)
         records = [
-            _make_record(TransitionType.EPOCH, 1, 2, ack_gate_ns=300),
-            _make_record(TransitionType.ROLLBACK_APPLY_V1, 2, 3, ack_gate_ns=100),
-            _make_record(
+            transition_metric(TransitionType.EPOCH, 1, 2, ack_gate_ns=300),
+            transition_metric(TransitionType.ROLLBACK_APPLY_V1, 2, 3, ack_gate_ns=100),
+            transition_metric(
                 TransitionType.ROLLBACK_APPLY_V1,
                 5,
                 6,
                 ack_gate_ns=500,
                 fanout_overflow=2,
             ),
-            _make_record(TransitionType.ROLLBACK_FULL, 6, 7, ack_gate_ns=200),
-            _make_record(
+            transition_metric(TransitionType.ROLLBACK_FULL, 6, 7, ack_gate_ns=200),
+            transition_metric(
                 TransitionType.COMMIT_CONFIRMED_TIMEOUT_ROLLBACK,
                 7,
                 8,
@@ -563,45 +474,10 @@ def _epoch_benchmark_case(inclusion_policy: str):
             (run_root / "test_results.json").write_text(
                 json.dumps(result, allow_nan=False) + "\n", encoding="utf-8"
             )
+            evidence = qualified_load_evidence(run_root, target_pps=100, record_execution=True, ack_gate_ns=ack_gate_ns)
             (run_root / "epoch_load.json").write_text(
-                json.dumps(qualified_load_evidence(run_root, target_pps=100), allow_nan=False) + "\n",
+                json.dumps(evidence, allow_nan=False) + "\n",
                 encoding="utf-8",
-            )
-            record = _make_record(TransitionType.EPOCH, 1, 2, ack_gate_ns)
-            observations = record["counter_observations"]
-            observations["expected_workers"] = 3
-            for endpoint in ("before", "after"):
-                original = observations[endpoint]["workers"][0]
-                total = original["rx_packets"]
-                observations[endpoint]["workers"] = [
-                    {
-                        **original, "worker_index": index,
-                        "rx_packets": rx, "tx_packets": tx,
-                        "rx_bytes": rx * 64, "tx_bytes": tx * 64,
-                    }
-                    for index, (rx, tx) in enumerate(((total // 2, 0), (total // 2, 0), (0, total)))
-                ]
-            boundary = record["boundary_epoch_stats"][0]
-            record["boundary_epoch_stats"] = [
-                {
-                    **boundary, "boundary_id": f"boundary.acl{index}.nat", "boundary_index": index,
-                    "cut_sequence": 100, "data_enqueued_sequence_delta": 500,
-                    "data_dequeued_sequence_delta": 500, "data_backpressure_events_delta": 0,
-                }
-                for index in range(2)
-            ]
-            region = record["region_epoch_stats"][0]
-            record["region_epoch_stats"] = [{**region, "region_id": index} for index in range(3)]
-            record["stage_stats"] = [
-                {"stage_id": name, "in_packets_delta": count, "out_packets_delta": count, "dropped_packets_delta": 0}
-                for name, count in (
-                    ("rx0", 500), ("parse0", 500), ("acl0", 500),
-                    ("rx1", 500), ("parse1", 500), ("acl1", 500),
-                    ("nat", 1000), ("qos", 1000), ("tx", 1000),
-                )
-            ]
-            (run_root / "transition_metrics.jsonl").write_text(
-                json.dumps(record, allow_nan=False) + "\n", encoding="utf-8"
             )
         yield root
 
@@ -616,7 +492,8 @@ class TestBenchmarkAggregation(unittest.TestCase):
             run = root / "run_001"
             result = json.loads((run / "test_results.json").read_text())
             validate_benchmark_epoch_load(result, manifest, run)
-            (run / "epoch_load.json").write_text(json.dumps(qualified_load_evidence(run)), encoding="utf-8")
+            evidence = qualified_load_evidence(run, record_execution=True)
+            (run / "epoch_load.json").write_text(json.dumps(evidence), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "targets differ"):
                 validate_benchmark_epoch_load(result, manifest, run)
             (run / "epoch_load.json").unlink()
@@ -817,7 +694,7 @@ class TestTransitionSummaryPerType(unittest.TestCase):
 
     def test_transition_record_requires_positive_dp_ingress(self):
         """Transition ingress must be positive and uint64-representable."""
-        record = _make_record(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
+        record = transition_metric(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
         record["rx_packets_delta"] = 0
 
         with self.assertRaisesRegex(JsonContractError, "below its minimum"):
@@ -829,7 +706,7 @@ class TestTransitionSummaryPerType(unittest.TestCase):
 
     def test_transition_counters_preserve_their_actual_observation_window(self):
         """A late rollback observer names its earlier baseline without fabricating candidate-only counters."""
-        record = _make_record(TransitionType.GUARDRAILS_ROLLBACK, 2, 3, ack_gate_ns=300)
+        record = transition_metric(TransitionType.GUARDRAILS_ROLLBACK, 2, 3, ack_gate_ns=300)
         before = record["counter_observations"]["before"]
         before["active_epoch"] = 1
         before["snapshot_id"] = "baseline"
@@ -841,7 +718,7 @@ class TestTransitionSummaryPerType(unittest.TestCase):
 
     def test_transition_counter_population_and_totals_are_required(self):
         """Missing workers and deltas disconnected from their source endpoints fail admission."""
-        record = _make_record(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
+        record = transition_metric(TransitionType.EPOCH, 1, 2, ack_gate_ns=300)
         record["counter_observations"]["expected_workers"] = 2
         with self.assertRaisesRegex(JsonContractError, "exact worker population"):
             validate_transition_metric_record(record)

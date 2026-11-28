@@ -304,13 +304,12 @@ static inline const char *kinetum_strerror(kinetum_error error)
 // =============================================================================
 // Packet callback batches
 //
-// The runtime owns one provider-neutral packet record per packet. Callbacks see
-// a transient structure-of-arrays projection of those exact records; there is
-// no native-provider handle, hidden packet object, or second disposition field.
+// The runtime owns the admitted packet state. Callbacks borrow one complete
+// occupied structure-of-arrays batch. Native handles remain provider-private.
 // =============================================================================
 
 /**
- * @brief Exact transient view of already-owned packet records.
+ * @brief Exact transient view of the occupied packet prefix.
  *
  * The callback's return mask selects forwarded lanes. Bit i clear drops record
  * i unless active ingest successfully retained that lane through retain_input.
@@ -326,17 +325,18 @@ static inline const char *kinetum_strerror(kinetum_error error)
  * does not permit replacing the backing, resizing a packet, or changing
  * structural packet facts that have no mutable lane. Parsed addresses, ports,
  * protocol, DSCP, offsets, flags, flow hash, output port, next stage, and user
- * metadata are mutable and are published back to the sole packet record after
- * the callback. L3/L4 offsets must remain within `len`, DSCP is six bits,
- * `user_meta_valid` is zero or one, and platform flags use only the documented
- * platform mask. TCP and UDP facts are exclusive and must agree with `proto`;
- * every L4 or fragment fact requires IPv4, while an unparsed packet carries
+ * metadata are mutable. After complete callback validation, results needed by
+ * subsequent observers are published to the packet's authoritative state.
+ * L3/L4 offsets must remain within `len`. DSCP is six bits, `user_meta_valid`
+ * is zero or one, and platform flags use only the documented platform mask.
+ * TCP and UDP facts are exclusive and must agree with `proto`. Every L4 or
+ * fragment fact requires IPv4, while an unparsed packet carries
  * neither a protocol nor parsed flags. Violating runtime authority is a module
  * contract fault.
  *
  * `user_meta`, `user_meta_valid`, and `user_flags` are persistent module-owned
- * packet state. The runtime copies them from each record before the callback
- * and copies them back afterward. Fan-out clones receive independent snapshots
+ * packet state. The runtime presents their current values to each callback
+ * and preserves its validated updates for subsequent observers. Fan-out clones receive independent snapshots
  * of those values at clone time and may diverge without cross-branch writes.
  */
 typedef struct KINETUM_ALIGNED kinetum_batch {

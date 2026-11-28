@@ -36,12 +36,14 @@
 #include "src/common/status_or.hpp"
 #include "src/dp/dp_engine.hpp"
 #include "src/dp/module/module_runtime_generation.hpp"
+#include "src/dp/local_packet.hpp"
 #include "src/dp/packet.hpp"
 #include "src/provider/compiled_provider_topology.hpp"
 #include "src/quark/host_probe.hpp"
 #include "tests/module_abi_test_harness.hpp"
 #include "tests/packet_record_test_harness.hpp"
 #include "tests/packet_runtime_test_fixture.hpp"
+#include "tests/test_dp_helpers.hpp"
 #include "tests/test_active_helpers.hpp"
 
 #if !defined(KINETUM_TEST_MODULE_PATH) || !defined(KINETUM_TEST_ACTIVE_MODULE_PATH) || \
@@ -463,6 +465,97 @@ TEST(module_execution_views, rejected_batch_records_all_mismatches_without_forei
 		}
 	}
 	EXPECT_TRUE(found_batches);
+}
+
+/** @brief Every occupied mapped lane carries its original bytes and opaque metadata through the same SDK call. */
+TEST(module_execution_views, mapped_lanes_preserve_visible_fields_and_validate_the_entire_prefix)
+{
+	auto context = test::exact_module_test_context::create("test_module", KINETUM_TEST_MODULE_PATH,
+							       direct_module_resources(), "module@lane_0", 0u, 1u);
+	ASSERT_TRUE(context.is_ok()) << context.error().message();
+	auto module = std::move(context).value();
+	ASSERT_TRUE(module->prepare_and_activate(TEST_ACTIVE_EPOCH, R"({"route_to_stage":9})").is_ok());
+	constexpr local_packet_fields ALL{local_packet_fields::ALL};
+	std::array<std::array<std::byte, ALL.size()>, KINETUM_MAX_BURST> fields{};
+	std::array<std::array<uint8_t, 64>, KINETUM_MAX_BURST> bytes{};
+	std::array<local_packet, KINETUM_MAX_BURST> packets{};
+	std::array<local_packet *, KINETUM_MAX_BURST> lanes{};
+	for (std::size_t i = 0; i < packets.size(); ++i) {
+		auto &packet = packets[i];
+		packet = {.view = {&packet, &fields[i], 64u, 0u},
+			  .timestamp_ns = 101u + i,
+			  .epoch = TEST_ACTIVE_EPOCH,
+			  .data = bytes[i].data(),
+			  .fields = fields[i].data()};
+		packet_private metadata;
+		reset_packet_private(metadata);
+		metadata.user_meta = UINT64_C(0x1200340056007800) + i;
+		metadata.user_meta_valid = 1u;
+		metadata.flow_hash = static_cast<uint32_t>(17u * i + 3u);
+		metadata.user_flags = static_cast<uint32_t>(i);
+		ALL.save(packet.fields, metadata);
+		lanes[i] = &packet;
+	}
+	module_batch_scratch scratch{};
+	for (const uint16_t count : std::array<uint16_t, 3>{0u, 1u, KINETUM_MAX_BURST}) {
+		const auto mask = execute_local_module_batch(*module->context().epoch_store, 1u, 0, 123u,
+							     {lanes.data(), count}, scratch,
+							     {.ingress = 2u, .input = ALL, .output = ALL});
+		EXPECT_EQ(mask, KINETUM_FORWARD_MASK(count));
+		for (uint16_t i = 0; i < count; ++i) {
+			EXPECT_EQ(scratch.batch.data[i], bytes[i].data());
+			EXPECT_EQ(scratch.batch.next_stage[i], 9u);
+			const auto state = packets[i].metadata(ALL, 2u);
+			EXPECT_EQ(state.user_meta, UINT64_C(0x1200340056007800) + i);
+			EXPECT_EQ(state.flow_hash, 17u * i + 3u);
+			EXPECT_EQ(state.user_flags, i);
+		}
+	}
+	const auto retained = fields;
+	packets.back().epoch = TEST_ACTIVE_EPOCH - 1u;
+	EXPECT_EQ(execute_local_module_batch(*module->context().epoch_store, 1u, 0, 124u, lanes, scratch,
+					     {.ingress = 2u, .input = ALL, .output = ALL}),
+		  0u);
+	EXPECT_EQ(fields, retained);
+	EXPECT_EQ(module->context().epoch_store->diagnostics_after_quiescence().mismatch_count, 1u);
+}
+
+/** @brief A second parser takes its tuple from current bytes and leaves the module's private state and egress intact. */
+TEST(module_execution_views, mapped_packet_reparse_preserves_private_state_and_uses_current_bytes)
+{
+	auto context = test::exact_module_test_context::create("test_module", KINETUM_TEST_MODULE_PATH,
+							       direct_module_resources());
+	ASSERT_TRUE(context.is_ok()) << context.error().message();
+	auto module = std::move(context).value();
+	ASSERT_TRUE(module->prepare_and_activate(TEST_ACTIVE_EPOCH, R"({"rewrite_metadata":true})").is_ok());
+	auto frame = build_eth_ipv4_udp(UINT32_C(0x0a000001), UINT32_C(0xc0a80101), 1234u, 53u, 10u, {UINT8_C(0x71)});
+	constexpr local_packet_fields ALL{local_packet_fields::ALL};
+	std::array<std::byte, ALL.size()> fields{};
+	local_packet receipt{.view = {&frame, &fields, static_cast<uint32_t>(frame.size()), 0u},
+			     .timestamp_ns = 21u,
+			     .epoch = TEST_ACTIVE_EPOCH,
+			     .data = frame.data(),
+			     .fields = fields.data()};
+	auto parsed = receipt.metadata({}, 2u);
+	ASSERT_EQ(parse_packet_ipv4(receipt.data, receipt.view.length, parsed), packet_mechanism_outcome::FORWARDED);
+	ALL.save(receipt.fields, parsed);
+	const std::array<local_packet *, 1> lane{&receipt};
+	module_batch_scratch scratch{};
+	ASSERT_EQ(execute_local_module_batch(*module->context().epoch_store, 0u, 0, 123u, lane, scratch,
+					     {.ingress = 2u, .input = ALL, .output = ALL}),
+		  1u);
+	auto changed = receipt.metadata(ALL, 2u);
+	EXPECT_EQ(changed.flow_hash, UINT32_C(0x10203040));
+	ASSERT_EQ(parse_packet_ipv4(receipt.data, receipt.view.length, changed), packet_mechanism_outcome::FORWARDED);
+	EXPECT_EQ(changed.flow_hash, parsed.flow_hash);
+	EXPECT_EQ(changed.src_ipv4, parsed.src_ipv4);
+	EXPECT_EQ(changed.user_meta, UINT64_C(0x1122334455667788));
+	EXPECT_EQ(changed.user_flags, UINT32_C(0xa5a55a5a));
+	EXPECT_EQ(changed.egress_port, 7u);
+	changed.flow_hash = UINT32_C(0x10203040);
+	EXPECT_EQ(parse_packet_ipv4(receipt.data, 1u, changed), packet_mechanism_outcome::REJECTED);
+	EXPECT_EQ(changed.flow_hash, UINT32_C(0x10203040));
+	EXPECT_EQ(changed.src_ipv4, 0u);
 }
 
 /** @brief A reused SoA and poisoned unused pointer lanes cannot affect the exact occupied prefix. */

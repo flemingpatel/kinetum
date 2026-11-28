@@ -971,7 +971,7 @@ add_library(kinetum_packet_runtime STATIC
   src/dp/epoch/epoch_transition_preparation.cpp
   src/dp/epoch/epoch_transition_staging.cpp
   src/dp/worker_packet_staging.cpp
-  src/dp/worker_native_handoff.cpp
+  src/dp/local_packet.cpp
   src/dp/epoch/frozen_transition_participants.cpp
   src/dp/epoch/worker_boundary_receiver.cpp
   src/dp/epoch/worker_boundary_sender.cpp
@@ -1282,8 +1282,19 @@ if(KINETUM_ENABLE_TESTS)
     OUTPUT_NAME "kinetum_test_provider_component_cpp"
   )
 
-  # The test decorator uses the unchanged host factories through a private
-  # query name. The production host target and its ABI remain unchanged.
+  # Exercise the original signed queue and transition factories through private test projections.
+  add_library(kinetum_test_udp_base OBJECT src/provider/components/udp/udp_component.cpp)
+  kinetum_configure_owned_target(kinetum_test_udp_base)
+  kinetum_configure_provider_component_input_target(kinetum_test_udp_base)
+  target_link_libraries(kinetum_test_udp_base PRIVATE kinetum_provider_component_abi)
+  target_compile_definitions(kinetum_test_udp_base PRIVATE
+    kinetum_provider_component_query=kinetum_test_udp_component_query
+  )
+  add_library(kinetum_test_mapped_udp_component SHARED tests/provider_components/test_mapped_udp_component.cpp)
+  kinetum_configure_owned_target(kinetum_test_mapped_udp_component)
+  kinetum_configure_provider_component_target(kinetum_test_mapped_udp_component)
+  target_link_libraries(kinetum_test_mapped_udp_component PRIVATE kinetum_test_udp_base kinetum_provider_udp_impl_objects)
+
   add_library(kinetum_test_partial_host_base OBJECT
     src/provider/components/host/host_component.cpp
   )
@@ -1625,7 +1636,7 @@ if(KINETUM_ENABLE_TESTS)
     tests/test_worker_runtime_telemetry.cpp
     tests/test_epoch_transition_staging.cpp
     tests/test_worker_packet_staging.cpp
-    tests/test_worker_native_handoff.cpp
+    tests/test_local_packet.cpp
     tests/test_numa_layout.cpp
     tests/test_numa_memory.cpp
     tests/test_worker_numa_placement.cpp
@@ -1718,6 +1729,7 @@ if(KINETUM_ENABLE_TESTS)
     KINETUM_TEST_PROVIDER_COMPONENT_PATH="$<TARGET_FILE:kinetum_test_provider_component>"
     KINETUM_TEST_PROVIDER_HOST_PROOF_FAILURE_PATH="$<TARGET_FILE:kinetum_test_provider_component_host_proof_failure>"
     KINETUM_TEST_PROVIDER_COMPONENT_CPP_PATH="$<TARGET_FILE:kinetum_test_provider_component_cpp>"
+    KINETUM_TEST_MAPPED_UDP_COMPONENT_PATH="$<TARGET_FILE:kinetum_test_mapped_udp_component>"
     KINETUM_TEST_PARTIAL_TRANSITION_COMPONENT_PATH="$<TARGET_FILE:kinetum_test_partial_transition_component>"
     KINETUM_TEST_PROVIDER_COMPONENT_MULTI_PATH="$<TARGET_FILE:kinetum_test_provider_component_multi>"
     KINETUM_TEST_PROVIDER_NODELETE_PATH="$<TARGET_FILE:kinetum_test_provider_component_nodelete>"
@@ -1767,6 +1779,7 @@ if(KINETUM_ENABLE_TESTS)
     kinetum_test_provider_component
     kinetum_test_provider_component_host_proof_failure
     kinetum_test_provider_component_cpp
+    kinetum_test_mapped_udp_component
     kinetum_test_partial_transition_component
     kinetum_test_provider_component_multi
     kinetum_test_provider_component_nodelete

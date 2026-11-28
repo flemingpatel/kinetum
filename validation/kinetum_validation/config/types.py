@@ -82,7 +82,7 @@ class DeploymentMode(Enum):
                  - Uses the mandatory explicit module-free bootstrap snapshot
                  - Does not admit module-configuration transition scenarios
 
-    PARSER_QOS: One PCI worker forwarding through the IPv4 parser and QoS module.
+    PARSER_QOS: PCI forwarding through the IPv4 parser and QoS module on each ingress lane.
 
     FAN_IN_EDGE_GATEWAY: Multi-ingress edge pipeline with fan-in join
                     - Each ingress worker executes RX, parsing, and ACL
@@ -195,11 +195,17 @@ class TrafficDriverType(Enum):
     TREX = "trex"
 
 
-def minimum_frame_shape_errors(test_type: TestType, packet_size: int, num_flows: int, all_sizes: bool) -> List[str]:
-    """Require the one physical population used for minimum-frame validation and its benchmark records."""
+def packet_shape_errors(deployment: DeploymentMode, topology: StreamTopologyProfile, test_type: TestType,
+                        packet_size: int, num_flows: int, all_sizes: bool) -> List[str]:
+    """Admit the packet population used by the selected deployment, topology and workload."""
     if test_type == TestType.MINIMUM_FRAME and (
             packet_size != 64 or num_flows != CONSTANTS.MINIMUM_FRAME_FLOWS or all_sizes is not False):
         return ["minimum-frame requires --packet-size 64 and --num-flows 64 without --all-sizes"]
+    if topology == StreamTopologyProfile.RX_RSS_2:
+        if deployment == DeploymentMode.PARSER_QOS and test_type == TestType.EPOCH and num_flows != 64:
+            return ["parser-qos RSS epoch requires --num-flows 64 (32 measured flows per queue)"]
+        if num_flows < CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS:
+            return [f"--stream-topology rx-rss-2 requires --num-flows >= {CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}"]
     return []
 
 
@@ -448,11 +454,14 @@ def required_scenario_example_files(
 _D430_HARDWARE = "hardware_inventory_cloudlab_d430.pbtxt"
 
 
-def _forwarding_pci(binding: str) -> BackendProfile:
+def _forwarding_pci(binding: str, rss_binding: Optional[str] = None) -> BackendProfile:
     """Bind one d430 ingress/return pair using the gateway's hardware inventory."""
+    bindings = {(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED): binding}
+    if rss_binding is not None:
+        bindings[StreamTopologyProfile.RX_RSS_2, StorageProfile.SHARED] = rss_binding
     return BackendProfile(
         backend_type=BackendType.DPDK_PCI,
-        bindings_files={(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED): binding},
+        bindings_files=bindings,
         hw_file=_D430_HARDWARE,
         ports=(PortSpec("wan0", "", "rx", peer_iface="enp6s0f0np0", peer_ip="10.10.1.1", traffic_port_id=0),
                PortSpec("lan0", "", "tx", peer_iface="enp6s0f1np1", peer_ip="10.10.3.2", traffic_port_id=1)),
@@ -494,11 +503,14 @@ DEPLOYMENT_SPECS: Dict[DeploymentMode, DeploymentSpec] = {
         },
     ),
     DeploymentMode.PARSER_QOS: DeploymentSpec(
-        example_dir="parser_qos", source_root="fixtures", supported_tests=frozenset({TestType.MINIMUM_FRAME}),
+        example_dir="parser_qos", source_root="fixtures",
+        supported_tests=frozenset({TestType.MINIMUM_FRAME, TestType.EPOCH}),
         pipeline_file="parser_qos.axiom.pbtxt", config_snapshot="config_snapshot.pbtxt",
         config_snapshot_v2="config_snapshot_v2.pbtxt", guardrails_degradation_snapshot=None,
         regions=1, needs_modules=True,
-        backend_profiles={BackendType.DPDK_PCI: _forwarding_pci("parser_qos_pci_bindings.pbtxt")},
+        backend_profiles={BackendType.DPDK_PCI: _forwarding_pci(
+            "parser_qos_pci_bindings.pbtxt", "parser_qos_pci_rx_rss_2_bindings.pbtxt",
+        )},
     ),
     DeploymentMode.FAN_IN_EDGE_GATEWAY: DeploymentSpec(
         example_dir="fan_in_edge_gateway",
@@ -972,8 +984,9 @@ class TestConfig:
     def workload_errors(self) -> List[str]:
         """Check the physical population before opening a run or mutating the tester."""
         errors = self.spec.scenario_errors(self.test_type, self.backend.backend_type)
-        errors.extend(minimum_frame_shape_errors(
-            self.test_type, self.packet.packet_size, self.packet.num_flows, self.packet.all_sizes,
+        errors.extend(packet_shape_errors(
+            self.deployment, self.stream_topology, self.test_type, self.packet.packet_size, self.packet.num_flows,
+            self.packet.all_sizes,
         ))
         return errors
 
@@ -1173,6 +1186,7 @@ class EpochTestResult:
     completed_boundaries: Optional[int] = None
     protocol_faults_observed: Optional[int] = None
     backpressure_events: Optional[int] = None
+    execution_transition_validated: bool = False
     boundary_ordering_validated: bool = False
     load_qualified: bool = False
     message: str = ""

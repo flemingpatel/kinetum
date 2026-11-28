@@ -1472,6 +1472,7 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 	ASSERT_EQ(tx.native_storage->owner, &storage.storage()->operations());
 	ASSERT_NE(rx.receive_native, nullptr);
 	ASSERT_NE(tx.transmit_native, nullptr);
+	ASSERT_NE(rx.native_storage->map_writable, nullptr);
 	auto &first = pool.objects[0].mbuf;
 	auto &second = pool.objects[1].mbuf;
 	std::array<kinetum_packet_native_view, 3> views{};
@@ -1487,6 +1488,18 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 		EXPECT_EQ(received.rejected_count, 0u);
 		EXPECT_EQ(views[2].handle, nullptr);
 		EXPECT_EQ(views[2].length, 0u);
+		std::array<uint8_t *, 2> mapped{};
+		EXPECT_EQ(rx.native_storage->map_writable(rx.native_storage->owner->state, views.data(), 2u,
+							  mapped.data()),
+			  1u);
+		EXPECT_EQ(mapped[0], rte_pktmbuf_mtod(&first, uint8_t *));
+		EXPECT_EQ(mapped[1], rte_pktmbuf_mtod(&second, uint8_t *));
+		const auto saved = views[1].data_start;
+		views[1].data_start = nullptr;
+		EXPECT_EQ(rx.native_storage->map_writable(rx.native_storage->owner->state, views.data(), 2u,
+							  mapped.data()),
+			  0u);
+		views[1].data_start = saved;
 	}
 	native_transmit_fixture dispatch(1);
 	EXPECT_EQ(tx.transmit_native(tx.state, views.data(), 2u), 1u);

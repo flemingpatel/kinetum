@@ -18,6 +18,22 @@
 
 namespace kinetum::dp
 {
+void local_packet_fields::load(const std::byte *bytes, packet_private &metadata) const noexcept
+{
+	visit_(metadata, [&](auto &value) noexcept {
+		std::memcpy(&value, bytes, sizeof(value));
+		bytes += sizeof(value);
+	});
+}
+
+void local_packet_fields::save(std::byte *bytes, const packet_private &metadata) const noexcept
+{
+	visit_(metadata, [&](const auto &value) noexcept {
+		std::memcpy(bytes, &value, sizeof(value));
+		bytes += sizeof(value);
+	});
+}
+
 namespace
 {
 
@@ -73,17 +89,18 @@ template <bool active>
 }
 
 /**
- * @brief Project one exact record into an occupied SoA lane.
- * @param packet Exact provider-neutral packet authority.
+ * @brief Project the complete callback input into one occupied SoA lane.
+ * @param metadata Authoritative visible packet state.
+ * @param data Borrowed writable bytes.
+ * @param length Exact admitted extent.
  * @param index Occupied lane selected by the batch owner.
  * @param batch Worker-owned scratch whose lane is completely overwritten.
  */
-KINETUM_ALWAYS_INLINE void project_record_to_batch(const packet_record &packet, uint16_t index,
-						   kinetum_batch_t &batch) noexcept
+KINETUM_ALWAYS_INLINE void project_batch_lane(const packet_private &metadata, uint8_t *data, uint32_t length,
+					      uint16_t index, kinetum_batch_t &batch) noexcept
 {
-	const auto &metadata = packet.metadata;
-	batch.data[index] = packet.storage.data;
-	batch.len[index] = packet.storage.length;
+	batch.data[index] = data;
+	batch.len[index] = length;
 	batch.l3_off[index] = metadata.ip_offset;
 	batch.l4_off[index] = metadata.l4_offset;
 	batch.src_ip[index] = metadata.src_ipv4;
@@ -103,6 +120,33 @@ KINETUM_ALWAYS_INLINE void project_record_to_batch(const packet_record &packet, 
 	batch.user_meta_valid[index] = metadata.user_meta_valid != 0 ? 1 : 0;
 }
 
+/** @brief Independently owned inputs that foreign batch storage must echo exactly. */
+struct batch_lane_identity {
+	uint8_t *data;	     ///< Borrowed range.
+	uint32_t length;     ///< Immutable extent.
+	uint16_t ingress;    ///< Original logical port.
+	uint64_t timestamp;  ///< Source turn stamp.
+	uint64_t epoch;	     ///< Owner generation of this packet credit.
+};
+
+/** @return Immutable ABI inputs from the full provider record.
+ * @param packet Full record under its original owner.
+ */
+KINETUM_ALWAYS_INLINE batch_lane_identity lane_identity(const packet_record &packet, uint16_t) noexcept
+{
+	return {packet.storage.data, packet.storage.length, packet.metadata.ingress_port, packet.metadata.timestamp_ns,
+		packet.metadata.epoch};
+}
+
+/** @return Immutable ABI inputs from a mapped receipt and its bound source.
+ * @param packet Mapped receipt.
+ * @param ingress Immutable port from the actual admission binding.
+ */
+KINETUM_ALWAYS_INLINE batch_lane_identity lane_identity(const local_packet &packet, uint16_t ingress) noexcept
+{
+	return {packet.data, packet.view.length, ingress, packet.timestamp_ns, packet.epoch};
+}
+
 /**
  * @brief Prove the callback preserved every occupied lane's immutable authority.
  *
@@ -115,9 +159,11 @@ KINETUM_ALWAYS_INLINE void project_record_to_batch(const packet_record &packet, 
  * @param view Executable view that supplied this callback.
  * @param now_ns Immutable owner time supplied before the callback.
  * @return true only when the header and complete occupied prefix remain valid.
+ * @param ingress Bound source for local views.
  */
-[[nodiscard]] bool validate_module_batch_after_callback(const kinetum_batch_t &batch,
-							std::span<packet_record *const> packets, uint16_t region_id,
+template <typename packet_type>
+[[nodiscard]] bool validate_module_batch_after_callback(const kinetum_batch_t &batch, uint16_t ingress,
+							std::span<packet_type *const> packets, uint16_t region_id,
 							const module::module_executable_view &view,
 							uint64_t now_ns) noexcept
 {
@@ -127,10 +173,9 @@ KINETUM_ALWAYS_INLINE void project_record_to_batch(const packet_record &packet, 
 		return false;
 	}
 	for (std::size_t index = 0u; index < packets.size(); ++index) {
-		const auto &packet = *packets[index];
-		const auto &metadata = packet.metadata;
-		if (batch.data[index] != packet.storage.data || batch.len[index] != packet.storage.length ||
-		    batch.input_port[index] != metadata.ingress_port || batch.ts_ns[index] != metadata.timestamp_ns ||
+		const auto lane = lane_identity(*packets[index], ingress);
+		if (batch.data[index] != lane.data || batch.len[index] != lane.length ||
+		    batch.input_port[index] != lane.ingress || batch.ts_ns[index] != lane.timestamp ||
 		    batch.l3_off[index] > batch.len[index] || batch.l4_off[index] > batch.len[index] ||
 		    batch.dscp[index] > 63u ||
 		    !packet_platform_facts_are_coherent(batch.platform_flags[index], batch.proto[index]) ||
@@ -149,12 +194,11 @@ KINETUM_ALWAYS_INLINE void project_record_to_batch(const packet_record &packet, 
  *
  * @param batch Completely validated callback output.
  * @param index Occupied lane associated with the exact record.
- * @param packet Sole record whose mutable metadata receives this lane.
+ * @param metadata Destination for this validated lane's mutable fields.
  */
-KINETUM_ALWAYS_INLINE void publish_batch_to_record(const kinetum_batch_t &batch, uint16_t index,
-						   packet_record &packet) noexcept
+KINETUM_ALWAYS_INLINE void publish_batch_fields(const kinetum_batch_t &batch, uint16_t index,
+						packet_private &metadata) noexcept
 {
-	auto &metadata = packet.metadata;
 	metadata.ip_offset = batch.l3_off[index];
 	metadata.l4_offset = batch.l4_off[index];
 	metadata.src_ipv4 = batch.src_ip[index];
@@ -204,11 +248,38 @@ KINETUM_ALWAYS_INLINE void publish_batch_to_record(const kinetum_batch_t &batch,
 	if (KINETUM_UNLIKELY(!packet_record_has_current_cpu_shape(&packet))) {
 		return packet_mechanism_outcome::REJECTED;
 	}
-	const auto *data = packet.storage.data;
-	const auto length = packet.storage.length;
-	packet_prefetch_payload(packet);
+	return parse_packet_ipv4(packet.storage.data, packet.storage.length, packet.metadata);
+}
 
-	auto &metadata = packet.metadata;
+/**
+ * @brief Validate one exact egress disposition.
+ *
+ * @param packet Sole mutable record owned by the caller.
+ * @return FORWARDED_TX when exact egress metadata is representable; otherwise
+ *         REJECTED.
+ */
+[[nodiscard]] packet_mechanism_outcome execute_tx(packet_record &packet) noexcept
+{
+	const uint16_t egress = packet.metadata.egress_port;
+	if (egress == KINETUM_PORT_DROP) {
+		return packet_mechanism_outcome::REJECTED;
+	}
+	// Cold worker-I/O compilation proves every executable TX stage/direction and
+	// builds the owner-local dense logical-port table. Packet execution only
+	// proves representability here; the dispatcher performs the exact dense
+	// lookup, and the selected provider reports native availability by its
+	// accepted-prefix result.
+	if (egress != KINETUM_PORT_UNSET && static_cast<std::size_t>(egress) >= MAX_LOGICAL_PORTS) {
+		return packet_mechanism_outcome::REJECTED;
+	}
+	return packet_mechanism_outcome::FORWARDED_TX;
+}
+
+}  // namespace
+
+packet_mechanism_outcome parse_packet_ipv4(const uint8_t *data, uint32_t length, packet_private &metadata) noexcept
+{
+	KINETUM_PREFETCH_L1(data);
 	std::memset(&metadata.src_ipv4, 0, sizeof(packet_private) - offsetof(packet_private, src_ipv4));
 	metadata.platform_flags &= ~packet_platform_flags::PARSED_MASK;
 
@@ -242,32 +313,6 @@ KINETUM_ALWAYS_INLINE void publish_batch_to_record(const kinetum_batch_t &batch,
 	metadata.flow_hash = flow_hash32(metadata);
 	return packet_mechanism_outcome::FORWARDED;
 }
-
-/**
- * @brief Validate one exact egress disposition.
- *
- * @param packet Sole mutable record owned by the caller.
- * @return FORWARDED_TX when exact egress metadata is representable; otherwise
- *         REJECTED.
- */
-[[nodiscard]] packet_mechanism_outcome execute_tx(packet_record &packet) noexcept
-{
-	const uint16_t egress = packet.metadata.egress_port;
-	if (egress == KINETUM_PORT_DROP) {
-		return packet_mechanism_outcome::REJECTED;
-	}
-	// Cold worker-I/O compilation proves every executable TX stage/direction and
-	// builds the owner-local dense logical-port table. Packet execution only
-	// proves representability here; the dispatcher performs the exact dense
-	// lookup, and the selected provider reports native availability by its
-	// accepted-prefix result.
-	if (egress != KINETUM_PORT_UNSET && static_cast<std::size_t>(egress) >= MAX_LOGICAL_PORTS) {
-		return packet_mechanism_outcome::REJECTED;
-	}
-	return packet_mechanism_outcome::FORWARDED_TX;
-}
-
-}  // namespace
 
 packet_mechanism_outcome execute_packet_mechanism(packet_mechanism_kind kind, packet_record *packet) noexcept
 {
@@ -320,11 +365,13 @@ namespace
  * @param active_ctx Exact active services, or null in the passive instantiation.
  * @param scratch Owner-worker reusable ABI batch.
  * @return Sole forward mask; invalid input rejects before foreign effects.
+ * @param local Bound ingress and local metadata layouts for mapped callbacks.
  */
-template <bool active>
+template <bool active, typename packet_type>
 [[nodiscard]] KINETUM_ALWAYS_INLINE uint64_t execute_module_batch_mechanism_impl(
 	module::module_epoch_store &store, uint16_t stage_instance_index, int32_t region_id, uint64_t now_ns,
-	std::span<packet_record *const> packets, kinetum_active_ctx *active_ctx, module_batch_scratch &scratch) noexcept
+	std::span<packet_type *const> packets, kinetum_active_ctx *active_ctx, module_batch_scratch &scratch,
+	local_batch_projection local = {}) noexcept
 {
 	if (KINETUM_UNLIKELY(packets.empty() || packets.size() > KINETUM_MAX_BURST || region_id < 0 ||
 			     region_id > std::numeric_limits<uint16_t>::max())) {
@@ -336,15 +383,27 @@ template <bool active>
 	bool valid = true;
 	for (uint16_t index = 0u; index < count; ++index) {
 		const auto *packet = packets[index];
-		if (KINETUM_UNLIKELY(packet == nullptr || packet->metadata.epoch != view.epoch)) {
-			store.record_epoch_mismatch(packet != nullptr ? packet->metadata.epoch : 0,
-						    stage_instance_index, region_id);
+		const uint64_t epoch = packet ? lane_identity(*packet, local.ingress).epoch : 0u;
+		if (KINETUM_UNLIKELY(!packet || epoch != view.epoch)) {
+			store.record_epoch_mismatch(epoch, stage_instance_index, region_id);
 			valid = false;
-		} else if (KINETUM_UNLIKELY(!packet_record_has_current_cpu_shape(packet))) {
-			valid = false;
-		} else {
+			continue;
+		}
+		const auto lane = lane_identity(*packet, local.ingress);
+		if constexpr (std::is_same_v<packet_type, packet_record>) {
+			if (KINETUM_UNLIKELY(!packet_record_has_current_cpu_shape(packet))) {
+				valid = false;
+				continue;
+			}
 			packet_prefetch_payload(*packet);
-			project_record_to_batch(*packet, index, batch);
+			project_batch_lane(packet->metadata, lane.data, lane.length, index, batch);
+		} else {
+			if (!lane.data) {
+				std::terminate();
+			}
+			KINETUM_PREFETCH_L1(lane.data);
+			project_batch_lane(packet->metadata(local.input, local.ingress), lane.data, lane.length, index,
+					   batch);
 		}
 	}
 	if (KINETUM_UNLIKELY(!valid)) {
@@ -368,15 +427,21 @@ template <bool active>
 		// An out-of-prefix bit is a foreign ABI violation, not another disposition.
 		std::terminate();
 	}
-	if (KINETUM_UNLIKELY(!validate_module_batch_after_callback(batch, packets, static_cast<uint16_t>(region_id),
-								   view, now_ns))) {
+	if (KINETUM_UNLIKELY(!validate_module_batch_after_callback(batch, local.ingress, packets,
+								   static_cast<uint16_t>(region_id), view, now_ns))) {
 		// Validate the complete prefix before publishing any foreign metadata.
 		// Storage, provenance, and executable identity cannot be reconstructed
 		// after a callback replaces their authority.
 		std::terminate();
 	}
 	for (uint16_t index = 0u; index < count; ++index) {
-		publish_batch_to_record(batch, index, *packets[index]);
+		if constexpr (std::is_same_v<packet_type, packet_record>) {
+			publish_batch_fields(batch, index, packets[index]->metadata);
+		} else {
+			packet_private metadata{};
+			publish_batch_fields(batch, index, metadata);
+			local.output.save(packets[index]->fields, metadata);
+		}
 	}
 	return forward_mask;
 }
@@ -389,6 +454,14 @@ uint64_t execute_module_batch_mechanism(module::module_epoch_store &store, uint1
 {
 	return execute_module_batch_mechanism_impl<false>(store, stage_instance_index, region_id, now_ns, packets,
 							  nullptr, scratch);
+}
+
+uint64_t execute_local_module_batch(module::module_epoch_store &store, uint16_t stage_instance_index, int32_t region_id,
+				    uint64_t now_ns, std::span<local_packet *const> packets,
+				    module_batch_scratch &scratch, local_batch_projection local) noexcept
+{
+	return execute_module_batch_mechanism_impl<false>(store, stage_instance_index, region_id, now_ns, packets,
+							  nullptr, scratch, local);
 }
 
 uint64_t execute_active_module_batch_mechanism(module::module_epoch_store &store, uint16_t stage_instance_index,

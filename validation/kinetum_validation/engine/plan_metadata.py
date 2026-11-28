@@ -133,6 +133,15 @@ class PlanWorkerPlacement:
 
 
 @dataclass(frozen=True)
+class PlanBoundaryPlacement:
+    """Sender and receiver of one compiled DATA boundary."""
+
+    boundary_id: str
+    sender_worker_id: str
+    receiver_worker_id: str
+
+
+@dataclass(frozen=True)
 class PlanTopologyMetadata:
     """Immutable plan-derived identities consumed by physical validation."""
 
@@ -145,6 +154,32 @@ class PlanTopologyMetadata:
     storage_transitions: Tuple[PlanStorageTransitionMetadata, ...]
     workers: Tuple[PlanWorkerPlacement, ...] = ()
     content_hash: str = ""
+    boundaries: Tuple[PlanBoundaryPlacement, ...] = ()
+
+    def check_input_bindings(self, rows: list[dict]) -> None:
+        """Check materialized rows against every RX and the selected terminal's worker and storage."""
+        owners = {w.worker_id: w.worker_index for w in self.workers}
+        streams = {stream.io_stream_id: stream for stream in self.io_streams}
+        if len(rows) != len(owners) or set(owners.values()) != set(range(len(rows))):
+            raise ValueError("packet bindings differ from compiled worker membership")
+        seen = set()
+        for row in rows:
+            for source in row["inputs"]:
+                rx = streams.get(source["rx_stream_id"])
+                if (rx is None or rx.direction != "IO_STREAM_DIRECTION_RX" or rx.io_stream_id in seen
+                        or owners.get(rx.owning_worker_id) != row["worker_index"]):
+                    raise ValueError("packet binding belongs to a foreign RX stream")
+                seen.add(rx.io_stream_id)
+                if "local_egress" in source:
+                    egress = source["local_egress"]
+                    tx = streams.get(egress["tx_stream_id"])
+                    if (tx is None or tx.direction != "IO_STREAM_DIRECTION_TX"
+                            or tx.owning_worker_id != rx.owning_worker_id
+                            or egress["storage_domain_id"] != rx.rx_storage_domain_id
+                            or rx.rx_storage_domain_id not in tx.tx_storage_domain_ids):
+                        raise ValueError("local egress contradicts its compiled queue or storage")
+        if seen != {s.io_stream_id for s in self.io_streams if s.direction == "IO_STREAM_DIRECTION_RX"}:
+            raise ValueError("packet bindings omit a compiled receiver")
 
 
 def resolve_runtime_ports(
@@ -319,6 +354,11 @@ def parse_plan_topology(plan_file: Path) -> PlanTopologyMetadata:
     return PlanTopologyMetadata(
         ports=ports,
         content_hash=content_hash,
+        boundaries=tuple(PlanBoundaryPlacement(
+            _required_scalar(row, "boundary_id", "boundaries"),
+            _required_scalar(row, "sender_worker_id", "boundaries"),
+            _required_scalar(row, "receiver_worker_id", "boundaries"),
+        ) for row in _parse_top_level_records(lines, "boundaries")),
         workers=tuple(PlanWorkerPlacement(
             _required_scalar(row, "worker_id", "worker_placements"),
             _uint32_scalar(row, "worker_index", "worker_placements"),

@@ -135,7 +135,9 @@ action = spec["action"]
 spec_keys = (
 __KINETUM_REMOTE_REQUEST_KEYS__
 )
-if action not in spec_keys or set(spec) != set(spec_keys[action]):
+extra_keys = ({"lane_sources", "marker_ports"} if "lane_sources" in spec and
+              action in {"run", "generation_start", "generation_finish"} else set())
+if action not in spec_keys or set(spec) != set(spec_keys[action]) | extra_keys:
     fail("remote spec field membership is inexact", 2)
 
 
@@ -378,6 +380,16 @@ if action in {"run", "generation_start", "generation_finish"}:
     num_flows = exact_int(
         spec["num_flows"], "num_flows", 1, 65535 - 10000 + 1
     )
+    if extra_keys:
+        if (num_flows != 64 or not isinstance(spec["lane_sources"], list) or len(spec["lane_sources"]) != 64
+                or len(set(spec["lane_sources"])) != 64 or not isinstance(spec["marker_ports"], list)
+                or not 1 <= len(spec["marker_ports"]) <= 2
+                or len(set(spec["marker_ports"])) != len(spec["marker_ports"])):
+            fail("RSS flow or marker membership is invalid", 2)
+        for port in spec["lane_sources"]:
+            exact_int(port, "flow source port", 1, 65535)
+        if not set(spec["marker_ports"]) <= set(spec["lane_sources"]):
+            fail("RSS marker has no verified flow", 2)
     sport = exact_int(spec["sport"], "sport", 1, 65535)
     exact_int(spec["dport"], "dport", 1, 65535)
     if (
@@ -462,7 +474,7 @@ if action == "generation_finish":
     try:
         require_generation_flow_plan(
             spec["generation_flow_plan"], spec["ingress_streams"], num_flows,
-            initial_generation_tag, next_generation_tag,
+            initial_generation_tag, next_generation_tag, spec.get("lane_sources", ()),
         )
     except RuntimeError as exc:
         fail(str(exc), 2)
@@ -629,7 +641,7 @@ def flow_stat_entry(flow_stats, pg_id):
 def flow_spec(spec, flow_id):
     '''Derive one flow-specific source port from the admitted run spec.'''
     flow = dict(spec)
-    flow["sport"] = int(spec["sport"]) + int(flow_id)
+    flow["sport"] = spec["lane_sources"][flow_id] if "lane_sources" in spec else int(spec["sport"]) + int(flow_id)
     if int(flow["sport"]) > 65535:
         fail("TRex flow source port exceeds 65535 for flow {}".format(flow_id), 2)
     return flow
@@ -657,14 +669,26 @@ def build_stream(stream, pps, spec, flow_id):
 
 def build_generation_stream(stream, pps, spec, generation_tag, pg_id, flow_id, start_paused=False):
     '''Build one PGID-observed generation stream with explicit start state.'''
+    packet = build_packet(stream, spec, generation_tag)
+    builder = STLPktBuilder(pkt=packet)
+    marker = spec["sport"] in spec.get("marker_ports", ())
+    if marker:
+        from trex_stl_lib.api import STLVmFlowVar, STLVmWrFlowVar, STLVmFixChecksumHw, CTRexVmInsFixHwCs
+        # The four-byte sequence follows KINETUM in the UDP payload of this exact untagged IPv4 frame.
+        builder = STLPktBuilder(pkt=packet, vm=[
+            STLVmFlowVar(name="sequence", min_value=0, max_value=0xffffffff, size=4, op="inc"),
+            STLVmWrFlowVar(fv_name="sequence", pkt_offset=14 + 20 + 8 + 7),
+            STLVmFixChecksumHw(l3_offset="IP", l4_offset="UDP", l4_type=CTRexVmInsFixHwCs.L4_TYPE_UDP),
+        ])
     return STLStream(
         name="kinetum_{}_flow_{}_generation_{}_pg_{}".format(
             stream["port_id"], flow_id, generation_tag, pg_id
         ),
-        packet=STLPktBuilder(pkt=build_packet(stream, spec, generation_tag)),
+        packet=builder,
         mode=STLTXCont(pps=float(pps)),
         flow_stats=STLFlowStats(pg_id=int(pg_id)),
         start_paused=bool(start_paused),
+        **({"core_id": 0} if marker else {}),
     )
 
 
@@ -924,23 +948,14 @@ try:
                         )
                     generation_stream_ids[str(port_id)]["initial"].append(int(stream_ids[0]))
                     generation_stream_ids[str(port_id)]["next"].append(int(stream_ids[1]))
+                    key = {"logical_name": stream["logical_name"], "port_id": port_id, "flow_id": flow_id}
+                    if "lane_sources" in spec:
+                        key["source_port"] = flow["sport"]
                     generation_flow_plan.extend([
-                        {
-                            "pg_id": initial_pg_id,
-                            "generation_tag": initial_generation_tag,
-                            "logical_name": stream["logical_name"],
-                            "port_id": port_id,
-                            "flow_id": flow_id,
-                            "role": "pre_overlap",
-                        },
-                        {
-                            "pg_id": next_pg_id,
-                            "generation_tag": next_generation_tag,
-                            "logical_name": stream["logical_name"],
-                            "port_id": port_id,
-                            "flow_id": flow_id,
-                            "role": "post_overlap",
-                        },
+                        {**key, "pg_id": initial_pg_id, "generation_tag": initial_generation_tag,
+                         "role": "pre_overlap"},
+                        {**key, "pg_id": next_pg_id, "generation_tag": next_generation_tag,
+                         "role": "post_overlap"},
                     ])
 
             client.get_stats(ports=ports)
@@ -968,6 +983,36 @@ try:
             "promiscuous_ports": promisc_ports,
             "work_dir": os.getcwd(),
         })
+
+    if action == "generation_sample":
+        marker_ports = spec["source_ports"]
+        if (not isinstance(marker_ports, list) or not 1 <= len(marker_ports) <= 2
+                or len(set(marker_ports)) != len(marker_ports) or len(spec["egress_ports"]) != 1):
+            fail("generation sample needs one observed flow per lane and one egress", 2)
+        tag = exact_int(spec["generation_tag"], "sample generation", 0, 65535)
+        capture_port = exact_int(spec["egress_ports"][0], "sample egress", 0, (1 << 32) - 1)
+        if capture_port not in ports:
+            fail("generation sample egress is unowned", 2)
+        frames = []
+        with contextlib.redirect_stdout(sys.stderr):
+            acquire_ports(client, ports)
+            with client.service_mode(ports=[capture_port]):
+                for sport in marker_ports:
+                    exact_int(sport, "sample source port", 1, 65535)
+                    entries = []
+                    expression = "ip and udp src port {} and udp[19:2] = {}".format(sport, tag)
+                    capture = client.start_capture(rx_ports=[capture_port], limit=4, mode="fixed",
+                                                   bpf_filter=expression)["id"]
+                    try:
+                        time.sleep(0.1)
+                    finally:
+                        client.stop_capture(capture, output=entries)
+                    if len(entries) != 4 or any(
+                            row["origin"] != "RX" or row["port"] != capture_port for row in entries):
+                        fail("generation flow {} captured {} of 4 RX markers".format(sport, len(entries)), 1)
+                    frames.extend(row["binary"].hex() for row in entries)
+        release_ports_on_exit = False
+        emit({"ok": True, "action": "generation_sample", "frames": frames})
 
     if action == "generation_resume_next":
         stream_ids = spec["generation_stream_ids"]

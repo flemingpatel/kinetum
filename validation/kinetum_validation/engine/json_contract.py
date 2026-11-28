@@ -7,7 +7,7 @@ import json
 import math
 import posixpath
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, NoReturn, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, NoReturn, TextIO, Tuple
 
 from ..config.types import (
     BackendProfile,
@@ -416,6 +416,16 @@ def _transition_counter_observations(value: Dict[str, Any]) -> None:
         raise JsonContractError("transition counter provenance contradicts terminal epochs")
 
 
+def read_transition_metrics(stream: TextIO) -> Iterator[dict]:
+    """Yield one validated, bounded JSON object per terminated metrics line."""
+    while line := stream.readline(MAX_JSON_DOCUMENT_CHARACTERS + 2):
+        if not line.endswith("\n") or len(line) < 2:
+            raise JsonContractError("transition metrics contain a malformed record boundary")
+        record = parse_exact_json_object(line[:-1], "transition metrics record")
+        validate_transition_metric_record(record)
+        yield record
+
+
 def validate_transition_metric_record(value: Dict[str, Any]) -> None:
     """Validate one complete successful transition evidence record."""
     require_exact_keys(
@@ -491,7 +501,7 @@ def validate_transition_metric_record(value: Dict[str, Any]) -> None:
     boundaries = require_array(
         value["boundary_epoch_stats"], "transition boundary rows"
     )
-    if not boundaries:
+    if not boundaries and transition_type != "epoch":
         raise JsonContractError("transition boundary membership is empty")
     seen_boundaries = set()
     seen_boundary_indices = set()
@@ -777,6 +787,7 @@ def _validate_epoch_test_result(
             raise JsonContractError("epoch zero-loss fact contradicts its counters")
     elif row["zero_loss"] is not None:
         raise JsonContractError("epoch zero-loss fact has no positive TX population")
+    execution_validated = require_bool(row["execution_transition_validated"], "epoch execution transition")
     ordering_validated = require_bool(
         row["boundary_ordering_validated"],
         "epoch boundary-ordering result",
@@ -806,8 +817,11 @@ def _validate_epoch_test_result(
         raise JsonContractError("epoch result facts are contradictory")
     if row["transitions_observed"] is not None and row["transitions_observed"] > 1:
         raise JsonContractError("epoch result facts are contradictory")
+    if execution_validated and (not all(control_presence) or row["transitions_observed"] != 1
+                                or row["protocol_faults_observed"] != 0):
+        raise JsonContractError("epoch result facts are contradictory: incomplete execution proof")
     if ordering_validated:
-        if not all(control_presence):
+        if not execution_validated or not all(control_presence):
             raise JsonContractError("epoch proof has no boundary observations")
         if (
             row["transitions_observed"] != 1 or row["boundary_count"] == 0
@@ -820,7 +834,8 @@ def _validate_epoch_test_result(
 
 def _epoch_success_is_complete(row: Dict[str, Any], ordering_validated: bool, traffic_driver: str) -> bool:
     """Require qualified load, one ordered transition and traffic from both generations."""
-    if row["transitions_observed"] != 1 or not ordering_validated or not row["load_qualified"]:
+    if (not row["execution_transition_validated"] or (row["boundary_count"] != 0 and not ordering_validated)
+            or not row["load_qualified"]):
         return False
     if traffic_driver == "native_tap" and row["generation_tag_transition_seq"] < 0:
         return False
@@ -1039,7 +1054,8 @@ def validate_test_suite_result(
             "generation_tag_transition_seq", "loss_pct", "avg_latency_us",
             "zero_loss", "transitions_observed", "boundary_count",
             "completed_boundaries", "protocol_faults_observed",
-            "backpressure_events", "boundary_ordering_validated", "load_qualified", "message",
+            "backpressure_events", "execution_transition_validated", "boundary_ordering_validated",
+            "load_qualified", "message",
         },
         "commit_confirmed_test": {
             "passed", "duration_s", "confirm_success", "confirm_snapshot_id",
@@ -1232,23 +1248,32 @@ def packet_binding_rows(value: object, worker_count: int) -> list[dict]:
     rows = require_array(bindings["rows"], "worker packet bindings")
     if not rows or len(rows) != worker_count:
         raise JsonContractError("packet binding count differs from runtime worker count")
+    receivers = set()
     for index, item in enumerate(rows):
         row = require_object(item, "worker packet binding")
-        require_key_contract(row, {"worker_index", "representation"}, {"native_route"}, "worker packet binding")
-        mode = require_string(row["representation"], "worker packet representation")
+        require_exact_keys(row, {"worker_index", "inputs"}, "worker packet binding")
         if require_int(row["worker_index"], "binding index", minimum=0, maximum=_UINT32_MAX) != index:
             raise JsonContractError("packet bindings are out of worker order")
-        if mode == "WORKER_PACKET_REPRESENTATION_FULL_RECORD" and "native_route" not in row:
-            continue
-        if mode != "WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE" or "native_route" not in row or worker_count != 1:
-            raise JsonContractError("worker packet representation has an invalid route")
-        route = require_object(row["native_route"], "native packet route")
-        fields = {"rx_stream_id", "tx_stream_id", "storage_domain_id"}
-        require_exact_keys(route, fields, "native packet route")
-        for key in fields:
-            require_string(route[key], key)
-        if route["rx_stream_id"] == route["tx_stream_id"]:
-            raise JsonContractError("native packet route repeats a stream")
+        previous = ""
+        for entry in require_array(row["inputs"], "worker packet inputs"):
+            source = require_object(entry, "packet input")
+            require_key_contract(source, {"rx_stream_id", "representation"}, {"local_egress"}, "packet input")
+            rx = require_string(source["rx_stream_id"], "RX binding")
+            if rx <= previous or rx in receivers:
+                raise JsonContractError("packet RX bindings are duplicated or out of order")
+            previous = rx
+            receivers.add(rx)
+            mode = require_string(source["representation"], "packet representation")
+            if mode == "WORKER_PACKET_REPRESENTATION_FULL_RECORD" and "local_egress" not in source:
+                continue
+            if mode not in {"WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE",
+                            "WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW"} or "local_egress" not in source:
+                raise JsonContractError("packet input has an invalid representation or egress")
+            egress = require_object(source["local_egress"], "packet egress")
+            require_exact_keys(egress, {"tx_stream_id", "storage_domain_id"}, "packet egress")
+            require_string(egress["storage_domain_id"], "binding domain")
+            if rx == require_string(egress["tx_stream_id"], "TX binding"):
+                raise JsonContractError("packet egress repeats its receiver")
     return rows
 
 

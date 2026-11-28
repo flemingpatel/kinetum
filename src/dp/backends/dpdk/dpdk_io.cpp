@@ -520,10 +520,8 @@ struct dpdk_io_driver::implementation {
 		uint16_t logical_port{0};    ///< Immutable logical egress identity.
 		uint16_t descriptors{0};     ///< Exact configured descriptor count.
 		int32_t host_numa_node{-1};  ///< Common proven NUMA placement for queue and admitted pools.
-		std::vector<const dpdk_packet_storage *>
-			storage_by_domain;  ///< O(1) admitted native owners; holes reject.
-		const dpdk_packet_storage *sole_storage{
-			nullptr};  ///< Cold-resolved owner for a single admitted domain.
+		std::vector<const dpdk_packet_storage *> storage_by_domain;  ///< O(1) owner lookup. Null rejects TX.
+		const dpdk_packet_storage *sole_storage{nullptr};	     ///< Prebound owner for a single domain.
 	};
 
 	dpdk_ethdev_api api{};				 ///< Complete cold native ethdev API.
@@ -964,7 +962,7 @@ dpdk_packet_storage::dpdk_packet_storage(std::unique_ptr<implementation> state) 
 	operations_.copy_origins_burst = copy_origins_burst_;
 	operations_.release_burst = release_burst_;
 	operations_.observe_statistics = observe_statistics_;
-	native_operations_ = {&operations_, verify_native_, release_native_};
+	native_operations_ = {&operations_, verify_native_, release_native_, map_writable_};
 }
 
 dpdk_packet_storage::~dpdk_packet_storage() noexcept
@@ -1918,6 +1916,23 @@ kinetum_packet_rx_burst_result dpdk_io_driver::receive_native_(void *state, kine
 		views[transferred++] = {mbuf, rte_pktmbuf_mtod(mbuf, const void *), length, 0u};
 	}
 	return {transferred, static_cast<uint16_t>(count - transferred)};
+}
+
+uint8_t dpdk_packet_storage::map_writable_(void *state, const kinetum_packet_native_view *views, uint16_t count,
+					   uint8_t **bytes) noexcept
+{
+	const auto *storage = static_cast<const dpdk_packet_storage *>(state);
+	if (storage == nullptr || views == nullptr || bytes == nullptr || count == 0 || count > MAX_BURST) {
+		return 0u;
+	}
+	for (uint16_t index = 0; index < count; ++index) {
+		auto *buffer = native_buffer(*storage, views[index]);
+		if (buffer == nullptr) {
+			return 0u;
+		}
+		bytes[index] = rte_pktmbuf_mtod(buffer, uint8_t *);
+	}
+	return 1u;
 }
 
 uint8_t dpdk_packet_storage::verify_native_(void *state, const kinetum_packet_native_view *views,

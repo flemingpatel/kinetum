@@ -100,12 +100,14 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from kinetum_validation import VALIDATION_ROOT
 from kinetum_validation.config.types import (
-    BackendConfig, BackendType, DeploymentMode, PacketConfig, ProcessConfig, TestConfig, TestType,
+    BackendConfig, BackendType, DeploymentMode, PacketConfig, ProcessConfig, StreamTopologyProfile,
+    TestConfig, TestType,
 )
 from kinetum_validation.process.installation import installed_input_errors
 workload = TestType.MINIMUM_FRAME
 config = TestConfig(process=ProcessConfig(Path(sys.argv[2]), VALIDATION_ROOT), deployment=DeploymentMode(sys.argv[3]),
                     backend=BackendConfig(backend_type=BackendType.DPDK_PCI), test_type=workload,
+                    stream_topology=StreamTopologyProfile(sys.argv[4]),
                     packet=PacketConfig(num_flows=workload.default_num_flows))
 errors = config.workload_errors()
 errors.extend(installed_input_errors(
@@ -118,18 +120,42 @@ print(json.dumps([str(config.input_path(name)) for name in
                    config.spec.config_snapshot)]))
 """
             runtime = root / "runtime"
-            for name in ("passthrough", "parser_qos"):
+            for name, topology in (("passthrough", "default"), ("parser_qos", "default"), ("parser_qos", "rx_rss_2")):
                 selected = _run_tool([sys.executable, "-I", "-B", "-c", program, os.fspath(self.installed),
-                                      os.fspath(runtime), name], root)
+                                      os.fspath(runtime), name, topology], root)
                 pipeline, hardware, binding, snapshot = json.loads(selected.stdout)
-                bundle = root / name
+                bundle = root / f"{name}-{topology}"
                 arguments = [os.fspath(runtime / "bin/kinetum_pack"), "--axiom", pipeline, "--hw", hardware,
                              "--bindings", binding, "--bootstrap-snapshot", snapshot, "--regions", "1",
                              "--out", os.fspath(bundle)]
                 if name == "parser_qos":
                     arguments.extend(["--modules-dir", os.fspath(runtime / "lib/modules")])
                 _run_tool(arguments, root)
-                self.assertTrue((bundle / "configs/plan.pbtxt").is_file())
+                plan = bundle / "configs/plan.pbtxt"
+                self.assertTrue(plan.is_file())
+                if topology == "rx_rss_2":
+                    inspect_plan = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from kinetum_validation.engine.plan_metadata import parse_plan_topology
+plan_file = Path(sys.argv[2])
+plan = parse_plan_topology(plan_file)
+assert plan_file.read_text(encoding="utf-8").count("context_selection: MODULE_CONTEXT_SELECTION_SAME_LANE") == 1
+assert len(plan.workers) == len({w.cpu for w in plan.workers}) == 2 and not plan.boundaries
+assert len(plan.storage_domains) == 1 and len(plan.io_streams) == 4
+pool = plan.storage_domains[0].storage_domain_id
+for worker in plan.workers:
+    streams = [s for s in plan.io_streams if s.owning_worker_id == worker.worker_id]
+    assert {s.direction for s in streams} == {"IO_STREAM_DIRECTION_RX", "IO_STREAM_DIRECTION_TX"}
+    assert all(s.driver_queue_id == worker.worker_index and s.descriptor_count == 2048
+               and s.storage_domain_ids == (pool,) for s in streams)
+assert len(plan.module_context_domains) == 1 and len(plan.module_context_domains[0].context_instance_ids) == 2
+assert {c.context_instance_id for c in plan.module_contexts if c.logical_stage_id == "qos"} == set(
+    plan.module_context_domains[0].context_instance_ids)
+"""
+                    _run_tool([sys.executable, "-I", "-B", "-c", inspect_plan,
+                               os.fspath(self.installed), str(plan)], root)
 
     def test_wheel_contains_exact_staged_files_and_matching_native_tag(self) -> None:
         """Every staged member survives packaging and the wheel tag matches both ELF images."""
