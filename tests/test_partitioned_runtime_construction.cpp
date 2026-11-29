@@ -47,6 +47,7 @@
 #include "src/dp/epoch/worker_epoch_ledger.hpp"
 #include "src/dp/packet_runtime_generation.hpp"
 #include "src/dp/partitioned_runtime.hpp"
+#include "src/dp/local_packet.hpp"
 #include "src/dp/dataplane_control_service.hpp"
 #include "src/dp/runtime_status.hpp"
 #include "tests/test_dp_helpers.hpp"
@@ -294,8 +295,8 @@ common::status_or<runtime_telemetry_snapshot> await_packet_telemetry(partitioned
 		if (!serviced.is_ok()) {
 			return serviced;
 		}
-		auto snapshot =
-			runtime.collect_runtime_telemetry({.include_stage_stats = true, .include_stream_stats = true});
+		auto snapshot = runtime.collect_runtime_telemetry(
+			{.include_stage_stats = true, .include_stream_stats = true, .include_topology_stats = true});
 		if (snapshot.is_ok() && snapshot->engine.rx_packets >= minimum_rx &&
 		    snapshot->engine.tx_packets >= minimum_tx) {
 			return snapshot;
@@ -889,6 +890,125 @@ TEST(packet_runtime_construction, tracked_async_completion_recirculates_same_ins
 	ASSERT_FALSE(duplicate.is_ok());
 	EXPECT_EQ(duplicate.error().code(), status_code::UNAVAILABLE);
 	expect_bootstrap_worker_ownership(owner->runtime(), owner->bootstrap_request().active_epoch());
+}
+
+/** @brief The same parsed module runs on a record-only provider and on a separately mapped opaque view. */
+TEST(packet_runtime_construction, materialized_input_preserves_module_bytes_and_drop_ownership)
+{
+	const auto frame =
+		build_eth_ipv4_udp(UINT32_C(0x0a000001), UINT32_C(0x08080808), 1234, 53, 10, {UINT8_C(0x5a)});
+	for (const bool mapped : {false, true}) {
+		for (const bool drop : {false, true}) {
+			auto intent = module_intent(drop ? R"({"drop":true})" : "{}");
+			auto pipeline = test::packet_runtime_fixture_detail::make_pipeline(intent.module_id);
+			auto bindings = test::make_udp_test_deployment_bindings(pipeline);
+			auto created = packet_runtime_test_owner::create(
+				std::move(intent), std::move(pipeline), bindings, 1u,
+				KINETUM_PROVIDER_HOST_COMPONENT_PATH,
+				mapped ? KINETUM_TEST_MAPPED_UDP_COMPONENT_PATH : KINETUM_PROVIDER_UDP_COMPONENT_PATH);
+			ASSERT_TRUE(created.is_ok()) << created.error().message();
+			auto owner = std::move(created).value();
+			const auto boot = owner->bootstrap();
+			ASSERT_TRUE(boot.is_ok()) << boot.error().message();
+			ASSERT_TRUE(owner->send_packet_to_rx(frame).is_ok());
+			const auto observed = owner->receive_packet_from_tx(2048u, drop ? TEST_NO_PACKET_TIMEOUT_MS :
+											  TEST_PACKET_TIMEOUT_MS);
+			if (drop) {
+				ASSERT_FALSE(observed.is_ok());
+				EXPECT_EQ(observed.error().code(), status_code::UNAVAILABLE);
+			} else {
+				ASSERT_TRUE(observed.is_ok()) << observed.error().message();
+				EXPECT_EQ(observed.value(), frame);
+			}
+			auto stats = await_packet_telemetry(owner->runtime(), 1u, drop ? 0u : 1u);
+			ASSERT_TRUE(stats.is_ok()) << stats.error().message();
+			ASSERT_EQ(stats->packet_bindings.size(), 1u);
+			ASSERT_EQ(stats->packet_bindings.front().size(), 1u);
+			const auto &input = stats->packet_bindings.front().front();
+			EXPECT_EQ(input.representation, mapped ? worker_packet_representation::MAPPED_NATIVE_VIEW :
+								 worker_packet_representation::FULL_RECORD);
+			EXPECT_EQ(input.local_egress.has_value(), mapped);
+			EXPECT_EQ(stats->engine.dropped_packets, drop ? 1u : 0u);
+		}
+	}
+}
+
+/** @brief Decide disjoint inputs independently and keep records when the admissions meet at one TX FIFO. */
+TEST(packet_runtime_construction, input_bindings_follow_the_actual_queues_and_original_storage)
+{
+	constexpr std::array<std::pair<bool, std::size_t>, 3> PLACEMENTS{{{false, 1u}, {true, 1u}, {false, 2u}}};
+	for (const auto &[join, regions] : PLACEMENTS) {
+		auto intent = module_intent("{}");
+		auto pipeline = test::packet_runtime_fixture_detail::make_pipeline(intent.module_id);
+		pipeline.set_allow_dag(join);
+		auto *rx = pipeline.add_stages();
+		rx->set_stage_id("wan1_rx");
+		rx->set_kind(kinetum::axiom::v1::STAGE_KIND_RX);
+		rx->set_execution_mode(kinetum::axiom::v1::EXECUTION_MODE_PASSIVE);
+		rx->mutable_io()->set_interface("wan1");
+		auto *parse = pipeline.add_stages();
+		parse->set_stage_id("wan1_parse");
+		parse->set_kind(kinetum::axiom::v1::STAGE_KIND_PARSE_IPV4);
+		parse->set_execution_mode(kinetum::axiom::v1::EXECUTION_MODE_PASSIVE);
+		auto add_edge = [&](const char *from, const char *to) {
+			auto *edge = pipeline.add_edges();
+			edge->set_from_stage_id(from);
+			edge->set_to_stage_id(to);
+			edge->set_mode(kinetum::axiom::v1::EDGE_MODE_PUSH);
+		};
+		add_edge("wan1_rx", "wan1_parse");
+		if (!join) {
+			auto *tx = pipeline.add_stages();
+			tx->set_stage_id("wan1_tx");
+			tx->set_kind(kinetum::axiom::v1::STAGE_KIND_TX);
+			tx->set_execution_mode(kinetum::axiom::v1::EXECUTION_MODE_PASSIVE);
+			tx->mutable_io()->set_interface("lan1");
+		}
+		add_edge("wan1_parse", join ? "tx" : "wan1_tx");
+		if (regions == 2u) {
+			for (auto &stage : *pipeline.mutable_stages()) {
+				stage.set_preferred_region(stage.stage_id().starts_with("wan1_") ? 1 : 0);
+			}
+		}
+		auto bindings = test::make_udp_test_deployment_bindings(pipeline);
+		if (!join) {
+			auto pool = bindings.packet_storage_domains(0);
+			pool.set_storage_domain_id("storage_host_1");
+			bindings.add_packet_storage_domains()->CopyFrom(pool);
+			for (auto &stream : *bindings.mutable_io_stream_bindings()) {
+				auto *queue = stream.mutable_queues(0);
+				if (stream.logical_name() == "wan1") {
+					queue->set_rx_storage_domain_id("storage_host_1");
+				}
+				if (stream.logical_name() == "lan1") {
+					queue->mutable_tx_storage()->set_storage_domain_ids(0, "storage_host_1");
+				}
+			}
+		}
+		auto created = packet_runtime_test_owner::create(std::move(intent), std::move(pipeline), bindings,
+								 regions, KINETUM_PROVIDER_HOST_COMPONENT_PATH,
+								 KINETUM_TEST_MAPPED_UDP_COMPONENT_PATH);
+		ASSERT_TRUE(created.is_ok()) << created.error().message();
+		auto owner = std::move(created).value();
+		ASSERT_TRUE(owner->bootstrap().is_ok());
+		for (const char *port : {"wan0", "wan1"}) {
+			const auto frame = build_eth_ipv4_udp(1u, 2u, 1234u, 53u, 0u, {static_cast<uint8_t>(port[3])});
+			ASSERT_TRUE(owner->send_packet_to_rx(frame, port).is_ok());
+			auto result = owner->receive_packet_from_tx(2048u, TEST_PACKET_TIMEOUT_MS);
+			ASSERT_TRUE(result.is_ok()) << result.error().message();
+			EXPECT_EQ(result.value(), frame);
+		}
+		auto stats = await_packet_telemetry(owner->runtime(), 2u, 2u);
+		ASSERT_TRUE(stats.is_ok()) << stats.error().message();
+		ASSERT_EQ(stats->packet_bindings.size(), regions);
+		const auto &first = stats->packet_bindings.front();
+		ASSERT_EQ(first.size(), regions == 1u ? 2u : 1u);
+		EXPECT_EQ(first.front().representation, join ? worker_packet_representation::FULL_RECORD :
+							       worker_packet_representation::MAPPED_NATIVE_VIEW);
+		const auto &last = stats->packet_bindings.back();
+		ASSERT_FALSE(last.empty());
+		EXPECT_EQ(last.back().representation, worker_packet_representation::FULL_RECORD);
+	}
 }
 
 /** @brief Prove an unset module egress consumes the exact stage-bound TX owner. */

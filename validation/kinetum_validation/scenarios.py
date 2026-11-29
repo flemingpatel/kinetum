@@ -12,6 +12,8 @@ from .config.types import (
     AnalysisResult,
     CommitConfirmedTestResult,
     EpochTestResult,
+    DeploymentMode,
+    StreamTopologyProfile,
     GuardrailsTestResult,
     RollbackTestResult,
     TestResult,
@@ -19,6 +21,7 @@ from .config.types import (
     epoch_window_has_capacity,
     timed_packet_count_fits,
 )
+from . import epoch_rss
 from .process.installation import is_symlink_free_regular_file
 from .process.telemetry import StatsResult
 from .process.kinetumctl import ApplyConfigResult
@@ -34,6 +37,8 @@ from .scenario_context import (
 from .statistics import format_number
 from .process.telemetry_validation import (
     boundary_transition_is_complete,
+    execution_observation, execution_transition_is_complete,
+    require_boundary_owners,
     worker_counters_advanced,
     worker_counters_are_exact,
 )
@@ -208,6 +213,17 @@ def _native_generation_transition_is_exact(analysis: AnalysisResult, initial_cou
     return True
 
 
+def _epoch_traffic_populations(counts: dict, analysis: AnalysisResult, overlap: bool) -> tuple:
+    """Keep exact offered and returned traffic populations independently of the configuration epoch."""
+    tags = (INITIAL_GENERATION_TAG, NEXT_GENERATION_TAG)
+    if set(counts) != set(tags) or set(analysis.tag_counts) != set(tags):
+        return (None, None), (None, None), False
+    sent = tuple(counts[tag] for tag in tags)
+    received = tuple(analysis.tag_counts[tag] for tag in tags)
+    valid = all(0 < returned <= offered for offered, returned in zip(sent, received))
+    return sent, received, valid and (overlap or _native_generation_transition_is_exact(analysis, sent[0]))
+
+
 def _epoch_boundary_result(
     context: ScenarioContext, before: StatsResult, after: StatsResult, applied: ApplyConfigResult,
 ) -> EpochTestResult:
@@ -225,12 +241,11 @@ def _epoch_boundary_result(
             raise RuntimeError("protocol fault counters regressed")
         faults += count - before.protocol_fault_counts[code]
     previous = {row.boundary_id: row for row in before.boundary_epoch_stats}
-    current_ids = {row.boundary_id for row in after.boundary_epoch_stats}
-    if (
-        len(previous) != len(before.boundary_epoch_stats) or len(current_ids) != len(after.boundary_epoch_stats)
-        or set(previous) != current_ids
-    ):
-        raise RuntimeError("boundary membership changed across epoch evidence")
+    if context.plan_topology is None:
+        raise RuntimeError("epoch transition lacks its packed plan")
+    require_boundary_owners(context.plan_topology, before)
+    require_boundary_owners(context.plan_topology, after)
+    boundary_count = len(context.plan_topology.boundaries)
     terminal = after.latest_terminal
     generation = terminal.mutation_sequence if terminal is not None else 0
     completed = 0
@@ -250,19 +265,13 @@ def _epoch_boundary_result(
     transitions = int((after.active_epoch, after.active_snapshot_id, after.active_revision) == (
         applied.epoch, applied.snapshot_id, applied.revision,
     ))
-    terminal_complete = terminal is not None and all((
-        after.transition_state == "EPOCH_TRANSITION_STATE_IDLE",
-        terminal.outcome == "EPOCH_TRANSITION_OUTCOME_COMPLETE",
-        terminal.failure_code == "EPOCH_TRANSITION_FAILURE_CODE_NONE",
-        terminal.from_epoch == before.active_epoch, terminal.to_epoch == applied.epoch,
-        not after.transition_success_blocked, not after.retirement_frozen,
-    ))
+    execution = (transitions == 1 and faults == 0 and
+                 execution_transition_is_complete(context.plan_topology, after, before.active_epoch, applied.epoch))
     return EpochTestResult(
-        passed=False, transitions_observed=transitions, boundary_count=len(current_ids),
+        passed=False, transitions_observed=transitions, boundary_count=boundary_count,
         completed_boundaries=completed, protocol_faults_observed=faults, backpressure_events=backpressure,
-        boundary_ordering_validated=all((
-            transitions == 1, terminal_complete, bool(current_ids), completed == len(current_ids), faults == 0,
-        )),
+        execution_transition_validated=execution,
+        boundary_ordering_validated=execution and boundary_count > 0 and completed == boundary_count,
     )
 
 
@@ -284,7 +293,7 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
     EpochTestResult
         Epoch test results.
     """
-    context.reporter.print_step("EPOCH TEST (Boundary-Ordering Validation)")
+    context.reporter.print_step("EPOCH TEST")
 
     start_time = time.monotonic()
     epoch_config = context.config.epoch
@@ -316,9 +325,12 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
     applied = None
     old_load = None
     new_load = None
+    execution = None
     failure_reason = "epoch did not finish"
     capture_active = False
     protocol_result = EpochTestResult(passed=False)
+    rss = (epoch_rss.EpochRssRun(context) if context.config.deployment == DeploymentMode.PARSER_QOS
+           and context.config.stream_topology == StreamTopologyProfile.RX_RSS_2 else None)
 
     async def retire_and_record() -> None:
         """Retire every owner before recording a late Apply result, preserving all failures."""
@@ -339,7 +351,8 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
         except BaseException as error:  # pylint: disable=broad-exception-caught
             remember_failure("retirement", error)
         try:
-            context.artifacts.write_epoch_load(old_load, new_load, applied, message)
+            context.artifacts.write_epoch_load(old_load, new_load, applied, message, execution=execution,
+                                               rss=rss.proof if rss is not None else None)
         except BaseException as error:  # pylint: disable=broad-exception-caught
             remember_failure("load evidence", error)
         if failures:
@@ -362,17 +375,20 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
         config_v2 = context.config.input_path(context.config.spec.config_snapshot_v2)
         if not is_symlink_free_regular_file(config_v2):
             raise RuntimeError("config_snapshot_v2 is not an exact regular file")
-        old_load = context.epoch_load_phase(traffic_start_stats)
-        context.reporter.print_progress("Starting packet capture...")
-        capture_active = True
-        await context.require_traffic().start_capture(
-            pcap_file, f"udp dst port {context.config.packet.base_dport}"
-        )
-
         epoch_pkt_config = replace(
             context.config.packet,
             pps=epoch_config.pps,
             duration_s=epoch_config.duration_s,
+        )
+
+        if rss is not None:
+            traffic_start_stats = await rss.prepare(epoch_pkt_config)
+            _, dp_epoch_start = context.require_active_snapshot_observation(traffic_start_stats, "post-commissioning")
+        old_load = context.epoch_load_phase(traffic_start_stats, rss.lane_targets if rss is not None else None)
+        context.reporter.print_progress("Starting packet capture...")
+        capture_active = True
+        await context.require_traffic().start_capture(
+            pcap_file, f"udp dst port {context.config.packet.base_dport}"
         )
 
         sender = context.require_traffic().make_sender(epoch_pkt_config)
@@ -429,6 +445,8 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
                 f"Requested generation tag {NEXT_GENERATION_TAG} before load qualification"
             )
         pre_stats = await context.wait_for_epoch_load(old_load, epoch_end_deadline, sender)
+        if rss is not None:
+            await rss.sample(10)
         if qualification_deadline - time.monotonic() <= CONSTANTS.EPOCH_LOAD_MIN_PHASE_S:
             raise RuntimeError("traffic window cannot contain target qualification after Apply")
 
@@ -457,13 +475,16 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
         )
         completed = await context.wait_for_epoch_completion(pre_stats, applied, qualification_deadline, sender)
         protocol_result = _epoch_boundary_result(context, traffic_start_stats, completed, applied)
+        execution = execution_observation(completed)
         # Preserve COMPLETE even if target-load qualification later fails.
         # The counter window includes initial traffic and old-load qualification.
         context.artifacts.write_transition_metrics(
             traffic_start_stats, completed, dp_epoch_start, applied.epoch, transition_type=TransitionType.EPOCH,
         )
-        new_load = context.epoch_load_phase(completed)
+        new_load = context.epoch_load_phase(completed, rss.lane_targets if rss is not None else None)
         await context.wait_for_epoch_load(new_load, epoch_end_deadline, sender)
+        if rss is not None:
+            await rss.sample(20)
         if sustained_overlap:
             minimum_end = overlap_started + epoch_config.overlap_window_ms / 1000.0
             if minimum_end >= qualification_deadline:
@@ -505,62 +526,32 @@ async def run_epoch_test(context: ScenarioContext) -> EpochTestResult:
             and loss_pct <= context.config.max_loss_pct
         )
 
-        expected_generation_tags = {
-            INITIAL_GENERATION_TAG, NEXT_GENERATION_TAG
-        }
-        generation_membership_valid = (
-            set(stats.generation_tag_counts) == expected_generation_tags
-            and set(analysis.tag_counts) == expected_generation_tags
-        )
-        initial_generation_sent = (
-            stats.generation_tag_counts[INITIAL_GENERATION_TAG]
-            if generation_membership_valid else None
-        )
-        next_generation_sent = (
-            stats.generation_tag_counts[NEXT_GENERATION_TAG]
-            if generation_membership_valid else None
-        )
-        initial_generation_rx = (
-            analysis.tag_counts[INITIAL_GENERATION_TAG]
-            if generation_membership_valid else None
-        )
-        next_generation_rx = (
-            analysis.tag_counts[NEXT_GENERATION_TAG]
-            if generation_membership_valid else None
-        )
-        generation_tags_valid = (
-            generation_membership_valid
-            and initial_generation_sent > 0
-            and next_generation_sent > 0
-            and 0 < initial_generation_rx <= initial_generation_sent
-            and 0 < next_generation_rx <= next_generation_sent
-            and (
-                sustained_overlap
-                or _native_generation_transition_is_exact(analysis, initial_generation_sent)
-            )
+        sent, received, generation_tags_valid = _epoch_traffic_populations(
+            stats.generation_tag_counts, analysis, sustained_overlap,
         )
 
         # Recheck protocol state through the traffic tail without replacing
         # the completion record or treating cross-epoch counters as a rate.
-        post_stats = await context.get_stats_snapshot(EPOCH_LOAD_STATS)
+        post_stats = await rss.finish() if rss is not None else await context.get_stats_snapshot(EPOCH_LOAD_STATS)
         result = _epoch_boundary_result(context, traffic_start_stats, post_stats, applied)
         protocol_result = result
-        if result.boundary_ordering_validated:
+        if result.execution_transition_validated:
             new_load.validate_observation(post_stats)
             context.artifacts.build_transition_metrics(
                 traffic_start_stats, post_stats, dp_epoch_start, applied.epoch, transition_type=TransitionType.EPOCH,
             )
         result = replace(
             result,
-            passed=all((traffic_within_tolerance, generation_tags_valid, result.boundary_ordering_validated,
+            passed=all((traffic_within_tolerance, generation_tags_valid, result.execution_transition_validated,
+                        result.boundary_count == 0 or result.boundary_ordering_validated,
                         old_load.complete, new_load.complete)),
             duration_s=time.monotonic() - start_time,
             total_sent=stats.tx_count,
             total_received=analysis.valid,
-            initial_generation_sent=initial_generation_sent,
-            next_generation_sent=next_generation_sent,
-            initial_generation_received=initial_generation_rx,
-            next_generation_received=next_generation_rx,
+            initial_generation_sent=sent[0],
+            next_generation_sent=sent[1],
+            initial_generation_received=received[0],
+            next_generation_received=received[1],
             generation_tag_transition_seq=(
                 analysis.transition_seq if analysis.transition_seq >= 0 else -1
             ),

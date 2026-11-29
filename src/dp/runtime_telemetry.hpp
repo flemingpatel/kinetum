@@ -58,8 +58,7 @@ struct runtime_telemetry_request {
 	bool include_stream_stats{false};	   ///< Include I/O-stream rows.
 	bool include_storage_domain_stats{false};  ///< Include storage-domain rows.
 	bool include_port_stats{false};		   ///< Include logical/driver-port rows.
-	bool include_topology_stats{
-		false};	 ///< Include steering, module-context membership and worker packet bindings.
+	bool include_topology_stats{false};	   ///< Steering, module-context membership and worker packet bindings.
 };
 
 /** @brief One stage's current packet counters. */
@@ -203,11 +202,11 @@ struct runtime_boundary_epoch_statistics {
 struct runtime_io_stream_statistics {
 	std::string io_stream_id{};   ///< Stable compiled executable-stream identity.
 	uint32_t logical_port_id{0};  ///< Exact logical port identity.
-	kinetum::gluon::v1::IoStreamDirection direction{
-		kinetum::gluon::v1::IO_STREAM_DIRECTION_UNSPECIFIED};  ///< Exact RX or TX direction.
-	int32_t owning_region_id{-1};				       ///< Sole logical-region owner.
-	uint32_t worker_index{0};				       ///< Sole compact worker owner.
-	uint32_t driver_queue_id{0};				       ///< Exact driver-local queue identity.
+	/** RX or TX as bound in the plan. */
+	kinetum::gluon::v1::IoStreamDirection direction{kinetum::gluon::v1::IO_STREAM_DIRECTION_UNSPECIFIED};
+	int32_t owning_region_id{-1};	     ///< Sole logical-region owner.
+	uint32_t worker_index{0};	     ///< Sole compact worker owner.
+	uint32_t driver_queue_id{0};	     ///< Exact driver-local queue identity.
 	uint64_t published_monotonic_ns{0};  ///< Cached timestamp of this owner's last completed bank.
 	uint64_t packets{0};		     ///< Records transferred across the I/O boundary.
 	uint64_t bytes{0};		     ///< Bytes in those transferred records.
@@ -248,10 +247,10 @@ struct runtime_io_port_statistics {
 /** @brief One admitted materialized steering profile. */
 struct runtime_traffic_steering_statistics {
 	std::string steering_profile_id{};  ///< Stable compiled steering-profile identity.
-	kinetum::gluon::v1::TrafficSteeringKind kind{
-		kinetum::gluon::v1::TRAFFIC_STEERING_KIND_UNSPECIFIED};	 ///< Exact admitted mechanism.
-	bool symmetric{false};						 ///< Hardware symmetry for an unchanged tuple.
-	std::vector<std::string> io_stream_ids{};			 ///< Exact governed stream identities.
+	/** Steering mechanism admitted for these streams. */
+	kinetum::gluon::v1::TrafficSteeringKind kind{kinetum::gluon::v1::TRAFFIC_STEERING_KIND_UNSPECIFIED};
+	bool symmetric{false};			   ///< Hardware symmetry for an unchanged tuple.
+	std::vector<std::string> io_stream_ids{};  ///< Exact governed stream identities.
 };
 
 /** @brief One module's immutable generation-fixed context population. */
@@ -260,15 +259,23 @@ struct runtime_module_context_domain {
 	std::vector<std::string> context_instance_ids{};  ///< Canonical order defining context ordinals.
 };
 
-/** @brief The original stream and storage identities of a bound direct handoff. */
-struct runtime_native_packet_route {
-	std::string rx_stream_id;	///< Bound receiver.
+enum class worker_packet_representation : uint8_t;
+
+/** @brief Terminal stream and original storage owner of a local input. */
+struct runtime_local_packet_egress {
 	std::string tx_stream_id;	///< Bound transmitter.
 	std::string storage_domain_id;	///< Original owner.
 };
 
-/** A worker with no direct route stages full records. */
-using runtime_worker_packet_binding = std::optional<runtime_native_packet_route>;
+/** @brief Logical identities projected from one materialized RX input binding. */
+struct runtime_packet_input {
+	std::string rx_stream_id;				  ///< Bound receiver.
+	worker_packet_representation representation;		  ///< Actual selected packet representation.
+	std::optional<runtime_local_packet_egress> local_egress;  ///< Present for synchronous local transfer.
+};
+
+/** @brief RX input bindings in compiled stream order. */
+using runtime_worker_packet_binding = std::vector<runtime_packet_input>;
 
 /** @brief One coherent generation-scoped runtime observation. */
 struct runtime_telemetry_snapshot {
@@ -278,7 +285,7 @@ struct runtime_telemetry_snapshot {
 	epoch_transition_telemetry_snapshot transition_transactions{};	///< Active/latest transaction truth.
 	std::string plan_content_hash{};				///< Exact lowercase compiled plan-content hash.
 	std::vector<runtime_worker_packet_binding> packet_bindings;	///< Selected compact worker order.
-	std::optional<epoch_transition_completion_progress_snapshot> completion_progress{};  ///< Certificate/grace truth.
+	std::optional<epoch_transition_completion_progress_snapshot> completion_progress{};  ///< Certificate and grace.
 	std::array<uint64_t, EPOCH_PROTOCOL_FAULT_COUNT> protocol_fault_counts{};  ///< Cumulative typed faults.
 	std::optional<epoch_protocol_first_fault> first_protocol_fault{};	   ///< Immutable first fault.
 	bool transition_success_blocked{false};					   ///< Sticky protocol safety latch.

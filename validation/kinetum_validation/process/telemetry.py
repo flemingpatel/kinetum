@@ -163,22 +163,40 @@ _TELEMETRY_ROW_FIELDS = frozenset({
 
 
 @dataclass(frozen=True)
-class WorkerPacketBinding:
-    """One worker's construction-time representation and its direct-route identities."""
+class LocalPacketEgress:
+    """Logical transmitter and original storage domain of one locally carried input."""
 
-    worker_index: int
+    tx_stream_id: str
+    storage_domain_id: str
+
+
+@dataclass(frozen=True)
+class WorkerPacketInput:
+    """Materialized RX selection and its optional worker-local egress."""
+
+    rx_stream_id: str
     representation: str
-    rx_stream_id: Optional[str] = None
-    tx_stream_id: Optional[str] = None
-    storage_domain_id: Optional[str] = None
+    local_egress: Optional[LocalPacketEgress] = None
 
     def wire_row(self) -> dict:
-        """Return the exact presence-bearing row for offline membership validation."""
-        row = {"worker_index": self.worker_index, "representation": self.representation}
-        if self.rx_stream_id is not None:
-            row["native_route"] = {"rx_stream_id": self.rx_stream_id, "tx_stream_id": self.tx_stream_id,
-                                   "storage_domain_id": self.storage_domain_id}
+        """Preserve message presence when publishing the selected input."""
+        row = {"rx_stream_id": self.rx_stream_id, "representation": self.representation}
+        if self.local_egress is not None:
+            row["local_egress"] = {"tx_stream_id": self.local_egress.tx_stream_id,
+                                   "storage_domain_id": self.local_egress.storage_domain_id}
         return row
+
+
+@dataclass(frozen=True)
+class WorkerPacketBinding:
+    """The worker's inputs in compiled RX order, including an empty population."""
+
+    worker_index: int
+    inputs: tuple[WorkerPacketInput, ...]
+
+    def wire_row(self) -> dict:
+        """Return the exact row for live and recorded topology observations."""
+        return {"worker_index": self.worker_index, "inputs": [item.wire_row() for item in self.inputs]}
 
 
 @dataclass(frozen=True)

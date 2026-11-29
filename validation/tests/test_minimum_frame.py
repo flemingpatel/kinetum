@@ -24,7 +24,8 @@ from kinetum_validation.minimum_frame import (
 )
 from kinetum_validation.process.kinetumctl import ApplyConfigResult
 from kinetum_validation.process.telemetry import (
-    PortStatsResult, StatsResult, StorageDomainStatsResult, StreamStatsResult, WorkerPacketBinding,
+    LocalPacketEgress, PortStatsResult, StatsResult, StorageDomainStatsResult, StreamStatsResult,
+    WorkerPacketBinding, WorkerPacketInput,
 )
 from kinetum_validation.scenario_context import ScenarioContext
 from kinetum_validation.traffic.trex import TRexTrafficDriver
@@ -71,9 +72,8 @@ def _write_plan(root: Path) -> Path:
 def _stats(rx: int, tx: int, missed: int, rejected: int, epoch: int = 2, module: bool = False) -> StatsResult:
     """Publish a settled bank with known per-stream transfers, NIC misses and terminal refusals."""
     stamp = 1000 + 2 * rx
-    mode = WorkerPacketBinding(0, "WORKER_PACKET_REPRESENTATION_FULL_RECORD") if module else WorkerPacketBinding(
-        0, "WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE", "in", "out", "pool",
-    )
+    mode = "WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW" if module else "WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE"
+    binding = WorkerPacketBinding(0, (WorkerPacketInput("in", mode, LocalPacketEgress("out", "pool")),))
     streams = [
         StreamStatsResult(name, port, direction, 0, 0, 0, stamp - 1, count, count * 60, refused)
         for name, port, direction, count, refused in (("in", 1, "rx", rx, 0), ("out", 0, "tx", tx, rejected))
@@ -85,7 +85,7 @@ def _stats(rx: int, tx: int, missed: int, rejected: int, epoch: int = 2, module:
                        active_snapshot_id=f"configuration-{epoch}", runtime_generation=7, expected_workers=1,
                        collection_monotonic_ns=stamp, transition_state="EPOCH_TRANSITION_STATE_IDLE",
                        transition_plan_content_hash=base64.b64encode(bytes.fromhex("ab" * 32)).decode("ascii"),
-                       protocol_fault_counts=dict.fromkeys(PROTOCOL_FAULT_CODES, 0), packet_bindings=[mode],
+                       protocol_fault_counts=dict.fromkeys(PROTOCOL_FAULT_CODES, 0), packet_bindings=[binding],
                        stream_stats=streams, port_stats=ports, storage_domain_stats=[
                            StorageDomainStatsResult("pool", 0, 8192),
                        ])

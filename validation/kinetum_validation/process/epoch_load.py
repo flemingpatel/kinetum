@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from .. import epoch_rss
 from ..config.types import CONSTANTS
 from ..engine.json_contract import (
     MAX_JSON_DOCUMENT_CHARACTERS, parse_exact_json_object, require_array, require_bool, require_exact_keys,
+    read_transition_metrics, require_key_contract,
     require_absolute_path, require_int, require_number, require_object, require_string,
 )
-from ..engine.plan_metadata import PlanTopologyMetadata
+from ..engine.plan_metadata import PlanTopologyMetadata, parse_plan_topology
 from .installation import is_symlink_free_regular_file
 from .response_reader import _wire_sha256, read_snapshot_id
 from .telemetry import StatsResult, StreamStatsResult, WorkerCounterStatsResult
-from .telemetry_validation import require_stream_observation, stream_counters_advanced, worker_counter_values_are_exact
+from .telemetry_validation import (
+    recorded_execution_complete, require_stream_observation, stream_counters_advanced, worker_counter_values_are_exact,
+)
 
 
 @dataclass(frozen=True)
@@ -89,12 +94,13 @@ class EpochLoadProof:
     first: EpochLoadSample
     last: EpochLoadSample
     targets: dict[int, float]
+    lane_targets: dict[str, float]
     qualified: bool
 
 
 def _classify_interval(
-    previous: EpochLoadSample, current: EpochLoadSample, targets: dict[int, float],
-) -> tuple[LoadIntervalState, Optional[dict[int, float]]]:
+    previous: EpochLoadSample, current: EpochLoadSample, targets: dict[int, float], lane_targets: dict[str, float],
+) -> tuple[LoadIntervalState, Optional[dict]]:
     """Reduce admitted same-configuration vectors using the shared qualification policy."""
     if previous.identity != current.identity or current.collection_monotonic_ns < previous.collection_monotonic_ns:
         raise ValueError("load interval changed identity or regressed collection time")
@@ -110,23 +116,28 @@ def _classify_interval(
     if min(elapsed) < CONSTANTS.EPOCH_LOAD_INTERVAL_MIN_NS or not advanced:
         return LoadIntervalState.INCOMPLETE, None
     before = {row.io_stream_id: row for row in previous.stream_stats}
-    packets: dict[tuple[int, int], int] = {}
+    rates = {key: 0.0 for key in (*targets, *lane_targets)}
+    resolution = dict.fromkeys(rates, 0.0)
+    owners = set()
     for row in current.stream_stats:
-        if row.direction == "rx":
-            owner = (row.logical_port_id, row.worker_index)
-            packets[owner] = packets.get(owner, 0) + row.packets - before[row.io_stream_id].packets
-    rates = {port: 0.0 for port in targets}
-    resolution = {port: 0.0 for port in targets}
-    for (port, worker), count in packets.items():
-        scale = 1_000_000_000 / elapsed[worker]
-        rates[port] += count * scale
-        resolution[port] += scale
-    if any(resolution[port] > target * CONSTANTS.EPOCH_LOAD_RESOLUTION_LIMIT for port, target in targets.items()):
+        if row.direction != "rx":
+            continue
+        port = row.logical_port_id
+        scale = 1_000_000_000 / elapsed[row.worker_index]
+        rate = (row.packets - before[row.io_stream_id].packets) * scale
+        rates[port] += rate
+        owner = (port, row.worker_index)
+        if owner not in owners:
+            resolution[port] += scale
+            owners.add(owner)
+        if row.io_stream_id in lane_targets:
+            rates[row.io_stream_id] = rate
+            resolution[row.io_stream_id] = scale
+    all_targets = targets | lane_targets
+    if any(resolution[key] > target * CONSTANTS.EPOCH_LOAD_RESOLUTION_LIMIT for key, target in all_targets.items()):
         return LoadIntervalState.INCOMPLETE, None
-    if any(
-        abs(rates[port] - target) > target * CONSTANTS.EPOCH_LOAD_RATE_TOLERANCE
-        for port, target in targets.items()
-    ):
+    if any(abs(rates[key] - target) > target * CONSTANTS.EPOCH_LOAD_RATE_TOLERANCE
+           for key, target in all_targets.items()):
         return LoadIntervalState.RATE_OUT_OF_BAND, rates
     return LoadIntervalState.QUALIFIED, rates
 
@@ -149,7 +160,8 @@ class EpochLoadPhase:
     Invalid evidence raises ValueError; valid incomplete evidence returns False.
     """
 
-    def __init__(self, topology: PlanTopologyMetadata, expected: StatsResult, targets: dict[int, float]) -> None:
+    def __init__(self, topology: PlanTopologyMetadata, expected: StatsResult, targets: dict[int, float],
+                 lane_targets: Optional[dict[str, float]] = None) -> None:
         """Freeze the phase identity and exact logical-ingress targets before polling."""
         self.identity = EpochLoadIdentity.from_stats(expected)
         if (
@@ -167,6 +179,8 @@ class EpochLoadPhase:
         if any(row.observation_epoch > self.identity.epoch for row in expected.worker_counters):
             raise ValueError("epoch load worker observation exceeds the active configuration")
         self._targets = dict(targets)
+        self._lane_targets = dict(lane_targets or {})
+        _check_lane_targets(self._lane_targets, expected.stream_stats, targets)
         self._faults = dict(expected.protocol_fault_counts)
         self._last = expected
         self._barrier: Optional[EpochLoadSample] = None
@@ -219,7 +233,7 @@ class EpochLoadPhase:
             self._samples.append(sample)
             return False
         previous = self._samples[-1]
-        state, rates = _classify_interval(previous, sample, self._targets)
+        state, rates = _classify_interval(previous, sample, self._targets, self._lane_targets)
         if state == LoadIntervalState.INCOMPLETE:
             return False
         if state != LoadIntervalState.QUALIFIED:
@@ -236,7 +250,8 @@ class EpochLoadPhase:
         """Retain one failed interval and restart from its admitted current endpoint."""
         self._last_rejection = {
             "reason": reason, "before": previous.evidence(), "after": current.evidence(),
-            "rates_pps": {str(port): value for port, value in rates.items()} if rates is not None else None,
+            "rates_pps": _wire_rates(rates, int) if rates is not None else None,
+            "stream_rates_pps": _wire_rates(rates, str) if rates is not None else None,
         }
         self._samples = [current]
         self._rates.clear()
@@ -246,6 +261,7 @@ class EpochLoadPhase:
         return {
             "identity": asdict(self.identity),
             "target_pps_by_port": {str(port): value for port, value in self._targets.items()},
+            "target_pps_by_stream": dict(self._lane_targets),
             "owner_interval_min_ns": CONSTANTS.EPOCH_LOAD_INTERVAL_MIN_NS,
             "owner_interval_max_ns": CONSTANTS.EPOCH_LOAD_INTERVAL_MAX_NS,
             "required_intervals": CONSTANTS.EPOCH_LOAD_REQUIRED_INTERVALS,
@@ -253,7 +269,8 @@ class EpochLoadPhase:
             "resolution_limit": CONSTANTS.EPOCH_LOAD_RESOLUTION_LIMIT,
             "barrier": self._barrier.evidence() if self._barrier is not None else None,
             "samples": [row.evidence() for row in self._samples],
-            "rates_pps": [{str(port): value for port, value in rates.items()} for rates in self._rates],
+            "rates_pps": [_wire_rates(rates, int) for rates in self._rates],
+            "stream_rates_pps": [_wire_rates(rates, str) for rates in self._rates],
             "last_observation": EpochLoadSample.from_stats(self._last).evidence(),
             "last_rejected_interval": self._last_rejection,
             "qualified": self.complete,
@@ -349,6 +366,30 @@ def _read_sample(value: object, identity: EpochLoadIdentity) -> EpochLoadSample:
     return EpochLoadSample(identity, collected, tuple(workers), tuple(streams))
 
 
+def _check_lane_targets(lanes, streams, targets) -> None:
+    """A measured RSS population must cover every ingress stream and sum to its port's target."""
+    if not lanes:
+        return
+    rx = {s.io_stream_id: s.logical_port_id for s in streams if s.direction == "rx"}
+    if set(lanes) != set(rx) or any(not math.isfinite(rate) or rate <= 0 for rate in lanes.values()):
+        raise ValueError("load targets differ from the selected RX streams")
+    if any(sum(lanes[key] for key, logical_port in rx.items() if logical_port == port) != rate
+           for port, rate in targets.items()):
+        raise ValueError("RX stream rates do not sum to the port target")
+
+
+def _wire_rates(rates: dict, identity_type: type) -> dict:
+    """Extract the port or stream namespace from rates calculated over the same interval."""
+    return {str(key): rate for key, rate in rates.items() if isinstance(key, identity_type)}
+
+
+def _read_stream_rates(value: object, targets: dict) -> dict:
+    """Read the exact measured RX stream rates for one interval."""
+    rates = require_object(value, "epoch stream rates")
+    require_exact_keys(rates, set(targets), "epoch stream rates")
+    return {key: require_number(number, "stream rate", minimum=0.0) for key, number in rates.items()}
+
+
 def _read_port_rates(value: object, ports: Optional[set[int]] = None) -> dict[int, float]:
     """Read a canonical logical-port map without accepting aliased decimal identities."""
     result = {}
@@ -382,8 +423,9 @@ def _read_phase(value: object) -> EpochLoadProof:
     """Recompute every retained accepted interval under the recorded fixed policy."""
     row = require_object(value, "epoch load phase")
     require_exact_keys(row, {
-        "identity", "target_pps_by_port", "owner_interval_min_ns", "owner_interval_max_ns", "required_intervals",
-        "rate_tolerance", "resolution_limit", "barrier", "samples", "rates_pps", "last_observation",
+        "identity", "target_pps_by_port", "target_pps_by_stream", "owner_interval_min_ns", "owner_interval_max_ns",
+        "required_intervals",
+        "rate_tolerance", "resolution_limit", "barrier", "samples", "rates_pps", "stream_rates_pps", "last_observation",
         "last_rejected_interval", "qualified",
     }, "epoch load phase")
     identity = _read_identity(row["identity"])
@@ -402,15 +444,19 @@ def _read_phase(value: object) -> EpochLoadProof:
     last = _read_sample(row["last_observation"], identity)
     ports = {stream.logical_port_id for stream in last.stream_stats if stream.direction == "rx"}
     targets = _read_port_rates(row["target_pps_by_port"], ports)
+    lane_targets = {k: require_number(v, "RX stream target", minimum=0.0) for k, v in
+                    require_object(row["target_pps_by_stream"], "RX stream targets").items()}
+    _check_lane_targets(lane_targets, last.stream_stats, targets)
     if any(not 0 < rate <= 2 * CONSTANTS.MAX_PACKET_RATE_PPS for rate in targets.values()):
         raise ValueError("epoch load target rate is outside its domain")
     barrier = _read_sample(row["barrier"], identity) if row["barrier"] is not None else None
     raw_samples = require_array(row["samples"], "load samples")
     raw_rates = require_array(row["rates_pps"], "load interval rates")
+    stream_rates = require_array(row["stream_rates_pps"], "load stream rates")
     qualified = require_bool(row["qualified"], "load phase verdict")
     if (
         len(raw_samples) > CONSTANTS.EPOCH_LOAD_REQUIRED_INTERVALS + 1
-        or len(raw_rates) != max(0, len(raw_samples) - 1)
+        or len(raw_rates) != max(0, len(raw_samples) - 1) or len(stream_rates) != len(raw_rates)
         or qualified != (len(raw_rates) == CONSTANTS.EPOCH_LOAD_REQUIRED_INTERVALS)
     ):
         raise ValueError("epoch load streak is incomplete")
@@ -425,40 +471,48 @@ def _read_phase(value: object) -> EpochLoadProof:
             raise ValueError("epoch load omitted its first fresh rate endpoint")
     for sample in samples:
         _require_after_barrier(sample, barrier)
-    for previous, current, claimed in zip(samples, samples[1:], raw_rates):
-        state, rates = _classify_interval(previous, current, targets)
-        if state != LoadIntervalState.QUALIFIED or _read_port_rates(claimed, ports) != rates:
+    for previous, current, claimed, observed in zip(samples, samples[1:], raw_rates, stream_rates):
+        state, rates = _classify_interval(previous, current, targets, lane_targets)
+        saved = _read_port_rates(claimed, ports) | _read_stream_rates(observed, lane_targets)
+        if state != LoadIntervalState.QUALIFIED or saved != rates:
             raise ValueError("epoch load interval does not establish its claimed rate")
     if samples and samples[-1] != last:
         if qualified:
             raise ValueError("qualified epoch load continued after its final rate endpoint")
-        state, _ = _classify_interval(samples[-1], last, targets)
+        state, _ = _classify_interval(samples[-1], last, targets, lane_targets)
         if state != LoadIntervalState.INCOMPLETE:
             raise ValueError("epoch load omitted the outcome of its last interval")
     if row["last_rejected_interval"] is not None:
         rejected = require_object(row["last_rejected_interval"], "rejected load interval")
-        require_exact_keys(rejected, {"reason", "before", "after", "rates_pps"}, "rejected load interval")
+        require_exact_keys(rejected, {"reason", "before", "after", "rates_pps", "stream_rates_pps"},
+                           "rejected load interval")
         previous, current = (_read_sample(rejected[name], identity) for name in ("before", "after"))
         _require_after_barrier(previous, barrier)
         _require_after_barrier(current, barrier)
         _require_sample_progress(barrier, previous)
-        state, rates = _classify_interval(previous, current, targets)
+        state, rates = _classify_interval(previous, current, targets, lane_targets)
         if state not in {LoadIntervalState.EXCESSIVE_GAP, LoadIntervalState.RATE_OUT_OF_BAND}:
             raise ValueError("epoch load rejection classifies an incomplete or qualifying interval")
         if require_string(rejected["reason"], "load rejection reason") != state.value:
             raise ValueError("epoch load rejection reason differs from its source evidence")
-        claimed = _read_port_rates(rejected["rates_pps"], ports) if rejected["rates_pps"] is not None else None
+        if (rejected["rates_pps"] is None) != (rejected["stream_rates_pps"] is None):
+            raise ValueError("rejected interval has incomplete rate observations")
+        claimed = None
+        if rejected["rates_pps"] is not None:
+            claimed = _read_port_rates(rejected["rates_pps"], ports)
+            claimed.update(_read_stream_rates(rejected["stream_rates_pps"], lane_targets))
         if claimed != rates:
             raise ValueError("epoch load rejected rate differs from its source evidence")
         if not samples or current != samples[0]:
             raise ValueError("epoch load streak did not restart at its last rejected endpoint")
-    return EpochLoadProof(identity, barrier if barrier is not None else last, last, targets, qualified)
+    return EpochLoadProof(identity, barrier if barrier is not None else last, last, targets, lane_targets, qualified)
 
 
 def validate_epoch_load_evidence(value: object) -> bool:
     """Validate closed evidence and recompute qualification without trusting verdict flags."""
     row = require_object(value, "epoch load evidence")
-    require_exact_keys(row, {"run_root", "old", "new", "apply", "load_qualified", "failure"}, "epoch load evidence")
+    require_key_contract(row, {"run_root", "old", "new", "apply", "load_qualified", "failure"}, {"rss", "execution"},
+                         "epoch load evidence")
     require_absolute_path(row["run_root"], "epoch load run root")
     old = _read_phase(row["old"]) if row["old"] is not None else None
     new = _read_phase(row["new"]) if row["new"] is not None else None
@@ -487,7 +541,7 @@ def validate_epoch_load_evidence(value: object) -> bool:
             != (applied["snapshot_id"], applied["revision"], applied["epoch"])
             or (new.identity.runtime_generation, new.identity.plan_hash, new.identity.workers)
             != (old.identity.runtime_generation, old.identity.plan_hash, old.identity.workers)
-            or new.targets != old.targets
+            or new.targets != old.targets or new.lane_targets != old.lane_targets
         ):
             raise ValueError("epoch load target phase changed its runtime, load or Apply identity")
         _require_sample_progress(old.last, new.first)
@@ -498,13 +552,69 @@ def validate_epoch_load_evidence(value: object) -> bool:
     return qualified
 
 
-def require_epoch_load_artifact(run_dir: Path, qualified: bool, passed: bool) -> Optional[dict]:
+def _check_epoch_metrics(run_dir: Path, plan: PlanTopologyMetadata, execution: dict, old: EpochLoadIdentity) -> None:
+    """Join recorded CUT/ACK rows to the compiled boundary indexes and the completed Apply."""
+    path = run_dir / "transition_metrics.jsonl"
+    if not is_symlink_free_regular_file(path):
+        raise ValueError("epoch execution lacks transition metrics")
+    with path.open(encoding="utf-8") as source:
+        epochs = [row for row in read_transition_metrics(source) if row["transition_type"] == "epoch"]
+    if len(epochs) != 1:
+        raise ValueError("epoch execution requires one matching transition record")
+    metric = epochs[0]
+    terminal = execution["terminal"]
+    edges = {row["boundary_id"]: row["boundary_index"] for row in metric["boundary_epoch_stats"]}
+    counters = metric["counter_observations"]
+    if edges != {edge.boundary_id: index for index, edge in enumerate(plan.boundaries)}:
+        raise ValueError("epoch CUT/ACK observations differ from the compiled boundaries")
+    mutation = (metric["runtime_generation"], metric["transition_generation"], metric["from_epoch"], metric["to_epoch"])
+    if (mutation != (old.runtime_generation, terminal["mutation_sequence"], old.epoch, execution["active_epoch"])
+            or counters["expected_workers"] != len(plan.workers)
+            or (counters["before"]["snapshot_id"], counters["after"]["snapshot_id"]) !=
+               (old.snapshot_id, execution["snapshot_id"])):
+        raise ValueError("epoch transition metrics differ from the completed mutation")
+
+
+def _check_execution(run_dir: Path, evidence: dict, boundary_count: Optional[int],
+                     passed: bool) -> PlanTopologyMetadata:
+    """Verify the successful execution witness against the actual packed plan and accepted Apply."""
+    row = require_object(evidence.get("execution"), "epoch execution proof")
+    require_exact_keys(row, {"runtime_generation", "snapshot_id", "revision", "active_epoch", "expected_workers",
+                             "execution_count", "reader_count", "boundary_count", "state", "success_blocked",
+                             "retirement_frozen", "terminal", "certificate", "grace", "activations", "boundaries"},
+                       "epoch execution proof")
+    plan_file = run_dir / "runtime_bundle" / "configs" / "plan.pbtxt"
+    if not is_symlink_free_regular_file(plan_file):
+        raise ValueError("epoch execution proof lacks its packed plan")
+    plan = parse_plan_topology(plan_file)
+    old = _read_identity(evidence["old"]["identity"])
+    applied = require_object(evidence["apply"], "epoch execution Apply")
+    require_int(row["revision"], "epoch execution revision", minimum=0, maximum=1 << 48)
+    if (plan.content_hash != base64.b64decode(old.plan_hash, validate=True).hex()
+            or row["runtime_generation"] != old.runtime_generation or applied["success"] is not True
+            or (row["snapshot_id"], row["revision"]) != (applied["snapshot_id"], applied["revision"])
+            or boundary_count != len(plan.boundaries)):
+        raise ValueError("epoch execution proof belongs to another plan, boundary set or mutation")
+    try:
+        complete = recorded_execution_complete(plan, row, old.epoch, applied["epoch"])
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("epoch execution witness is incomplete") from exc
+    if not complete:
+        raise ValueError("epoch completion lacks exact worker activation, certificate or reader grace")
+    if passed:
+        _check_epoch_metrics(run_dir, plan, row, old)
+    return plan
+
+
+def require_epoch_load_artifact(run_dir: Path, qualified: bool, passed: bool,
+                                execution_validated: bool, boundary_count: Optional[int],
+                                window: Optional[tuple[float, int]] = None) -> Optional[dict]:
     """Require and validate every claimed load result while permitting genuinely absent failure evidence."""
     path = run_dir / "epoch_load.json"
     try:
         path.lstat()
     except FileNotFoundError:
-        if qualified or passed:
+        if qualified or passed or execution_validated:
             raise ValueError("epoch result omitted its load evidence") from None
         return None
     if not is_symlink_free_regular_file(path):
@@ -514,6 +624,26 @@ def require_epoch_load_artifact(run_dir: Path, qualified: bool, passed: bool) ->
     observed = validate_epoch_load_evidence(evidence)
     if evidence["run_root"] != str(run_dir):
         raise ValueError("epoch load evidence belongs to a different run")
-    if observed != qualified or bool(evidence["failure"]) == passed or (passed and not observed):
+    if (observed != qualified or bool(evidence["failure"]) == passed
+            or (passed and not (observed and execution_validated))):
         raise ValueError("epoch result contradicts its load evidence")
+    plan = None
+    if passed or execution_validated or "execution" in evidence:
+        plan = _check_execution(run_dir, evidence, boundary_count, passed)
+    if passed:
+        lanes = evidence["old"]["target_pps_by_stream"]
+        if bool(lanes) != ("rss" in evidence):
+            raise ValueError("epoch lane targets lack their measured flow map")
+        if lanes:
+            targets = evidence["old"]["target_pps_by_port"]
+            if len(targets) != 1:
+                raise ValueError("RSS qualification requires one measured ingress port")
+            aggregate = next(iter(targets.values()))
+            per_generation = int(aggregate / 2)
+            if aggregate != 2 * per_generation:
+                raise ValueError("RSS offer has unequal generation targets")
+            mapping = epoch_rss.check_trial(run_dir, evidence["rss"], per_generation, plan,
+                                            evidence["execution"]["runtime_generation"], window)
+            if lanes != {stream: aggregate / 2 for stream in mapping.values()}:
+                raise ValueError("epoch lane targets differ from the verified 32-flow populations")
     return evidence

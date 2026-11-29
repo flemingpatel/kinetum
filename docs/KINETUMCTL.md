@@ -1002,8 +1002,9 @@ telemetry {
 - With `--topology-stats`, `steering_profiles` identifies the governed streams
   and each `module_context_domains` row gives a `module_id` and its sorted
   `context_instance_ids`. The same flag includes `packet_bindings.rows` in
-  worker-index order. A direct native binding names its RX stream, TX stream
-  and original storage domain.
+  worker-index order. Each row lists its RX streams and the representation
+  bound to each input. A local view also identifies its TX stream and original
+  storage domain. A worker without RX reports an empty input list.
 
 ### 17. `stats` JSON Format
 
@@ -1313,9 +1314,13 @@ shipped default d430 PCI profile.
     ],
     "packet_bindings": {
       "rows": [
-        {"worker_index": 0, "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"},
-        {"worker_index": 1, "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"},
-        {"worker_index": 2, "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+        {"worker_index": 0, "inputs": [
+          {"rx_stream_id": "wan0.rx.lane_0", "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+        ]},
+        {"worker_index": 1, "inputs": [
+          {"rx_stream_id": "wan1.rx.lane_0", "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+        ]},
+        {"worker_index": 2, "inputs": []}
       ]
     }
   }

@@ -538,7 +538,7 @@ services by construction.
 
 ### 8. The `kinetum_batch_t` SoA Layout
 
-`kinetum_batch_t` in `include/kinetum/kinetum_sdk.h` projects packet records into
+`kinetum_batch_t` in `include/kinetum/kinetum_sdk.h` projects admitted packet state into
 a transient SoA batch, with no storage-provider objects or native handles.
 
 ```c
@@ -590,8 +590,8 @@ Layout invariants:
   `padding` remains zero.
 - Parsed addresses, ports, protocol, DSCP, offsets, platform flags, flow hash,
   output port, next stage, and user metadata are mutable. Runtime validates
-  bounds, unsupported bits, and parser-fact relations before publishing them
-  back to the sole packet record. TCP and UDP facts are exclusive and agree
+  bounds, unsupported bits, and parser-fact relations across the complete
+  prefix before publishing mutable values to later observers. TCP and UDP facts are exclusive and agree
   with `proto` in both directions; every L4 or fragment fact requires IPv4,
   and an unparsed packet carries neither parsed flags nor a protocol. Authority
   corruption is a module-contract fault.
@@ -612,8 +612,8 @@ Layout invariants:
   `kinetum::sdk::exact_config<T>(batch)`. A required null view is an invariant
   failure and must drop/fail closed.
 - `user_meta`, `user_meta_valid`, and `user_flags` are persistent module-owned
-  packet state. Runtime copies them from the packet record into the batch and
-  copies them back after successful validation. A fan-out clone receives an
+  packet state. Each scheduled callback receives their current values. Validated writes
+  are visible to subsequent callbacks. A fan-out clone receives an
   independent snapshot at clone time, so later branch writes cannot become
   visible to another branch.
 - No scatter/gather chain, provider-native handle, or per-callback scratch area

@@ -29,17 +29,21 @@ from kinetum_validation.config.types import (
 )
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
 from kinetum_validation.scenario_context import ScenarioContext
-from kinetum_validation.process.telemetry_validation import boundary_transition_is_complete
+from kinetum_validation.process.telemetry_validation import (
+    boundary_transition_is_complete, execution_transition_is_complete, require_boundary_owners,
+)
 from kinetum_validation.scenarios import (
     run_epoch_test,
 )
 from kinetum_validation.engine.json_contract import PROTOCOL_FAULT_CODE_ORDER
-from kinetum_validation.engine.plan_metadata import PlanStorageTransitionMetadata
+from kinetum_validation.engine.plan_metadata import (
+    PlanBoundaryPlacement, PlanStorageTransitionMetadata, PlanWorkerPlacement,
+)
 from kinetum_validation.engine.qos_accounting import qos_accounting_complete
 from kinetum_validation.process.kinetumctl import ApplyConfigResult
 from kinetum_validation.process.telemetry import (
     BoundaryEpochStatsResult,
-    EpochTransactionStatsResult,
+    EpochCertificateStatsResult, EpochGraceStatsResult, EpochTransactionStatsResult, WorkerEpochStatsResult,
     ModuleContextDomainResult,
     ModuleCounterStatsResult,
     PortStatsResult,
@@ -101,6 +105,8 @@ class _FakeEpochKinetumCtl:
         stats.active_snapshot_id = "v2" if activation_ns is not None else "v1"
         stats.active_revision = 2 if activation_ns is not None else 1
         stats.protocol_fault_counts = {code: 0 for code in PROTOCOL_FAULT_CODE_ORDER}
+        stats.boundary_count = 2
+        stats.quiescence_reader_count = 3
         stats.boundary_epoch_stats = [
             BoundaryEpochStatsResult(
                 boundary_id=f"b{i}", boundary_index=i, from_stage_instance_index=i, to_stage_instance_index=2,
@@ -125,6 +131,17 @@ class _FakeEpochKinetumCtl:
                     mutation_sequence=3, from_epoch=self.baseline_epoch, to_epoch=epoch,
                     outcome="EPOCH_TRANSITION_OUTCOME_COMPLETE", failure_code="EPOCH_TRANSITION_FAILURE_CODE_NONE",
                 )
+                stats.certificate = EpochCertificateStatsResult(
+                    runtime_generation=1, transition_generation=3, from_epoch=self.baseline_epoch, to_epoch=epoch,
+                    execution_complete=3, execution_total=3, boundary_complete=2, boundary_total=2,
+                    reader_complete=3, reader_total=3, state="EPOCH_CERTIFICATE_STATE_RECLAMATION_READY",
+                    fault="EPOCH_CERTIFICATE_FAULT_NONE",
+                )
+                stats.grace = EpochGraceStatsResult(readers_complete=3, readers_total=3, finished_monotonic_ns=edge)
+                stats.worker_epoch_stats = [WorkerEpochStatsResult(
+                    worker_id=f"w{i}", worker_index=i, active_epoch=epoch, transition_generation=3,
+                    from_epoch=self.baseline_epoch, to_epoch=epoch, activation_complete=True,
+                ) for i in range(3)]
                 cut_total = self._packets_at_activation
                 for i, row in enumerate(stats.boundary_epoch_stats):
                     row.transition_generation = 3
@@ -345,7 +362,10 @@ class _FakeEpochTraffic:
 def _bind_epoch_fixture(orchestrator, traffic, *, complete_boundary=True, baseline_epoch=2):
     """Supply the compiled topology and owned source required by the real epoch scenario."""
     orchestrator._traffic = traffic  # pylint: disable=protected-access
-    orchestrator._plan_topology = load_topology()  # pylint: disable=protected-access
+    orchestrator._plan_topology = replace(  # pylint: disable=protected-access
+        load_topology(), workers=tuple(PlanWorkerPlacement(f"w{i}", i, i, i) for i in range(3)),
+        boundaries=tuple(PlanBoundaryPlacement(f"b{i}", f"w{i}", "w2") for i in range(2)),
+    )
     orchestrator._kinetumctl = _FakeEpochKinetumCtl(  # pylint: disable=protected-access
         traffic.sender, complete_boundary=complete_boundary, baseline_epoch=baseline_epoch,
     )
@@ -560,6 +580,33 @@ def _epoch_scenario_case():
 
 class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
     """Epoch orchestration must preserve the configured traffic duration."""
+
+    def test_boundary_free_completion_requires_both_workers_readers_and_the_packed_membership(self):
+        """A 0/0 boundary certificate earns execution completion only with both planned workers and readers."""
+        plan = replace(load_topology((0, 0)), workers=tuple(PlanWorkerPlacement(f"w{i}", i, 0, i) for i in range(2)))
+        stats = StatsResult(
+            success=True, active_epoch=2, runtime_generation=1, expected_workers=2, boundary_count=0,
+            transition_state="EPOCH_TRANSITION_STATE_IDLE", execution_participant_count=2, quiescence_reader_count=2,
+            latest_terminal=EpochTransactionStatsResult(
+                mutation_sequence=5, from_epoch=1, to_epoch=2,
+                outcome="EPOCH_TRANSITION_OUTCOME_COMPLETE", failure_code="EPOCH_TRANSITION_FAILURE_CODE_NONE"),
+            certificate=EpochCertificateStatsResult(
+                runtime_generation=1, transition_generation=5, from_epoch=1,
+                to_epoch=2, execution_complete=2, execution_total=2, reader_complete=2, reader_total=2,
+                state="EPOCH_CERTIFICATE_STATE_RECLAMATION_READY", fault="EPOCH_CERTIFICATE_FAULT_NONE"),
+            grace=EpochGraceStatsResult(readers_complete=2, readers_total=2, finished_monotonic_ns=77),
+            worker_epoch_stats=[WorkerEpochStatsResult(
+                worker_id=f"w{i}", worker_index=i, transition_generation=5,
+                from_epoch=1, to_epoch=2, active_epoch=2, activation_complete=True) for i in range(2)],
+        )
+        require_boundary_owners(plan, stats)
+        self.assertTrue(execution_transition_is_complete(plan, stats, 1, 2))
+        for incomplete in (replace(stats, worker_epoch_stats=stats.worker_epoch_stats[:1]),
+                           replace(stats, certificate=replace(stats.certificate, reader_complete=1)),
+                           replace(stats, grace=replace(stats.grace, finished_monotonic_ns=None))):
+            self.assertFalse(execution_transition_is_complete(plan, incomplete, 1, 2))
+        with self.assertRaisesRegex(RuntimeError, "boundary membership"):
+            require_boundary_owners(replace(plan, boundaries=(PlanBoundaryPlacement("b", "w0", "w1"),)), stats)
 
     async def test_completion_rejects_contradictions_while_waiting(self):
         """An unfinished Apply may expose the old or target identity, in that order."""

@@ -213,9 +213,10 @@ typedef uint8_t kinetum_provider_log_level;
  */
 typedef struct kinetum_provider_cold_log {
 	void *context;	///< Host-owned exact instance identity, borrowed through destruction.
+	/** Submit a bounded diagnostic from cold code. */
 	void (*write)(void *context, kinetum_provider_log_level level, kinetum_provider_text_view event,
-		      kinetum_provider_text_view function, kinetum_provider_text_view message)
-		KINETUM_PROVIDER_NOEXCEPT;  ///< Cold bounded diagnostic submission, never a packet operation.
+		      kinetum_provider_text_view function,
+		      kinetum_provider_text_view message) KINETUM_PROVIDER_NOEXCEPT;
 } kinetum_provider_cold_log;
 
 /**
@@ -456,7 +457,7 @@ typedef struct KINETUM_PROVIDER_ALIGNAS(8) kinetum_packet_storage_descriptor {
 	uint8_t padding[4];					     ///< Zeroed field-alignment padding.
 } kinetum_packet_storage_descriptor;
 
-/** Full record used for general routing, module execution and cross-worker transfers. */
+/** Full provider record for record-observing operations and every cross-worker DATA transfer. */
 typedef struct KINETUM_PROVIDER_ALIGNAS(64) kinetum_packet_record {
 	kinetum_packet_storage_descriptor storage;  ///< Exact provider-backed storage.
 	kinetum_packet_private metadata;	    ///< Sole writable metadata authority.
@@ -483,7 +484,11 @@ typedef struct kinetum_packet_native_view {
 	uint32_t reserved;	 ///< Must be zero.
 } kinetum_packet_native_view;
 
-/** @brief Original storage owner's optional contract for synchronous native views. */
+/**
+ * @brief Original storage owner for synchronous local views.
+ * Verification and retirement depend only on the view and current packet bytes, including after a
+ * module has changed bytes or metadata. A provider requiring full metadata retires ordinary records.
+ */
 typedef struct kinetum_packet_native_storage_operations {
 	const kinetum_packet_storage_domain_operations *owner;	///< Exact materialized storage table and state.
 	/** @return One if every retained view still names its original live contiguous range. */
@@ -491,6 +496,12 @@ typedef struct kinetum_packet_native_storage_operations {
 			  uint16_t count) KINETUM_PROVIDER_NOEXCEPT;
 	/** @brief Retire the complete verified prefix through its original storage owner. */
 	void (*release)(void *state, const kinetum_packet_native_view *views, uint16_t count) KINETUM_PROVIDER_NOEXCEPT;
+	/** @brief Borrow writable CPU ranges for the complete live prefix; NULL when CPU access is unavailable.
+	 * Return one only when every output is a nonnull mapping valid until ownership transfers or is released.
+	 * Mapping never consumes a view. The opaque data_start remains the independent range witness.
+	 */
+	uint8_t (*map_writable)(void *state, const kinetum_packet_native_view *views, uint16_t count,
+				uint8_t **bytes) KINETUM_PROVIDER_NOEXCEPT;
 } kinetum_packet_native_storage_operations;
 
 /**
@@ -553,7 +564,9 @@ typedef struct KINETUM_PROVIDER_ALIGNAS(64) kinetum_packet_tx_burst_operations {
 	uint16_t maximum_burst;	 ///< Maximum admitted source count.
 	uint16_t logical_port;	 ///< Exact logical egress port.
 	uint8_t padding[4];	 ///< Zeroed pointer alignment.
-	/** @brief Borrow views and consume exactly the returned prefix before returning to the worker. */
+	/** @brief Consume the returned prefix synchronously using the original views and current packet bytes.
+	 * Native TX and refusal may observe byte edits. They require no full-record metadata.
+	 */
 	uint16_t (*transmit_native)(void *state, const kinetum_packet_native_view *views,
 				    uint16_t count) KINETUM_PROVIDER_NOEXCEPT;
 	const kinetum_packet_native_storage_operations *native_storage;	 ///< Present exactly with transmit_native.
@@ -2169,11 +2182,12 @@ KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_packet_native_view) == 24 &&
 				       offsetof(kinetum_packet_native_view, length) == 16 &&
 				       offsetof(kinetum_packet_native_view, reserved) == 20,
 			       "native view layout changed");
-KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_packet_native_storage_operations) == 24 &&
+KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_packet_native_storage_operations) == 32 &&
 				       KINETUM_PROVIDER_ALIGNOF(kinetum_packet_native_storage_operations) == 8 &&
 				       offsetof(kinetum_packet_native_storage_operations, owner) == 0 &&
 				       offsetof(kinetum_packet_native_storage_operations, verify) == 8 &&
-				       offsetof(kinetum_packet_native_storage_operations, release) == 16,
+				       offsetof(kinetum_packet_native_storage_operations, release) == 16 &&
+				       offsetof(kinetum_packet_native_storage_operations, map_writable) == 24,
 			       "native storage operations layout changed");
 KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, receive_native) == 24 &&
 				       offsetof(kinetum_packet_rx_burst_operations, native_storage) == 32 &&

@@ -24,7 +24,8 @@ from .process.kinetumctl import ActiveSnapshot, ApplyConfigResult, KinetumCtl
 from .process.telemetry import StatsResult, StatsSelection
 from .process.epoch_load import EpochLoadPhase
 from .process.telemetry_validation import (
-    boundary_transition_is_complete, require_stream_observation, worker_counters_are_exact, worker_counters_advanced,
+    boundary_transition_is_complete, execution_transition_is_complete, require_boundary_owners,
+    require_stream_observation, worker_counters_are_exact, worker_counters_advanced,
 )
 from .report.console import ConsoleReporter
 from .statistics import format_number
@@ -259,7 +260,8 @@ class ScenarioContext:
 
         return await self.wait_for_observation(read, ready, deadline, operation, required_live_task)
 
-    def epoch_load_phase(self, expected: StatsResult) -> EpochLoadPhase:
+    def epoch_load_phase(self, expected: StatsResult,
+                         lane_targets: Optional[dict[str, float]] = None) -> EpochLoadPhase:
         """Resolve logical-ingress targets from the admitted profile and plan."""
         if self.plan_topology is None:
             raise RuntimeError("epoch load requires parsed plan metadata")
@@ -272,7 +274,8 @@ class ScenarioContext:
             raise RuntimeError("epoch ingress ports differ from the compiled plan")
         population_count = 2 if self.require_traffic().requires_sustained_generation_overlap else 1
         target = self.config.epoch.pps * population_count / len(ports)
-        return EpochLoadPhase(self.plan_topology, expected, {port.logical_port_id: target for port in ports})
+        targets = {port.logical_port_id: target for port in ports}
+        return EpochLoadPhase(self.plan_topology, expected, targets, lane_targets)
 
     async def wait_for_epoch_load(
         self, phase: EpochLoadPhase, traffic_deadline: float, sender: TrafficSender,
@@ -298,8 +301,7 @@ class ScenarioContext:
             raise RuntimeError("epoch completion lacks the compiled topology")
         cursor = before
         before_rows = {row.boundary_id: row for row in before.boundary_epoch_stats}
-        if not before_rows or len(before_rows) != len(before.boundary_epoch_stats):
-            raise RuntimeError("epoch completion lacks exact initial boundary membership")
+        require_boundary_owners(self.plan_topology, before)
 
         async def read() -> StatsResult:
             """Keep source ownership live while collecting terminal and stream evidence."""
@@ -318,11 +320,7 @@ class ScenarioContext:
             if current.active_epoch < cursor.active_epoch:
                 raise RuntimeError("active epoch regressed during completion")
             cursor = current
-            if (
-                len(current.boundary_epoch_stats) != len(before_rows)
-                or {row.boundary_id for row in current.boundary_epoch_stats} != before_rows.keys()
-            ):
-                raise RuntimeError("epoch completion changed boundary membership")
+            require_boundary_owners(self.plan_topology, current)
             if any(row.endpoint_identity() != before_rows[row.boundary_id].endpoint_identity()
                    for row in current.boundary_epoch_stats):
                 raise RuntimeError("epoch completion changed boundary endpoints or capacities")
@@ -347,7 +345,10 @@ class ScenarioContext:
                 or terminal.failure_code != "EPOCH_TRANSITION_FAILURE_CODE_NONE"
             ):
                 raise RuntimeError("epoch completion lacks the exact successful terminal")
-            return current.transition_state == "EPOCH_TRANSITION_STATE_IDLE" and all(
+            execution = execution_transition_is_complete(
+                self.plan_topology, current, before.active_epoch, applied.epoch,
+            )
+            return execution and all(
                 boundary_transition_is_complete(row, terminal.mutation_sequence, before.active_epoch, applied.epoch)
                 for row in current.boundary_epoch_stats
             )
@@ -796,6 +797,8 @@ class ScenarioContext:
                 if result.zero_loss
                 else f"Loss {format_number(result.loss_pct, 2)}% within the admitted validation tolerance"
             )
+            if result.boundary_count == 0:
+                return f"EXECUTION TRANSITION VALIDATED: {traffic_result}, zero DATA boundaries, zero protocol faults"
             return (
                 "BOUNDARY ORDERING VALIDATED: "
                 f"{traffic_result}, "
@@ -819,6 +822,8 @@ class ScenarioContext:
             return "LOAD NOT QUALIFIED: old and target configurations lack complete ingress-rate evidence"
         if result.transitions_observed == 0:
             return "TRANSITION NOT CONFIRMED: final configuration does not match the Apply result"
+        if result.boundary_count == 0:
+            return "EXECUTION TRANSITION INCONCLUSIVE: worker activation or reader grace is incomplete"
         return "BOUNDARY ORDERING INCONCLUSIVE: exact completion or CUT/ACK evidence is incomplete"
 
     def rollback_result_message(

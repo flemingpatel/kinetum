@@ -53,7 +53,7 @@ from kinetum_validation.config.types import (
     TestType,
     TrafficEndpointConfig,
     epoch_window_has_capacity,
-    minimum_frame_shape_errors,
+    packet_shape_errors,
     timed_packet_count_fits,
     traffic_endpoint_errors,
 )
@@ -192,8 +192,8 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Number of traffic-generator flows per ingress port; "
-            "rx-rss-2 requires at least "
-            f"{CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}, and transition evidence "
+            "parser-qos RSS epoch requires exactly 64; other rx-rss-2 workloads require at least "
+            f"{CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}. Transition evidence "
             "must fit the bounded JSON result"
         ),
     )
@@ -391,15 +391,10 @@ def validate_run_args(
         selected_profile.bindings_file_for(stream_topology, storage_profile)
         test_type = TestType(args.test_type.replace("-", "_"))
         errors.extend(deployment.scenario_errors(test_type, selected_profile.backend_type))
-        errors.extend(minimum_frame_shape_errors(test_type, args.packet_size, args.num_flows, args.all_sizes))
-        if (
-            stream_topology == StreamTopologyProfile.RX_RSS_2
-            and args.num_flows < CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS
-        ):
-            errors.append(
-                "--stream-topology rx-rss-2 requires "
-                f"--num-flows >= {CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}"
-            )
+        errors.extend(packet_shape_errors(
+            DeploymentMode(args.deployment.replace("-", "_")), stream_topology, test_type,
+            args.packet_size, args.num_flows, args.all_sizes,
+        ))
     except ValueError as exc:
         errors.append(str(exc))
     if args.test_type in ("epoch", "full") and not epoch_window_has_capacity(

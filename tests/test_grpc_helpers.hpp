@@ -556,8 +556,19 @@ class fake_dp_service : public kinetum::dataplane::v1::DataplaneService::Service
 			for (const auto &worker : telemetry->worker_counters()) {
 				auto *row = bindings->add_rows();
 				row->set_worker_index(worker.worker_index());
-				row->set_representation(
-					kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
+				for (const auto &stream : stream_stats) {
+					if (stream.worker_index == worker.worker_index() &&
+					    stream.direction == kinetum::gluon::v1::IO_STREAM_DIRECTION_RX) {
+						auto *input = row->add_inputs();
+						input->set_rx_stream_id(stream.io_stream_id);
+						input->set_representation(
+							kinetum::telemetry::v1::WORKER_PACKET_REPRESENTATION_FULL_RECORD);
+					}
+				}
+				std::sort(row->mutable_inputs()->begin(), row->mutable_inputs()->end(),
+					  [](const auto &lhs, const auto &rhs) {
+						  return lhs.rx_stream_id() < rhs.rx_stream_id();
+					  });
 			}
 			for (const auto &ts : traffic_steering_stats) {
 				auto *out = telemetry->add_steering_profiles();

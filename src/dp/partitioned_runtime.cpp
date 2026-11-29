@@ -48,7 +48,7 @@
 #include "src/dp/epoch/worker_boundary_sender.hpp"
 #include "src/dp/module/module_runtime_generation.hpp"
 #include "src/dp/packet_worker_kernel.hpp"
-#include "src/dp/worker_native_handoff.hpp"
+#include "src/dp/local_packet.hpp"
 #include "src/dp/region_worker_launcher.hpp"
 #include "src/dp/runtime_telemetry_aggregator.hpp"
 #include "src/dp/runtime_telemetry_snapshot_source.hpp"
@@ -419,13 +419,17 @@ class partitioned_runtime::implementation final {
 		worker_contexts_.reserve(worker_count);
 		for (const auto &kernel : kernels_) {
 			worker_contexts_.push_back(&kernel->lifecycle_record());
-			if (const auto *route = kernel->native_binding()) {
-				bindings.emplace_back(runtime_native_packet_route{
-					topology_->io_streams.at(route->rx_stream).io_stream_id,
-					topology_->io_streams.at(route->tx_stream).io_stream_id,
-					topology_->storage_domains.at(route->domain).storage_domain_id});
-			} else {
-				bindings.emplace_back(std::nullopt);
+			auto &row = bindings.emplace_back();
+			row.reserve(kernel->packet_inputs().size());
+			for (const auto &input : kernel->packet_inputs()) {
+				auto &observed = row.emplace_back(
+					runtime_packet_input{topology_->io_streams.at(input.rx_stream).io_stream_id,
+							     input.representation, std::nullopt});
+				if (input.tx != nullptr) {
+					observed.local_egress.emplace(runtime_local_packet_egress{
+						topology_->io_streams.at(input.tx_stream).io_stream_id,
+						topology_->storage_domains.at(input.domain).storage_domain_id});
+				}
 			}
 		}
 		worker_count_ = worker_count;

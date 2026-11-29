@@ -537,18 +537,25 @@ enum WorkerPacketRepresentation {
   WORKER_PACKET_REPRESENTATION_UNSPECIFIED = 0;
   WORKER_PACKET_REPRESENTATION_FULL_RECORD = 1;
   WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE = 2;
+  WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW = 3;
 }
 
-message NativePacketRoute {
+// The bound synchronous sink and original storage owner of one local input.
+message LocalPacketEgress {
+  string tx_stream_id = 1;
+  string storage_domain_id = 2;
+}
+
+message WorkerPacketInput {
   string rx_stream_id = 1;
-  string tx_stream_id = 2;
-  string storage_domain_id = 3;
+  WorkerPacketRepresentation representation = 2;
+  LocalPacketEgress local_egress = 3;
 }
 
 message WorkerPacketBinding {
   uint32 worker_index = 1;
-  WorkerPacketRepresentation representation = 2;
-  NativePacketRoute native_route = 3;
+  // Compiled RX stream order. Workers without RX have an empty list.
+  repeated WorkerPacketInput inputs = 4;
 }
 
 // Present only for selected topology. Rows follow compact worker-index order.

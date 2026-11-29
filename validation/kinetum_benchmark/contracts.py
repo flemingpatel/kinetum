@@ -6,9 +6,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable
 
+from kinetum_validation.engine.plan_metadata import parse_plan_topology
+from kinetum_validation.process.installation import is_symlink_free_regular_file
 from kinetum_validation.config.types import (
     BackendType, DEPLOYMENT_SPECS, DeploymentMode, StreamTopologyProfile, StorageProfile, TestType,
-    TrafficEndpointConfig, epoch_window_has_capacity, minimum_frame_shape_errors, timed_packet_count_fits,
+    TrafficEndpointConfig, epoch_window_has_capacity, packet_shape_errors, timed_packet_count_fits,
 )
 from kinetum_validation.statistics import validate_percentile_population
 from kinetum_validation.minimum_frame import check_recorded_trial
@@ -249,7 +251,8 @@ def validate_benchmark_manifest(value: Dict[str, Any], completed: bool) -> None:
         maximum=_UINT32_MAX,
     )
     require_bool(config["all_sizes"], "benchmark all-sizes selection")
-    errors = minimum_frame_shape_errors(
+    errors = packet_shape_errors(
+        DeploymentMode(scenario["deployment"]), StreamTopologyProfile(scenario["stream_topology"]),
         TestType(scenario["test_type"]), config["packet_size"], config["num_flows"], config["all_sizes"],
     )
     if errors:
@@ -339,7 +342,11 @@ def validate_benchmark_epoch_load(result: Dict[str, Any], manifest: Dict[str, An
     epoch = result["epoch_test"]
     if epoch is None:
         return
-    evidence = require_epoch_load_artifact(run_dir, epoch["load_qualified"], epoch["passed"])
+    config = manifest["config"]
+    evidence = require_epoch_load_artifact(
+        run_dir, epoch["load_qualified"], epoch["passed"], epoch["execution_transition_validated"],
+        epoch["boundary_count"], (config["epoch_initial_duration"], config["epoch_overlap_ms"]),
+    )
     if evidence is None:
         return
     scenario = manifest["scenario"]
@@ -350,6 +357,12 @@ def validate_benchmark_epoch_load(result: Dict[str, Any], manifest: Dict[str, An
         raise JsonContractError("epoch benchmark has no ingress ports")
     population_count = 2 if scenario["traffic_driver"] == "trex" else 1
     target = manifest["config"]["epoch_pps"] * population_count / ingress_count
+    rss = scenario["deployment"] == "parser_qos" and scenario["stream_topology"] == "rx_rss_2"
+    if ("rss" in evidence) != rss:
+        raise JsonContractError("epoch benchmark RSS evidence differs from the selected profile")
+    if rss and epoch["passed"] and (evidence["rss"]["packet"]["size"] != manifest["config"]["packet_size"]
+                                    or manifest["config"]["num_flows"] != 64):
+        raise JsonContractError("RSS frame size or flow count differs from the benchmark workload")
     for phase in (evidence["old"], evidence["new"]):
         if phase is not None and (
             len(phase["target_pps_by_port"]) != ingress_count
@@ -417,6 +430,11 @@ def validate_benchmark_run_artifacts(
         or metadata["bundle_root"] != f"{exact_run_root}/runtime_bundle"
     ):
         raise JsonContractError("benchmark run lifecycle identity is contradictory")
+    if "worker_topology" in metadata:
+        plan_file = Path(exact_run_root) / "runtime_bundle" / "configs" / "plan.pbtxt"
+        if str(plan_file) != metadata["plan_file"] or not is_symlink_free_regular_file(plan_file):
+            raise JsonContractError("benchmark worker bindings lack their exact packed plan")
+        parse_plan_topology(plan_file).check_input_bindings(metadata["worker_topology"]["bindings"]["rows"])
     endpoint = require_object(
         metadata["traffic_endpoint"], "run metadata traffic endpoint"
     )

@@ -72,7 +72,7 @@ from .config.types import (
     TestType,
     TrafficEndpointConfig,
     epoch_window_has_capacity,
-    minimum_frame_shape_errors,
+    packet_shape_errors,
     timed_packet_count_fits,
     traffic_endpoint_errors,
 )
@@ -223,8 +223,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Number of traffic-generator flows per ingress port; "
-            "rx-rss-2 requires at least "
-            f"{CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}, and transition evidence "
+            "parser-qos RSS epoch requires exactly 64; other rx-rss-2 workloads require at least "
+            f"{CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}. Transition evidence "
             "must fit the bounded JSON result (minimum-frame: 64; other tests: 1)"
         ),
     )
@@ -353,7 +353,6 @@ def _validate_installation_args(
 
     test_type = TestType(args.test_type.replace("-", "_"))
     errors.extend(spec.scenario_errors(test_type, BackendType(args.backend.replace("-", "_"))))
-    errors.extend(minimum_frame_shape_errors(test_type, args.packet_size, args.num_flows, args.all_sizes))
 
 
 def _validate_backend_args(
@@ -408,14 +407,10 @@ def _validate_numeric_args(
         errors.append("--num-flows must be at least 1")
     elif args.num_flows > 65535 - 10000 + 1:
         errors.append("--num-flows exceeds the generated UDP source-port domain")
-    if (
-        stream_topology == StreamTopologyProfile.RX_RSS_2
-        and args.num_flows < CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS
-    ):
-        errors.append(
-            "--stream-topology rx-rss-2 requires "
-            f"--num-flows >= {CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}"
-        )
+    errors.extend(packet_shape_errors(
+        DeploymentMode(args.deployment.replace("-", "_")), stream_topology, TestType(args.test_type.replace("-", "_")),
+        args.packet_size, args.num_flows, args.all_sizes,
+    ))
     if args.epoch_pps <= 0:
         errors.append("--epoch-pps must be positive")
     elif args.epoch_pps > CONSTANTS.MAX_PACKET_RATE_PPS:

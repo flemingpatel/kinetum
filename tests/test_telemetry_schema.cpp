@@ -223,10 +223,11 @@ TEST(telemetry_schema, enum_values_are_compact_and_exact)
 	expect_enum(file->FindEnumTypeByName("EpochProtocolFaultCode"), PROTOCOL_FAULTS);
 	expect_enum(file->FindEnumTypeByName("EpochProtocolFaultDisposition"), FAULT_DISPOSITIONS);
 	expect_enum(file->FindEnumTypeByName("ModuleHealthState"), HEALTH_STATES);
-	constexpr std::array<expected_enum_value, 3> REPRESENTATIONS{{
+	constexpr std::array<expected_enum_value, 4> REPRESENTATIONS{{
 		{"WORKER_PACKET_REPRESENTATION_UNSPECIFIED", 0},
 		{"WORKER_PACKET_REPRESENTATION_FULL_RECORD", 1},
 		{"WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE", 2},
+		{"WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW", 3},
 	}};
 	expect_enum(file->FindEnumTypeByName("WorkerPacketRepresentation"), REPRESENTATIONS);
 }
@@ -310,22 +311,28 @@ TEST(telemetry_schema, core_message_fields_are_compact_and_exact)
 	expect_message(v1::RuntimeObservation::descriptor(), RUNTIME);
 	expect_message(v1::EngineStats::descriptor(), ENGINE);
 	expect_message(v1::WorkerCounterStats::descriptor(), WORKER_COUNTERS);
-	constexpr std::array<expected_field, 3> NATIVE_ROUTE{{
-		{"rx_stream_id", 1, field_descriptor::TYPE_STRING, false, false, nullptr},
-		{"tx_stream_id", 2, field_descriptor::TYPE_STRING, false, false, nullptr},
-		{"storage_domain_id", 3, field_descriptor::TYPE_STRING, false, false, nullptr},
+	constexpr std::array<expected_field, 2> EGRESS{{
+		{"tx_stream_id", 1, field_descriptor::TYPE_STRING, false, false, nullptr},
+		{"storage_domain_id", 2, field_descriptor::TYPE_STRING, false, false, nullptr},
 	}};
-	constexpr std::array<expected_field, 3> BINDING{{
-		{"worker_index", 1, field_descriptor::TYPE_UINT32, false, false, nullptr},
+	constexpr std::array<expected_field, 3> INPUT{{
+		{"rx_stream_id", 1, field_descriptor::TYPE_STRING, false, false, nullptr},
 		{"representation", 2, field_descriptor::TYPE_ENUM, false, false,
 		 "kinetum.telemetry.v1.WorkerPacketRepresentation"},
-		{"native_route", 3, field_descriptor::TYPE_MESSAGE, false, true,
-		 "kinetum.telemetry.v1.NativePacketRoute"},
+		{"local_egress", 3, field_descriptor::TYPE_MESSAGE, false, true,
+		 "kinetum.telemetry.v1.LocalPacketEgress"},
+	}};
+	constexpr std::array<expected_field, 2> BINDING{{
+		{"worker_index", 1, field_descriptor::TYPE_UINT32, false, false, nullptr},
+		{"inputs", 4, field_descriptor::TYPE_MESSAGE, true, false, "kinetum.telemetry.v1.WorkerPacketInput"},
 	}};
 	constexpr std::array<expected_field, 1> BINDINGS{{
 		{"rows", 1, field_descriptor::TYPE_MESSAGE, true, false, "kinetum.telemetry.v1.WorkerPacketBinding"},
 	}};
-	expect_message(v1::NativePacketRoute::descriptor(), NATIVE_ROUTE);
+	expect_message(v1::LocalPacketEgress::descriptor(), EGRESS);
+	expect_message(v1::WorkerPacketInput::descriptor(), INPUT);
+	EXPECT_EQ(v1::WorkerPacketBinding::descriptor()->FindFieldByNumber(2), nullptr);
+	EXPECT_EQ(v1::WorkerPacketBinding::descriptor()->FindFieldByNumber(3), nullptr);
 	expect_message(v1::WorkerPacketBinding::descriptor(), BINDING);
 	expect_message(v1::WorkerPacketBindings::descriptor(), BINDINGS);
 	expect_message(v1::RuntimeTelemetry::descriptor(), COMPLETE);

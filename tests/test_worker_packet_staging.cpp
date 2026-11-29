@@ -25,6 +25,7 @@
 
 #include "src/common/status.hpp"
 #include "src/dp/worker_packet_staging.hpp"
+#include "src/dp/local_packet.hpp"
 #include "src/quark/host_probe.hpp"
 #include "tests/packet_staging_test_harness.hpp"
 
@@ -262,6 +263,52 @@ TEST_F(WorkerPacketStagingTest, source_pairs_and_transient_roles_keep_exact_capa
 	ASSERT_TRUE(empty_or.is_ok());
 	EXPECT_TRUE(empty_or.value()->domains().empty());
 	EXPECT_EQ(empty_or.value()->storage_bytes(), 0u);
+}
+
+/** @brief Record and view keys share one FIFO-ready order and one capacity in both epoch roles. */
+TEST_F(WorkerPacketStagingTest, mixed_payloads_share_ready_order_and_capacity)
+{
+	constexpr std::array<packet_work_key, 2> KEYS{
+		{{4u, packet_work_phase::RX_DELIVER, {}}, {17u, packet_work_phase::RX_DELIVER, {}}}};
+	constexpr std::array<uint8_t, 2> MODES{0u, 1u};
+	const std::array<worker_packet_staging_domain, 1> domains{{{3u, 4u, 4u, KEYS, MODES}}};
+	auto result = worker_packet_staging::create(domains, numa_node_);
+	ASSERT_TRUE(result.is_ok()) << result.error().message();
+	auto &staging = result.value()->domains().front();
+	packet_record full{};
+	local_packet view{};
+	std::array<packet_record *, 2> record_scratch{};
+	std::array<local_packet *, 2> view_scratch{};
+	for (const bool future : {true, false, false, false}) {
+		// Exercise the inert role once and wrap each ready/key ring on the same staging owner.
+		ASSERT_TRUE(future ? staging.reserve_future(2u) : staging.reserve_active(2u));
+		std::array<local_packet *, 1> views{&view};
+		if (future) {
+			staging.commit_future_prefix(1u, std::span<local_packet *const>(views));
+			staging.commit_future(0u, &full);
+			EXPECT_TRUE(staging.active_empty());
+			staging.rotate_after_activation();
+		} else {
+			staging.commit_active_prefix(1u, std::span<local_packet *const>(views));
+			staging.commit_active(0u, &full);
+		}
+		std::size_t visits = 0;
+		bool exact = true;
+		staging.service_active(
+			record_scratch, view_scratch, [&](const packet_work_key &key, auto prefix) noexcept {
+				exact &= prefix.size() == 1u;
+				if constexpr (std::is_same_v<decltype(prefix), std::span<local_packet *const>>) {
+					exact &= key == KEYS[1] && visits == 0u && prefix.front() == &view;
+				} else {
+					exact &= key == KEYS[0] && visits == 1u && prefix.front() == &full;
+				}
+				++visits;
+				staging.release_active_reservation();
+			});
+		EXPECT_EQ(visits, 2u);
+		EXPECT_TRUE(exact);
+		EXPECT_TRUE(staging.empty());
+	}
 }
 
 /** @brief Dequeue retains shared capacity until requeue or final release, even when the selected ring has room. */

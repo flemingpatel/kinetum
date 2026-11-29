@@ -47,7 +47,9 @@ from .telemetry import (
     RegionEpochStatsResult,
     WorkerEpochStatsResult,
     WorkerCounterStatsResult,
+    LocalPacketEgress,
     WorkerPacketBinding,
+    WorkerPacketInput,
     StatsSelection,
     StreamStatsResult,
     StorageDomainStatsResult,
@@ -82,8 +84,11 @@ def wire_uint(value: object, bits: int = 64) -> int:
 
 def _packet_bindings(value: object, workers: int) -> list[WorkerPacketBinding]:
     """Project the validated wire rows into the operator client's typed result."""
-    return [WorkerPacketBinding(row["worker_index"], row["representation"], **row.get("native_route", {}))
-            for row in packet_binding_rows(value, workers)]
+    return [WorkerPacketBinding(row["worker_index"], tuple(
+        WorkerPacketInput(item["rx_stream_id"], item["representation"],
+                          LocalPacketEgress(**item["local_egress"]) if "local_egress" in item else None)
+        for item in row["inputs"]
+    )) for row in packet_binding_rows(value, workers)]
 
 
 def wire_int32(value: object) -> int:

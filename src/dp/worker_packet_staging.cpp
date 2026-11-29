@@ -62,7 +62,7 @@ struct domain_layout {
 }  // namespace
 
 common::status_or<std::unique_ptr<worker_packet_staging>>
-worker_packet_staging::create(std::span<const worker_packet_staging_domain> domains, int32_t numa_node, bool native)
+worker_packet_staging::create(std::span<const worker_packet_staging_domain> domains, int32_t numa_node)
 {
 	using domain_type = packet_epoch_input_staging;
 	using role_type = domain_type::role_state;
@@ -81,12 +81,14 @@ worker_packet_staging::create(std::span<const worker_packet_staging_domain> doma
 		if (domain.storage_domain_index == UINT32_MAX ||
 		    (index != 0u && domains[index - 1u].storage_domain_index >= domain.storage_domain_index) ||
 		    !domain_type::packet_queue::valid_capacity(domain.capacity) || domain.keys.size() >= UINT32_MAX ||
+		    (!domain.local_keys.empty() && domain.local_keys.size() != domain.keys.size()) ||
 		    (domain.future_capacity.has_value() && domain.future_capacity.value() != domain.capacity)) {
 			return common::status::invalid_argument(
 				"packet staging domains require sorted identities and exact role capacities");
 		}
 		for (std::size_t key = 0u; key < domain.keys.size(); ++key) {
-			if (!valid_key(domain.keys[key]) ||
+			if ((!domain.local_keys.empty() && domain.local_keys[key] > 1u) ||
+			    !valid_key(domain.keys[key]) ||
 			    (key != 0u && !(domain.keys[key - 1u] < domain.keys[key]))) {
 				return common::status::invalid_argument(
 					"packet staging keys must be valid, sorted and unique");
@@ -176,7 +178,8 @@ worker_packet_staging::create(std::span<const worker_packet_staging_domain> doma
 				auto pointers = numa_layout::row<pointer_storage>(owner->storage_, row.pointers,
 										  row.pointer_stride, key,
 										  domain.keys.size(), domain.capacity);
-				std::construct_at(&keys[key], pointers.data(), domain.capacity, native);
+				std::construct_at(&keys[key], pointers.data(), domain.capacity,
+						  !domain.local_keys.empty() && domain.local_keys[key] != 0u);
 			}
 			auto ready =
 				numa_layout::storage<ready_storage>(owner->storage_, row.ready, row.ready_capacity);

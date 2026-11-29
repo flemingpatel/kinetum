@@ -2117,8 +2117,8 @@ and [`PLATFORM_ENGINEERING_GUIDE.md`](../PLATFORM_ENGINEERING_GUIDE.md).
 
 On the general route, `packet_record` holds the epoch, stage, route and port.
 Its storage descriptor identifies the owner and carries the provider's native
-handle. A direct local RX-to-TX handoff carries the original buffer view in
-a worker-owned slot. Each worker-owned branch holds one ledger credit until
+handle. A worker-local input carries the original provider view and the
+fields needed by its next scheduled observer. Each worker-owned branch holds one ledger credit until
 retirement or transfer. Storage, queue capacity and work credits have separate
 lifetimes.
 
@@ -2143,7 +2143,7 @@ alt Physical RX
     note over P,W: Provider already reclaimed rejected native inputs; they acquire no worker credit
     alt Full records
         W->W: stamp source epoch, time, ingress, and stage
-    else Bound local RX-to-TX handoff
+    else Bound worker-local input
         W->W: retain original native view, timestamp and source epoch in a typed slot
     end
     W->L: acquire exact source-epoch credits for the accepted count
@@ -2161,9 +2161,17 @@ else Active origin
     W-->P: accepted prefix; remaining origin work stays module-owned
 end
 W->L: take staged work only at the exact active epoch
-alt Direct local RX-to-TX binding
-    W->L: service RX, then stage its prefix at the TX key
-    W->W: queue TX slots in FIFO order
+alt Worker-local input
+    W->L: service each ready key in FIFO order
+    opt Parser or passive module needs bytes
+        W->S: map the occupied ranges at first byte access
+        S-->W: writable ranges for the synchronous borrow
+        W->M: execute parser or invoke the scheduled SDK batch
+        M-->W: lane results
+        W->L: stage survivors with the fields their successors read
+        W->S: verify and release dropped views
+    end
+    W->W: queue the terminal prefix in FIFO order
     W->TX: submit pending native views at the burst limit or turn flush
     TX-->W: accepted prefix length
     opt TX refused a suffix

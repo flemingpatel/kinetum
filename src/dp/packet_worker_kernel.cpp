@@ -53,7 +53,7 @@
 #include "src/dp/packet_mechanism.hpp"
 #include "src/dp/packet_work_key.hpp"
 #include "src/dp/worker_packet_staging.hpp"
-#include "src/dp/worker_native_handoff.hpp"
+#include "src/dp/local_packet.hpp"
 #include "src/dp/worker_input_scheduler.hpp"
 #include "src/dp/worker_lifecycle.hpp"
 #include "src/dp/worker_runtime_command.hpp"
@@ -171,10 +171,10 @@ class packet_worker_kernel::implementation final {
 		return worker_index_;
 	}
 
-	/** @copydoc packet_worker_kernel::native_binding */
-	[[nodiscard]] const native_packet_binding *native_binding() const noexcept
+	/** @copydoc packet_worker_kernel::packet_inputs */
+	[[nodiscard]] std::span<const worker_packet_input_binding> packet_inputs() const noexcept
 	{
-		return native_ == nullptr ? nullptr : &native_->binding();
+		return packet_inputs_;
 	}
 	/** @copydoc packet_worker_kernel::try_read_epoch_ownership */
 	[[nodiscard]] publication_read_result try_read_epoch_ownership(worker_epoch_ledger_snapshot &out) const noexcept
@@ -256,6 +256,11 @@ class packet_worker_kernel::implementation final {
 	/** @brief One exact worker-owned stage mechanism and routing table. */
 	template <template <typename> class sequence, typename membership_type>
 	struct stage_record {
+		uint32_t local_input{INVALID_RUNTIME_ORDINAL};	///< RX binding for a proven local typed key.
+		uint32_t local_next{INVALID_RUNTIME_ORDINAL};	///< Next global stage instance for a local action.
+		local_packet_fields live_fields{};		///< Unknown fields required when this key executes.
+		bool map_on_entry{};			 ///< First CPU observer borrows bytes from the original owner.
+		bool single_output_group{false};	 ///< Every legal disposition uses the same unconditional group.
 		bool owned{false};			 ///< Whether this global compact slot belongs to the worker.
 		uint32_t telemetry_ordinal{UINT32_MAX};	 ///< Direct owner-local telemetry row.
 		const provider::compiled_provider_stage_instance *facts{nullptr};     ///< Immutable stage facts.
@@ -275,6 +280,22 @@ class packet_worker_kernel::implementation final {
 		membership_type reachable_storage_domains;	  ///< O(1) executable-domain gate.
 		sequence<uint32_t> execution_keys;		  ///< Pre-resolved EXECUTE key by storage domain.
 		sequence<uint32_t> boundary_send_keys;		  ///< Post-transition sender key by carried domain.
+		/** @param target Explicit logical successor selected by the callback.
+		 * @return Bound group ordinal, or the invalid ordinal for a foreign target.
+		 */
+		[[nodiscard]] uint32_t explicit_group(uint16_t target) const noexcept
+		{
+			return target < group_by_logical_stage.size() ? group_by_logical_stage[target] :
+									INVALID_RUNTIME_ORDINAL;
+		}
+
+		/** @param target Requested logical stage or the unset default.
+		 * @return Whether the lane selects this stage's sole legal group.
+		 */
+		[[nodiscard]] bool selects_single_group(uint16_t target) const noexcept
+		{
+			return target == KINETUM_NEXT_STAGE_UNSET || explicit_group(target) == 0u;
+		}
 	};
 	using stage_runtime = stage_record<execution_array, algo::compact_index_set_view>;  ///< Frozen stage tables.
 
@@ -310,13 +331,12 @@ class packet_worker_kernel::implementation final {
 
 	/** @brief One exact worker-owned RX queue and stream-to-stage edge. */
 	struct rx_stream_runtime {
-		uint32_t telemetry_ordinal{UINT32_MAX};	 ///< Pre-resolved owner-local stream counter row.
-		uint32_t local_target{
-			INVALID_RUNTIME_ORDINAL};  ///< Conversion-free single local successor, when proved.
+		uint32_t input_ordinal{INVALID_RUNTIME_ORDINAL};  ///< Index in this worker's RX bindings.
+		uint32_t telemetry_ordinal{UINT32_MAX};		  ///< Pre-resolved owner-local stream counter row.
+		uint32_t local_target{INVALID_RUNTIME_ORDINAL};	  ///< Sole local successor needing no conversion.
 
-		const provider::compiled_provider_io_stream *facts{
-			nullptr};					///< Immutable facts for an owned RX stream.
-		const packet_rx_burst_operations *operations{nullptr};	///< Direct provider burst target.
+		const provider::compiled_provider_io_stream *facts{nullptr};  ///< Plan facts for the owned RX stream.
+		const packet_rx_burst_operations *operations{nullptr};	      ///< Direct provider burst target.
 
 		uint32_t stage_instance_index{provider::INVALID_COMPILED_PROVIDER_INDEX};  ///< RX stage.
 		uint32_t storage_domain_index{provider::INVALID_COMPILED_PROVIDER_INDEX};  ///< Native RX storage.
@@ -337,8 +357,7 @@ class packet_worker_kernel::implementation final {
 		membership_type accepted_storage_domains;	  ///< Immutable O(1) TX storage admission.
 		sequence<uint32_t> transition_by_storage_domain;  ///< Stage-to-stream transition table.
 	};
-	using tx_stream_runtime =
-		tx_stream_record<execution_array, algo::compact_index_set_view>;  ///< Frozen TX input.
+	using tx_stream_runtime = tx_stream_record<execution_array, algo::compact_index_set_view>;  ///< Frozen TX view.
 
 	// =============================================================================
 	// Storage handoff and retirement
@@ -398,8 +417,11 @@ class packet_worker_kernel::implementation final {
 	 */
 	template <typename stream_type>
 	struct tx_batch_record {
+		local_packet **local_prefix{};	///< Private TX prefix for this stream's bound receipt inputs.
 		std::array<packet_private, MAX_BURST> metadata{};  ///< Epoch/stage and suffix-integrity snapshots.
-		/** @param a Original receipt. @param b Candidate. @return Whether every byte after the timestamp agrees. */
+		/** @param a Original receipt. @param b Candidate receipt.
+		 * @return Whether every byte after the timestamp matches.
+		 */
 		[[nodiscard]] static bool equal_body(const packet_private &a, const packet_private &b) noexcept
 		{
 			static_assert(offsetof(packet_private, timestamp_ns) == 0u);
@@ -434,6 +456,7 @@ class packet_worker_kernel::implementation final {
 
 	/** @brief One grouped exact storage-domain retirement invocation. */
 	struct release_batch {
+		local_packet_pool *local{};  ///< Receipt storage when a bound input uses this domain.
 		const packet_storage_domain_operations *operations{nullptr};  ///< Exact retirement owner.
 		std::array<packet_record *, MAX_BURST> records{};	      ///< Exact owned records.
 		uint16_t count{0};					      ///< Current bounded group size.
@@ -457,6 +480,8 @@ class packet_worker_kernel::implementation final {
 	 * on this worker's node does not establish the pointees' placement.
 	 */
 	struct execution_views {
+		std::span<local_packet *> local_scratch;  ///< Dequeue scratch allocated only for local receipts.
+		std::span<const worker_packet_input_binding> inputs;  ///< Actual bound inputs in compiled order.
 		std::span<lifecycle::lifecycle_context_owner *> module_telemetry;  ///< Exact worker context projection.
 		std::span<lifecycle::lifecycle_context_owner *> module_telemetry_by_context;  ///< Direct return lookup.
 		std::span<local_work_staging *> local_staging_by_domain;     ///< Direct domain role lookup.
@@ -636,6 +661,15 @@ class packet_worker_kernel::implementation final {
 	 */
 	void process_work_batch_(packet_work_phase phase, std::span<packet_record *const> records, stage_runtime &stage,
 				 uint32_t reserved_domain) noexcept;
+	/** @brief Execute one occupied local key under its bound input, active epoch and original storage.
+	 * @param key Scheduled executable stage and phase.
+	 * @param stage Bound actions for the key.
+	 * @param domain Original storage and staging owner.
+	 * @param epoch Active ledger identity.
+	 * @param packets Occupied typed FIFO prefix.
+	 */
+	void service_local_(const packet_work_key &key, uint32_t domain, stage_runtime &stage, uint64_t epoch,
+			    std::span<local_packet *const> packets) noexcept;
 	/**
 	 * @brief Invoke one pre-resolved platform stage mechanism.
 	 *
@@ -673,6 +707,15 @@ class packet_worker_kernel::implementation final {
 	 */
 	void dispatch_target_prefix_(std::span<packet_record *const> records, stage_runtime &stage,
 				     uint32_t target_ordinal, uint32_t reserved_domain) noexcept;
+	/** @brief Dispatch a homogeneous prefix in order, retiring rejects at their original positions.
+	 * @param records Occupied records for this stage, domain and active epoch.
+	 * @param stage Stage with exactly one legal default group.
+	 * @param domain Reserved storage domain.
+	 * @param forward Nonthrowing per-lane mechanism or validated callback disposition.
+	 */
+	template <typename disposition>
+	void dispatch_single_group_(std::span<packet_record *const> records, stage_runtime &stage, uint32_t domain,
+				    disposition forward) noexcept;
 	/**
 	 * @brief Append to the existing contiguous output-group prefix without changing packet capacity.
 	 * @param record Sole packet ownership.
@@ -897,9 +940,10 @@ class packet_worker_kernel::implementation final {
 	numa_owner<worker_active_stage_scheduler> active_scheduler_;  ///< Exact active/async stage owner.
 	numa_owner<module::worker_module_health> module_health_;      ///< Exact module-health claim owner.
 	numa_owner<worker_epoch_activation> epoch_activation_;	      ///< Exact local activation order.
-	worker_native_handoff *native_{nullptr};  ///< Same-node service bound only for direct native forwarding.
-	worker_lifecycle_context lifecycle_;	  ///< Sole worker-local launch and exit record.
-	kinetum::algo::quiescence_reader quiescence_reader_;		    ///< Worker-owned exact config reader.
+	std::span<local_packet *> local_scratch_;		      ///< Worker-owned scratch for local ready keys.
+	std::span<const worker_packet_input_binding> packet_inputs_;  ///< Indexed by worker-local RX ordinal.
+	worker_lifecycle_context lifecycle_;			      ///< Sole worker-local launch and exit record.
+	kinetum::algo::quiescence_reader quiescence_reader_;	      ///< Worker-owned exact config reader.
 	source_kernel_kind source_kernel_{source_kernel_kind::NO_SOURCES};  ///< Once-selected source loop.
 	receive_burst_function homogeneous_receive_burst_{nullptr};	    ///< Sole homogeneous callback target.
 	bool outbound_closed_{false};					    ///< Exact-once shutdown publication.
@@ -921,12 +965,10 @@ class packet_worker_kernel::implementation final {
 /** @brief Fallible topology construction whose heap-backed tables never enter packet execution. */
 class packet_worker_kernel::implementation::construction final {
 	friend class implementation;
-	using stage_runtime =
-		stage_record<construction_array, algo::compact_index_set>;  ///< Mutable cold stage builder.
-	using route_target = route_target_record<construction_array>;	    ///< Mutable cold directed target.
-	using route_group = route_group_record<construction_array>;	    ///< Mutable cold context-selection group.
-	using tx_stream_runtime =
-		tx_stream_record<construction_array, algo::compact_index_set>;	///< Cold TX admission builder.
+	using stage_runtime = stage_record<construction_array, algo::compact_index_set>;  ///< Mutable stage builder.
+	using route_target = route_target_record<construction_array>;  ///< Mutable cold directed target.
+	using route_group = route_group_record<construction_array>;    ///< Mutable cold context-selection group.
+	using tx_stream_runtime = tx_stream_record<construction_array, algo::compact_index_set>;  ///< Cold TX binding.
 	using tx_batch = tx_batch_record<tx_stream_runtime>;  ///< Cold TX binding, rebased before publication.
     public:
 	/**
@@ -977,8 +1019,24 @@ class packet_worker_kernel::implementation::construction final {
 	[[nodiscard]] common::status initialize_storage_();
 	/** @return OK after resolving every producer key and allocating all roles in one worker region. */
 	[[nodiscard]] common::status initialize_work_staging_();
-	/** @return OK with the proved native or full-record route, or an inconsistent provider-binding error. */
-	[[nodiscard]] common::status resolve_native_binding_();
+	/** @return OK after binding every owned input from its providers, reachable edges and ownership obligations. */
+	[[nodiscard]] common::status bind_packet_inputs_();
+	/** @brief Cold facts for one reachable stage/domain pair. */
+	struct input_requirements {
+		uint8_t producers{};  ///< Saturates at two when fixed ingress provenance is lost.
+		bool may_redirect{};  ///< Explicit egress can arrive at this key.
+	};
+	using requirements_by_stage = std::vector<std::vector<input_requirements>>;  ///< Reachable domains by ordinal.
+	/** @param table Construction scratch indexed by stage and its reachable domain ordinal.
+	 * @param stage Compiled executable and sorted reachable storage domains. @param domain Original storage domain.
+	 * @return Facts for a reachable stage/domain pair, or null for an absent key.
+	 */
+	[[nodiscard]] input_requirements *requirements_(requirements_by_stage &table, const stage_runtime &stage,
+							uint32_t domain) const noexcept;
+	/** @param table Per-key redirect reachability, marked once across all actual inputs.
+	 * @return TX streams that can receive another stage's explicit egress, or redirect to another sink.
+	 */
+	[[nodiscard]] std::vector<bool> conflicting_tx_streams_(requirements_by_stage &table) const;
 	/**
 	 * @brief Derive and construct the sole worker epoch ledger.
 	 * @return OK after adopting the exact compiled physical-record ceiling.
@@ -1098,7 +1156,8 @@ class packet_worker_kernel::implementation::construction final {
 	numa_owner<worker_boundary_sender> boundary_sender_;	     ///< Ledger-borrowing sender-policy owner.
 	numa_owner<worker_boundary_receiver> boundary_receiver_;     ///< Ledger-borrowing receiver policy.
 
-	std::optional<native_packet_binding> native_binding_;  ///< Single cold selection consumed by both allocations.
+	std::vector<worker_packet_input_binding> packet_inputs_;  ///< RX bindings built before worker placement.
+	std::vector<std::size_t> field_strides_;  ///< Maximum live-field extent in each original domain.
 	source_kernel_kind source_kernel_{source_kernel_kind::NO_SOURCES};  ///< Validated polling specialization.
 	receive_burst_function homogeneous_receive_burst_{nullptr};	    ///< Validated common burst callback.
 };
@@ -1135,6 +1194,8 @@ packet_worker_kernel::implementation::implementation(construction &source, const
 	, epoch_ledger_(std::move(source.epoch_ledger_))
 	, boundary_sender_(std::move(source.boundary_sender_))
 	, boundary_receiver_(std::move(source.boundary_receiver_))
+	, local_scratch_(views.local_scratch)
+	, packet_inputs_(views.inputs)
 	, source_kernel_(source.source_kernel_)
 	, homogeneous_receive_burst_(source.homogeneous_receive_burst_)
 {
@@ -1280,18 +1341,45 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 			return overflow();
 		}
 	}
-	std::size_t native_offset = 0u, slots_offset = 0u, free_offset = 0u, slot_count = 0u;
-	if (native_binding_) {
-		const auto *staging = local_staging_(native_binding_->domain);
-		if (staging->active_capacity() > std::numeric_limits<std::size_t>::max() - staging->future_capacity()) {
+	/** @brief One original domain's shared receipt capacity and field extent. */
+	struct pool_layout {
+		std::size_t count{};				///< Active plus future reservation bound.
+		std::size_t pool{}, slots{}, free{}, fields{};	///< Checked offsets in the kernel mapping.
+	};
+	std::vector<pool_layout> pools(release_batches_.size());
+	std::vector<std::size_t> tx_prefixes(tx_streams_.size());
+	bool uses_local = false;
+	for (const auto &input : packet_inputs_) {
+		if (input.representation == worker_packet_representation::FULL_RECORD) {
+			continue;
+		}
+		uses_local = true;
+		if (!layout.append<local_packet *>(MAX_BURST, tx_prefixes[input.tx_stream])) {
 			return overflow();
 		}
-		slot_count = staging->active_capacity() + staging->future_capacity();
-		if (!layout.append<worker_native_handoff>(1u, native_offset, algo::CACHE_LINE_SIZE) ||
-		    !layout.append<native_packet_slot>(slot_count, slots_offset, algo::CACHE_LINE_SIZE) ||
-		    !layout.append<native_packet_slot *>(slot_count, free_offset, algo::CACHE_LINE_SIZE)) {
+		auto &parts = pools[input.domain];
+		if (parts.count) {
+			continue;
+		}
+		const auto *staging = local_staging_(input.domain);
+		if (staging->active_capacity() > SIZE_MAX - staging->future_capacity()) {
 			return overflow();
 		}
+		parts.count = staging->active_capacity() + staging->future_capacity();
+		const auto stride = field_strides_[input.domain];
+		if ((stride && parts.count > SIZE_MAX / stride) ||
+		    !layout.append<local_packet_pool>(1u, parts.pool, algo::CACHE_LINE_SIZE) ||
+		    !layout.append<local_packet>(parts.count, parts.slots, algo::CACHE_LINE_SIZE) ||
+		    !layout.append<local_packet *>(parts.count, parts.free, algo::CACHE_LINE_SIZE) ||
+		    !layout.append<std::byte>(parts.count * stride, parts.fields, algo::CACHE_LINE_SIZE)) {
+			return overflow();
+		}
+	}
+	std::size_t inputs_offset{}, local_scratch_offset{};
+	const std::size_t local_capacity = uses_local ? MAX_BURST : 0u;
+	if (!layout.append<worker_packet_input_binding>(packet_inputs_.size(), inputs_offset) ||
+	    !layout.append<local_packet *>(local_capacity, local_scratch_offset, algo::CACHE_LINE_SIZE)) {
+		return overflow();
 	}
 	auto region_or = layout.allocate(worker_->numa_node);
 	if (!region_or.is_ok()) {
@@ -1310,6 +1398,8 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 		return destination;
 	};
 	execution_views views{
+		.local_scratch = numa_layout::storage<local_packet *>(region, local_scratch_offset, local_capacity),
+		.inputs = copy(packet_inputs_, inputs_offset),
 		.module_telemetry = copy(module_telemetry_, telemetry_offset),
 		.module_telemetry_by_context = copy(module_telemetry_by_context_, telemetry_map_offset),
 		.local_staging_by_domain = copy(local_staging_by_domain_, staging_map_offset),
@@ -1375,6 +1465,11 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 			}
 		}
 		const published_stage stage_view{
+			.local_input = source.local_input,
+			.local_next = source.local_next,
+			.live_fields = source.live_fields,
+			.map_on_entry = source.map_on_entry,
+			.single_output_group = source.single_output_group,
 			.owned = source.owned,
 			.telemetry_ordinal = source.telemetry_ordinal,
 			.facts = source.facts,
@@ -1472,14 +1567,28 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 	}
 	auto *placed = new (numa_layout::storage<implementation>(region, root_offset).data())
 		implementation(*this, views);
-	if (native_binding_) {
-		const auto &binding = *native_binding_;
-		const auto key = views.stages[binding.tx_stage].execution_keys[binding.domain];
-		placed->native_ = std::construct_at(
-			numa_layout::storage<worker_native_handoff>(region, native_offset).data(), binding, key,
-			*views.local_staging_by_domain[binding.domain], *placed->epoch_ledger_, *placed->telemetry_,
-			numa_layout::storage<native_packet_slot>(region, slots_offset, slot_count),
-			numa_layout::storage<native_packet_slot *>(region, free_offset, slot_count));
+	std::uninitialized_default_construct_n(views.local_scratch.data(), views.local_scratch.size());
+	for (const auto &input : views.inputs) {
+		if (input.representation == worker_packet_representation::FULL_RECORD) {
+			continue;
+		}
+		auto prefix = numa_layout::storage<local_packet *>(region, tx_prefixes[input.tx_stream], MAX_BURST);
+		std::uninitialized_default_construct_n(prefix.data(), prefix.size());
+		views.tx_batches[input.tx_stream].local_prefix = prefix.data();
+		auto &pool = views.release_batches[input.domain].local;
+		if (pool) {
+			continue;
+		}
+		const auto &parts = pools[input.domain];
+		const auto stride = field_strides_[input.domain];
+		pool = std::construct_at(numa_layout::storage<local_packet_pool>(region, parts.pool).data(),
+					 *views.release_batches[input.domain].operations,
+					 *views.local_staging_by_domain[input.domain], *placed->epoch_ledger_,
+					 *placed->telemetry_,
+					 numa_layout::storage<local_packet>(region, parts.slots, parts.count),
+					 numa_layout::storage<local_packet *>(region, parts.free, parts.count),
+					 numa_layout::storage<std::byte>(region, parts.fields, parts.count * stride),
+					 stride);
 	}
 	// Construct here to retain access to the facade's private constructor.
 	auto *facade = new (numa_layout::storage<packet_worker_kernel>(region, facade_offset).data())
@@ -1571,10 +1680,15 @@ packet_worker_kernel::implementation::construction::initialize(const std::vector
 		return result;
 	}
 	for (const uint32_t stage_index : schedule_->stage_instance_indices) {
-		result = initialize_stage_routes_(stages_[stage_index]);
+		auto &stage = stages_[stage_index];
+		result = initialize_stage_routes_(stage);
 		if (!result.is_ok()) {
 			return result;
 		}
+		stage.single_output_group = stage.facts->dispatch_mode ==
+						    provider::compiled_stage_dispatch_mode::UNCONDITIONAL_FANOUT &&
+					    stage.groups.size() == 1u && stage.fanout_group_ordinals.size() == 1u &&
+					    stage.fanout_group_ordinals.front() == 0u;
 	}
 	result = initialize_stream_transitions_();
 	if (!result.is_ok()) {
@@ -1603,10 +1717,6 @@ packet_worker_kernel::implementation::construction::initialize(const std::vector
 		    target.transition_by_storage_domain[domain] == INVALID_RUNTIME_ORDINAL) {
 			stream->local_target = group.direct_target_ordinal;
 		}
-	}
-	result = resolve_native_binding_();
-	if (!result.is_ok()) {
-		return result;
 	}
 	result = initialize_work_staging_();
 	if (!result.is_ok()) {
@@ -1672,56 +1782,274 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 	return common::status::ok();
 }
 
-common::status packet_worker_kernel::implementation::construction::resolve_native_binding_()
+packet_worker_kernel::implementation::construction::input_requirements *
+packet_worker_kernel::implementation::construction::requirements_(requirements_by_stage &table,
+								  const stage_runtime &stage,
+								  uint32_t domain) const noexcept
 {
-	if (topology_.worker_schedules.size() != 1u || topology_.logical_stages.size() != 2u || stages_.size() != 2u ||
-	    topology_.io_streams.size() != 2u || rx_inputs_.size() != 1u || tx_flush_schedule_.size() != 1u ||
-	    !topology_.control_edges.empty() || !topology_.module_contexts.empty() ||
-	    !schedule_->active_stage_instance_indices.empty() || !schedule_->async_stage_instance_indices.empty() ||
-	    !inbound_boundaries_.empty() || !worker_->outbound_boundary_indices.empty() ||
-	    !transition_flush_schedule_.empty() || schedule_->storage_domain_indices.size() != 1u) {
-		return common::status::ok();
+	if (!stage.owned || stage.facts == nullptr) {
+		return nullptr;
 	}
-	const auto &rx = *rx_inputs_.front();
-	const auto &tx = *tx_flush_schedule_.front();
-	const auto &source = stages_[rx.stage_instance_index];
-	const auto &sink = stages_[tx.stage_instance_index];
-	const auto domain = rx.storage_domain_index;
-	if (rx.local_target != 0u || sink.mechanism != packet_mechanism_kind::TX ||
-	    sink.facts->dispatch_mode != provider::compiled_stage_dispatch_mode::TERMINAL ||
-	    source.groups.size() != 1u || source.targets.size() != 1u ||
-	    source.targets.front().stage_instance_index != tx.stage_instance_index ||
-	    domain >= tx.transition_by_storage_domain.size() ||
-	    tx.transition_by_storage_domain[domain] != INVALID_RUNTIME_ORDINAL ||
-	    !tx.accepted_storage_domains.contains(domain) || tx.facts->tx_storage_domain_indices.size() != 1u ||
-	    topology_.ports[rx.facts->port_index].io_driver_index !=
-		    topology_.ports[tx.facts->port_index].io_driver_index ||
-	    rx.operations->logical_port >= MAX_LOGICAL_PORTS) {
-		return common::status::ok();
+	const auto &domains = stage.facts->reachable_storage_domain_indices;
+	const auto found = std::lower_bound(domains.begin(), domains.end(), domain);
+	return found != domains.end() && *found == domain ?
+		       &table[stage.facts->stage_instance_index][static_cast<std::size_t>(found - domains.begin())] :
+		       nullptr;
+}
+
+std::vector<bool>
+packet_worker_kernel::implementation::construction::conflicting_tx_streams_(requirements_by_stage &table) const
+{
+	// A passive callback can choose any worker-owned egress admitting its domain. DATA and active
+	// origins can already carry that choice. Follow it through local edges, including domain changes.
+	std::vector<bool> conflict(tx_streams_.size());
+	if (tx_flush_schedule_.size() < 2u) {
+		return conflict;
 	}
-	const auto *storage = rx.operations->native_storage;
-	if (storage == nullptr || tx.operations->native_storage == nullptr) {
-		return common::status::ok();
-	}
-	if (storage != tx.operations->native_storage || storage->owner != release_batches_[domain].operations ||
-	    !packet_storage_matches_domain(storage->owner, domain, providers_.runtime_generation()) ||
-	    (storage->owner->capabilities & packet_storage_capabilities::CURRENT_CPU_RECORD_REQUIRED) !=
-		    packet_storage_capabilities::CURRENT_CPU_RECORD_REQUIRED) {
-		return common::status::failed_precondition("native queues do not share their admitted storage owner");
-	}
-	native_binding_ = native_packet_binding{
-		.rx = rx.operations,
-		.tx = tx.operations,
-		.storage = storage,
-		.rx_stream = rx.facts->io_stream_index,
-		.tx_stream = tx.facts->io_stream_index,
-		.domain = domain,
-		.rx_stage = rx.stage_instance_index,
-		.tx_stage = tx.stage_instance_index,
-		.rx_stage_counter = source.telemetry_ordinal,
-		.tx_stage_counter = sink.telemetry_ordinal,
-		.tx_stream_counter = tx.telemetry_ordinal,
+	std::vector<std::pair<uint32_t, uint32_t>> pending;
+	const auto enqueue = [&](uint32_t stage, uint32_t domain) {
+		auto *key = requirements_(table, stages_[stage], domain);
+		if (key != nullptr && !key->may_redirect) {
+			key->may_redirect = true;
+			pending.emplace_back(stage, domain);
+		}
 	};
+	for (const auto id : schedule_->stage_instance_indices) {
+		const auto &stage = stages_[id];
+		if (stage.logical->kind == provider::compiled_stage_kind::MODULE ||
+		    stage.facts->active_origin_storage_domain_index) {
+			for (const auto domain : stage.facts->reachable_storage_domain_indices) {
+				enqueue(id, domain);
+			}
+		}
+	}
+	for (const auto *boundary : inbound_boundaries_) {
+		const auto id = boundary->to_stage_instance_index();
+		for (const auto domain : stages_[id].facts->reachable_storage_domain_indices) {
+			enqueue(id, domain);
+		}
+	}
+	std::vector<uint32_t> first_terminal(release_batches_.size(), INVALID_RUNTIME_ORDINAL);
+	std::vector<bool> multiple(release_batches_.size());
+	while (!pending.empty()) {
+		const auto [index, domain] = pending.back();
+		pending.pop_back();
+		const auto &stage = stages_[index];
+		if (stage.logical->kind == provider::compiled_stage_kind::TX) {
+			const auto tx = stage.stage_bound_tx_stream_index;
+			if (first_terminal[domain] == INVALID_RUNTIME_ORDINAL) {
+				first_terminal[domain] = tx;
+			} else if (first_terminal[domain] != tx) {
+				multiple[domain] = true;
+			}
+		}
+		for (const auto &edge : stage.targets) {
+			if (edge.sender_ordinal == INVALID_RUNTIME_ORDINAL) {
+				const auto transition = edge.transition_by_storage_domain[domain];
+				enqueue(edge.stage_instance_index,
+					transition == INVALID_RUNTIME_ORDINAL ?
+						domain :
+						topology_.storage_transitions[transition].to_storage_domain_index);
+			}
+		}
+	}
+	for (const auto *tx : tx_flush_schedule_) {
+		const auto stream = tx->facts->io_stream_index;
+		for (const auto domain : tx->facts->tx_storage_domain_indices) {
+			const auto source = first_terminal[domain];
+			if (source != INVALID_RUNTIME_ORDINAL && (multiple[domain] || source != stream)) {
+				conflict[source] = true;
+				conflict[stream] = true;
+			}
+		}
+	}
+	return conflict;
+}
+
+common::status packet_worker_kernel::implementation::construction::bind_packet_inputs_()
+{
+	// Count producers at the actual stage/domain FIFO. Domain conversion arrives at the
+	// destination key with a full record. A second producer invalidates fixed RX provenance.
+	requirements_by_stage table(stages_.size());
+	for (const auto stage : schedule_->stage_instance_indices) {
+		table[stage].resize(stages_[stage].facts->reachable_storage_domain_indices.size());
+	}
+	const auto add_producer = [&](uint32_t stage, uint32_t domain) {
+		auto *key = requirements_(table, stages_[stage], domain);
+		if (key != nullptr && key->producers < 2u) {
+			++key->producers;
+		}
+	};
+	const auto delivered_domain = [&](uint32_t domain, uint32_t transition) {
+		return transition == INVALID_RUNTIME_ORDINAL ?
+			       domain :
+			       topology_.storage_transitions[transition].to_storage_domain_index;
+	};
+	for (const auto *rx : rx_inputs_) {
+		add_producer(rx->stage_instance_index,
+			     delivered_domain(rx->storage_domain_index, rx->transition_index));
+	}
+	for (const auto index : schedule_->stage_instance_indices) {
+		const auto &stage = stages_[index];
+		for (const auto &target : stage.targets) {
+			if (target.sender_ordinal == INVALID_RUNTIME_ORDINAL) {
+				for (const auto domain : stage.facts->reachable_storage_domain_indices) {
+					add_producer(target.stage_instance_index,
+						     delivered_domain(domain,
+								      target.transition_by_storage_domain[domain]));
+				}
+			}
+		}
+		if (stage.facts->active_origin_storage_domain_index) {
+			if (auto *key = requirements_(table, stage, *stage.facts->active_origin_storage_domain_index)) {
+				key->producers = 2u;
+			}
+		}
+	}
+	const auto require_records = [&](uint32_t stage) {
+		for (auto &key : table[stage]) {
+			key.producers = 2u;
+		}
+	};
+	for (const auto *boundary : inbound_boundaries_) {
+		require_records(boundary->to_stage_instance_index());
+	}
+	for (const auto &edge : topology_.control_edges) {
+		if (edge.worker_index == worker_index_) {
+			require_records(edge.from_stage_instance_index);
+			require_records(edge.to_stage_instance_index);
+		}
+	}
+	const auto tx_conflict = conflicting_tx_streams_(table);
+	field_strides_.resize(release_batches_.size());
+	packet_inputs_.reserve(rx_inputs_.size());
+	std::vector<uint32_t> visited(stages_.size(), INVALID_RUNTIME_ORDINAL);
+	std::vector<uint32_t> path;
+	for (auto *rx : rx_inputs_) {
+		const auto ordinal = static_cast<uint32_t>(packet_inputs_.size());
+		rx->input_ordinal = ordinal;
+		const auto domain = rx->storage_domain_index;
+		auto &binding = packet_inputs_.emplace_back(worker_packet_input_binding{
+			.rx_stream = rx->facts->io_stream_index, .domain = domain, .rx = rx->operations});
+		const auto *storage = rx->operations->native_storage;
+		if (!storage) {
+			continue;
+		}
+		if (storage->owner != release_batches_[domain].operations ||
+		    !packet_storage_matches_domain(storage->owner, domain, providers_.runtime_generation())) {
+			return common::status::failed_precondition(
+				"native RX storage disagrees with its admitted domain");
+		}
+		if (rx->transition_index != INVALID_RUNTIME_ORDINAL ||
+		    rx->operations->logical_port >= MAX_LOGICAL_PORTS) {
+			continue;
+		}
+		path.clear();
+		bool needs_bytes = false;
+		auto index = rx->stage_instance_index;
+		for (;;) {
+			const auto &stage = stages_[index];
+			const auto *requirements = requirements_(table, stage, domain);
+			if (visited[index] == ordinal || requirements == nullptr || requirements->producers != 1u ||
+			    !stage.owned || !stage.reachable_storage_domains.contains(domain) ||
+			    stage.logical->execution_mode != provider::compiled_stage_execution_mode::PASSIVE) {
+				break;
+			}
+			visited[index] = ordinal;
+			path.push_back(index);
+			if (stage.logical->kind == provider::compiled_stage_kind::TX) {
+				const auto stream = stage.stage_bound_tx_stream_index;
+				const auto &tx = tx_streams_[stream];
+				if (tx_conflict[stream] || !tx.owned ||
+				    std::any_of(tx.transition_by_storage_domain.begin(),
+						tx.transition_by_storage_domain.end(),
+						[](uint32_t transition) {
+							return transition != INVALID_RUNTIME_ORDINAL;
+						}) ||
+				    tx.facts->tx_storage_domain_indices.size() != 1u ||
+				    !tx.accepted_storage_domains.contains(domain) || !tx.operations->native_storage ||
+				    topology_.ports[rx->facts->port_index].io_driver_index !=
+					    topology_.ports[tx.facts->port_index].io_driver_index) {
+					break;
+				}
+				if (tx.operations->native_storage != storage) {
+					return common::status::failed_precondition(
+						"native TX storage disagrees with its admitted domain");
+				}
+				if (needs_bytes && !storage->map_writable) {
+					break;
+				}
+				binding.tx_stream = stream;
+				binding.tx = tx.operations;
+				binding.tx_counter = tx.telemetry_ordinal;
+				binding.storage = storage;
+				binding.representation = needs_bytes ?
+								 worker_packet_representation::MAPPED_NATIVE_VIEW :
+								 worker_packet_representation::DIRECT_NATIVE;
+				break;
+			}
+			if (!stage.single_output_group || stage.groups.front().select_contexts ||
+			    stage.groups.front().direct_target_ordinal >= stage.targets.size()) {
+				break;
+			}
+			const auto &edge = stage.targets[stage.groups.front().direct_target_ordinal];
+			if (edge.sender_ordinal != INVALID_RUNTIME_ORDINAL ||
+			    edge.transition_by_storage_domain[domain] != INVALID_RUNTIME_ORDINAL) {
+				break;
+			}
+			if (stage.logical->kind == provider::compiled_stage_kind::MODULE ||
+			    stage.logical->kind == provider::compiled_stage_kind::PARSE_IPV4) {
+				needs_bytes = true;
+			} else if (index != rx->stage_instance_index) {
+				break;
+			}
+			index = edge.stage_instance_index;
+		}
+		if (!binding.storage) {
+			continue;
+		}
+		// Only linear, conflict-free continuations survive the record-consumer proof. Each
+		// visited prefix has a unique producer. Walk backward for reads and forward for definitions.
+		uint8_t needed = 0u;
+		for (auto it = path.rbegin(); it != path.rend(); ++it) {
+			auto &stage = stages_[*it];
+			switch (stage.logical->kind) {
+			case provider::compiled_stage_kind::RX:
+				needed = 0u;
+				break;
+			case provider::compiled_stage_kind::TX:
+				needed = local_packet_fields::EGRESS;
+				break;
+			case provider::compiled_stage_kind::MODULE:
+				needed = local_packet_fields::ALL;
+				break;
+			case provider::compiled_stage_kind::PARSE_IPV4:
+				needed &= static_cast<uint8_t>(~local_packet_fields::PARSED);
+				break;
+			}
+			stage.live_fields.mask = needed;
+		}
+		uint8_t unknown = 0u;
+		bool mapped = false;
+		for (const auto id : path) {
+			auto &stage = stages_[id];
+			stage.local_input = ordinal;
+			stage.live_fields.mask &= unknown;
+			field_strides_[domain] = std::max(field_strides_[domain], stage.live_fields.size());
+			const auto kind = stage.logical->kind;
+			if (kind != provider::compiled_stage_kind::TX) {
+				stage.local_next =
+					stage.targets[stage.groups.front().direct_target_ordinal].stage_instance_index;
+			}
+			if (kind == provider::compiled_stage_kind::MODULE ||
+			    kind == provider::compiled_stage_kind::PARSE_IPV4) {
+				stage.map_on_entry = !mapped;
+				mapped = true;
+				unknown |= kind == provider::compiled_stage_kind::MODULE ? local_packet_fields::ALL :
+											   local_packet_fields::PARSED;
+			}
+		}
+	}
 	return common::status::ok();
 }
 
@@ -1801,6 +2129,11 @@ common::status packet_worker_kernel::implementation::construction::initialize_wo
 		}
 	}
 
+	auto bound = bind_packet_inputs_();
+	if (!bound.is_ok()) {
+		return bound;
+	}
+	std::vector<std::vector<uint8_t>> payloads(keys.size());
 	std::vector<worker_packet_staging_domain> domains;
 	domains.reserve(schedule_->storage_domain_indices.size());
 	for (const uint32_t domain : schedule_->storage_domain_indices) {
@@ -1811,10 +2144,23 @@ common::status packet_worker_kernel::implementation::construction::initialize_wo
 							      schedule_->source_storage_domain_indices.end(), domain);
 		const bool future = source_domain && worker_->source_epoch_staging_capacity != 0u;
 		const std::size_t capacity = future ? worker_->source_epoch_staging_capacity : LOCAL_STAGING_CAPACITY;
+		auto &local = payloads[domain];
+		local.reserve(rows.size());
+		for (const auto &key : rows) {
+			const auto &stage = stages_[key.stage_instance_index];
+			const auto ordinal = stage.local_input;
+			const auto phase = stage.logical->kind == provider::compiled_stage_kind::RX ?
+						   packet_work_phase::RX_DELIVER :
+						   packet_work_phase::EXECUTE;
+			local.push_back(key.phase == phase && ordinal != INVALID_RUNTIME_ORDINAL &&
+							packet_inputs_[ordinal].domain == domain ?
+						1u :
+						0u);
+		}
 		domains.push_back(
-			{domain, capacity, future ? std::optional<std::size_t>(capacity) : std::nullopt, rows});
+			{domain, capacity, future ? std::optional<std::size_t>(capacity) : std::nullopt, rows, local});
 	}
-	auto staging_or = worker_packet_staging::create(domains, worker_->numa_node, native_binding_.has_value());
+	auto staging_or = worker_packet_staging::create(domains, worker_->numa_node);
 	if (!staging_or.is_ok()) {
 		return staging_or.error();
 	}
@@ -3202,13 +3548,16 @@ algo::service_result packet_worker_kernel::implementation::poll_one_rx_(rx_strea
 		}
 		packet_rx_burst_result result{};
 		uint64_t received_bytes = 0u;
-		if (native_ != nullptr) {
-			result = native_->receive({.epoch = source_epoch,
-						   .timestamp = cached_time,
-						   .key = stream.delivery_key,
-						   .capacity = static_cast<uint16_t>(requested),
-						   .future = future},
-						  received_bytes);
+		const auto &input = packet_inputs_[stream.input_ordinal];
+		if (input.representation != worker_packet_representation::FULL_RECORD) {
+			result = release_batches_[input.domain].local->receive(
+				input,
+				{.epoch = source_epoch,
+				 .timestamp = cached_time,
+				 .key = stream.delivery_key,
+				 .capacity = static_cast<uint16_t>(requested),
+				 .future = future},
+				received_bytes);
 		} else {
 			result = receive_burst(stream.operations->state, scratch_->rx_records.data(),
 					       static_cast<uint16_t>(requested));
@@ -3365,10 +3714,6 @@ template <bool has_active_scheduler, bool has_async_scheduler>
 void packet_worker_kernel::implementation::process_local_queues_() noexcept
 {
 	static_assert(has_active_scheduler || !has_async_scheduler);
-	if (native_ != nullptr) {
-		native_->service(epoch_ledger_->active_epoch());
-		return;
-	}
 	flush_stage_outputs_();
 	for (const auto &entry : local_queue_schedule_) {
 		const uint32_t domain = entry.storage_domain_index;
@@ -3383,45 +3728,175 @@ void packet_worker_kernel::implementation::process_local_queues_() noexcept
 		if (operations == nullptr) {
 			std::terminate();
 		}
-		staging->service_active(scratch_->local_records, [&](const packet_work_key &key,
-								     std::span<packet_record *const> records) noexcept {
-			if (key.stage_instance_index >= stages_.size()) {
-				std::terminate();
-			}
-			auto &stage = stages_[key.stage_instance_index];
-			if (!stage.owned || stage.facts == nullptr || stage.logical == nullptr ||
-			    !packet_storage_matches_domain(operations, domain, generation)) {
-				std::terminate();
-			}
-			constexpr std::size_t RECORD_PREFETCH_DISTANCE = 4u;
-			for (std::size_t index = 0u; index < std::min(records.size(), RECORD_PREFETCH_DISTANCE);
-			     ++index) {
-				if (records[index] != nullptr) {
-					packet_prefetch_record(records[index]);
-				}
-			}
-			for (std::size_t index = 0u; index < records.size(); ++index) {
-				if (index + RECORD_PREFETCH_DISTANCE < records.size() &&
-				    records[index + RECORD_PREFETCH_DISTANCE] != nullptr) {
-					packet_prefetch_record(records[index + RECORD_PREFETCH_DISTANCE]);
-				}
-				const auto *record = records[index];
-				if (!packet_record_matches_operations(record, *operations) ||
-				    record->metadata.current_stage_instance != key.stage_instance_index ||
-				    record->metadata.current_stage != stage.logical->logical_stage_index ||
-				    record->metadata.epoch != active_epoch) {
+		staging->service_active(
+			scratch_->local_records, local_scratch_,
+			[&](const packet_work_key &key, auto records) noexcept {
+				if (key.stage_instance_index >= stages_.size()) {
 					std::terminate();
 				}
-			}
-			if (key.phase == packet_work_phase::EXECUTE &&
-			    stage.logical->kind == provider::compiled_stage_kind::MODULE) {
-				execute_module_batch_<has_active_scheduler, has_async_scheduler>(records, stage,
-												 domain);
+				auto &stage = stages_[key.stage_instance_index];
+				if (!stage.owned || stage.facts == nullptr || stage.logical == nullptr ||
+				    !packet_storage_matches_domain(operations, domain, generation)) {
+					std::terminate();
+				}
+				if constexpr (std::is_same_v<decltype(records), std::span<local_packet *const>>) {
+					service_local_(key, domain, stage, active_epoch, records);
+				} else {
+					constexpr std::size_t RECORD_PREFETCH_DISTANCE = 4u;
+					for (std::size_t index = 0u;
+					     index < std::min(records.size(), RECORD_PREFETCH_DISTANCE); ++index) {
+						if (records[index] != nullptr) {
+							packet_prefetch_record(records[index]);
+						}
+					}
+					for (std::size_t index = 0u; index < records.size(); ++index) {
+						if (index + RECORD_PREFETCH_DISTANCE < records.size() &&
+						    records[index + RECORD_PREFETCH_DISTANCE] != nullptr) {
+							packet_prefetch_record(
+								records[index + RECORD_PREFETCH_DISTANCE]);
+						}
+						const auto *record = records[index];
+						if (!packet_record_matches_operations(record, *operations) ||
+						    record->metadata.current_stage_instance !=
+							    key.stage_instance_index ||
+						    record->metadata.current_stage !=
+							    stage.logical->logical_stage_index ||
+						    record->metadata.epoch != active_epoch) {
+							std::terminate();
+						}
+					}
+					if (key.phase == packet_work_phase::EXECUTE &&
+					    stage.logical->kind == provider::compiled_stage_kind::MODULE) {
+						execute_module_batch_<has_active_scheduler, has_async_scheduler>(
+							records, stage, domain);
+					} else {
+						process_work_batch_(key.phase, records, stage, domain);
+					}
+					flush_stage_outputs_();
+				}
+			});
+	}
+}
+
+void packet_worker_kernel::implementation::service_local_(const packet_work_key &key, uint32_t domain,
+							  stage_runtime &stage, uint64_t epoch,
+							  std::span<local_packet *const> packets) noexcept
+{
+	if (stage.local_input >= packet_inputs_.size() || packets.empty() || packets.size() > MAX_BURST) {
+		std::terminate();
+	}
+	const auto &input = packet_inputs_[stage.local_input];
+	auto *pool = release_batches_[domain].local;
+	if (input.domain != domain || !pool || input.representation == worker_packet_representation::FULL_RECORD) {
+		std::terminate();
+	}
+	uint64_t bytes = 0;
+	for (const auto *packet : packets) {
+		if (!packet || packet->epoch != epoch) {
+			std::terminate();
+		}
+		bytes += packet->view.length;
+	}
+	const auto count = static_cast<uint16_t>(packets.size());
+	telemetry_->record_stage_input(stage.telemetry_ordinal, count, bytes);
+	if (stage.map_on_entry) {
+		pool->map(*input.storage, packets);
+	}
+	if (stage.logical->kind == provider::compiled_stage_kind::TX) {
+		if (key.phase != packet_work_phase::EXECUTE || input.tx_stream != stage.stage_bound_tx_stream_index) {
+			std::terminate();
+		}
+		auto &batch = tx_batches_[input.tx_stream];
+		for (auto *packet : packets) {
+			const auto port =
+				stage.live_fields.mask == 0u ?
+					KINETUM_PORT_UNSET :
+					packet->metadata(stage.live_fields, input.rx->logical_port).egress_port;
+			if (port != KINETUM_PORT_UNSET && port != input.tx->logical_port) {
+				pool->drop(*input.storage, *packet, stage.telemetry_ordinal);
 			} else {
-				process_work_batch_(key.phase, records, stage, domain);
+				batch.local_prefix[batch.count++] = packet;
+				if (batch.count == input.tx->maximum_burst) {
+					flush_tx_(batch);
+				}
 			}
-			flush_stage_outputs_();
-		});
+		}
+		return;
+	}
+	if (stage.local_next >= stages_.size()) {
+		std::terminate();
+	}
+	const auto &next = stages_[stage.local_next];
+	if (next.local_input != stage.local_input || domain >= next.execution_keys.size()) {
+		std::terminate();
+	}
+	auto *staging = local_staging_(domain);
+	const auto destination = next.execution_keys[domain];
+	const auto ingress = input.rx->logical_port;
+	uint64_t forwarded = KINETUM_FORWARD_MASK(count);
+	switch (stage.logical->kind) {
+	case provider::compiled_stage_kind::RX:
+		if (key.phase != packet_work_phase::RX_DELIVER) {
+			std::terminate();
+		}
+		break;
+	case provider::compiled_stage_kind::PARSE_IPV4:
+		if (key.phase != packet_work_phase::EXECUTE) {
+			std::terminate();
+		}
+		for (uint16_t i = 0; i < count; ++i) {
+			auto &packet = *packets[i];
+			if (!packet.data) {
+				std::terminate();
+			}
+			auto metadata = packet.metadata(stage.live_fields, ingress);
+			if (parse_packet_ipv4(packet.data, packet.view.length, metadata) ==
+			    packet_mechanism_outcome::REJECTED) {
+				forwarded &= ~(UINT64_C(1) << i);
+			} else {
+				next.live_fields.save(packet.fields, metadata);
+			}
+		}
+		break;
+	case provider::compiled_stage_kind::MODULE:
+		if (key.phase != packet_work_phase::EXECUTE || !stage.module_store) {
+			std::terminate();
+		}
+		forwarded = execute_local_module_batch(
+			*stage.module_store, static_cast<uint16_t>(key.stage_instance_index), stage.region_id,
+			cached_turn_time_ns_, packets, scratch_->module,
+			{.ingress = ingress, .input = stage.live_fields, .output = next.live_fields});
+		for (uint16_t i = 0; i < count; ++i) {
+			if ((forwarded & (UINT64_C(1) << i)) == 0u) {
+				continue;
+			}
+			const auto requested = scratch_->module.batch.next_stage[i];
+			if (!stage.selects_single_group(requested)) {
+				forwarded &= ~(UINT64_C(1) << i);
+			}
+		}
+		break;
+	case provider::compiled_stage_kind::TX:
+		std::terminate();
+	}
+	if (forwarded == KINETUM_FORWARD_MASK(count)) {
+		staging->commit_active_prefix(destination, packets);
+		telemetry_->record_stage_output(stage.telemetry_ordinal, bytes, count);
+		return;
+	}
+	std::array<local_packet *, MAX_BURST> survivors;
+	uint16_t n = 0;
+	for (uint16_t i = 0; i < count; ++i) {
+		if (forwarded & (UINT64_C(1) << i)) {
+			survivors[n++] = packets[i];
+		} else {
+			bytes -= packets[i]->view.length;
+			pool->drop(*input.storage, *packets[i], stage.telemetry_ordinal);
+		}
+	}
+	if (n) {
+		staging->commit_active_prefix(destination, std::span<local_packet *const>(survivors.data(), n));
+		telemetry_->record_stage_output(stage.telemetry_ordinal, bytes, n);
 	}
 }
 
@@ -3439,6 +3914,17 @@ void packet_worker_kernel::implementation::process_work_batch_(packet_work_phase
 		}
 		return;
 	case packet_work_phase::EXECUTE:
+		if (stage.mechanism == packet_mechanism_kind::PARSE_IPV4 && stage.single_output_group &&
+		    scratch_->pending_count == 0u && stage.reachable_storage_domains.contains(reserved_domain)) {
+			dispatch_single_group_(
+				records, stage, reserved_domain, [&](packet_record &record, uint16_t) noexcept {
+					telemetry_->record_stage_input(stage.telemetry_ordinal, 1u,
+								       record.storage.length);
+					return execute_packet_mechanism(packet_mechanism_kind::PARSE_IPV4, &record) !=
+					       packet_mechanism_outcome::REJECTED;
+				});
+			return;
+		}
 		if (stage.mechanism == packet_mechanism_kind::TX &&
 		    process_io_prefix_<false>(records, stage, reserved_domain)) {
 			return;
@@ -3631,6 +4117,13 @@ void packet_worker_kernel::implementation::execute_module_batch_(std::span<packe
 	} else {
 		result.forwarded_mask = execute_passive();
 	}
+	if (stage.single_output_group && scratch_->pending_count == 0u && result.retained_mask == 0u &&
+	    stage.logical->execution_mode == provider::compiled_stage_execution_mode::PASSIVE) {
+		dispatch_single_group_(occupied, stage, reserved_domain, [&](packet_record &, uint16_t lane) noexcept {
+			return (result.forwarded_mask & (UINT64_C(1) << lane)) != 0u;
+		});
+		return;
+	}
 	for (uint16_t lane = 0u; lane < count; ++lane) {
 		auto *record = occupied[lane];
 		const uint64_t bit = UINT64_C(1) << lane;
@@ -3655,13 +4148,13 @@ void packet_worker_kernel::implementation::dispatch_stage_result_(packet_record 
 	}
 	if (record->metadata.module_next_stage != KINETUM_NEXT_STAGE_UNSET) {
 		const uint16_t logical_target = record->metadata.module_next_stage;
-		if (logical_target >= stage.group_by_logical_stage.size() ||
-		    stage.group_by_logical_stage[logical_target] == INVALID_RUNTIME_ORDINAL) {
+		const auto ordinal = stage.explicit_group(logical_target);
+		if (ordinal == INVALID_RUNTIME_ORDINAL) {
 			telemetry_->record_stage_drop(stage.telemetry_ordinal);
 			release_record_(record, reserved_domain);
 			return;
 		}
-		dispatch_one_group_(record, stage, stage.group_by_logical_stage[logical_target], reserved_domain);
+		dispatch_one_group_(record, stage, ordinal, reserved_domain);
 		return;
 	}
 
@@ -3690,6 +4183,39 @@ void packet_worker_kernel::implementation::dispatch_stage_result_(packet_record 
 		release_record_(record, reserved_domain);
 		break;
 	}
+}
+
+template <typename disposition>
+void packet_worker_kernel::implementation::dispatch_single_group_(std::span<packet_record *const> records,
+								  stage_runtime &stage, uint32_t domain,
+								  disposition forward) noexcept
+{
+	const auto &group = stage.groups.front();
+	uint16_t accepted = 0;
+	for (std::size_t lane = 0; lane < records.size(); ++lane) {
+		auto *record = records[lane];
+		const bool forwarded = forward(*record, static_cast<uint16_t>(lane));
+		const auto next = record->metadata.module_next_stage;
+		if (forwarded && stage.selects_single_group(next)) {
+			scratch_->pending_records[accepted++] = record;
+		} else {
+			telemetry_->record_stage_drop(stage.telemetry_ordinal);
+			release_record_(record, domain);
+		}
+	}
+	if (accepted == 0u) {
+		return;
+	}
+	if (group.select_contexts == nullptr) {
+		dispatch_target_prefix_({scratch_->pending_records.data(), accepted}, stage,
+					group.direct_target_ordinal, domain);
+		return;
+	}
+	scratch_->pending_stage = &stage;
+	scratch_->pending_group = &group;
+	scratch_->pending_domain = domain;
+	scratch_->pending_count = accepted;
+	flush_stage_outputs_();
 }
 
 void packet_worker_kernel::implementation::dispatch_one_group_(packet_record *record, stage_runtime &stage,
@@ -3907,8 +4433,10 @@ packet_worker_kernel::implementation::~implementation() noexcept
 	if (scratch_ != nullptr) {
 		std::destroy_at(scratch_);
 	}
-	if (native_ != nullptr) {
-		std::destroy_at(native_);
+	for (auto *owner : release_flush_schedule_) {
+		if (owner->local) {
+			std::destroy_at(owner->local);
+		}
 	}
 }
 
@@ -4229,6 +4757,14 @@ void packet_worker_kernel::implementation::flush_tx_(tx_batch &batch) noexcept
 		std::terminate();
 	}
 	const uint16_t attempted = batch.count;
+	if (batch.local_prefix) {
+		const auto &stage = stages_[batch.stream->stage_instance_index];
+		const auto &input = packet_inputs_[stage.local_input];
+		release_batches_[input.domain].local->transmit(input, {batch.local_prefix, attempted},
+							       stage.telemetry_ordinal);
+		batch.count = 0u;
+		return;
+	}
 	const uint16_t accepted = operations->transmit_burst(operations->state, batch.records.data(), attempted);
 	if (accepted > attempted) {
 		std::terminate();
@@ -4286,10 +4822,6 @@ void packet_worker_kernel::implementation::flush_tx_(tx_batch &batch) noexcept
 
 void packet_worker_kernel::implementation::flush_tx_batches_() noexcept
 {
-	if (native_ != nullptr) {
-		native_->flush();
-		return;
-	}
 	for (auto *stream : tx_flush_schedule_) {
 		if (stream == nullptr || stream->facts == nullptr ||
 		    stream->facts->io_stream_index >= tx_batches_.size()) {
@@ -4381,6 +4913,9 @@ void packet_worker_kernel::implementation::flush_releases_() noexcept
 			std::terminate();
 		}
 		flush_release_(*batch);
+		if (batch->local) {
+			batch->local->flush_drops();
+		}
 	}
 }
 
@@ -4413,9 +4948,6 @@ void packet_worker_kernel::implementation::stamp_route_(packet_record &record,
 
 bool packet_worker_kernel::implementation::local_work_empty_() const noexcept
 {
-	if (native_ != nullptr && !native_->empty()) {
-		return false;
-	}
 	if (scratch_ != nullptr && scratch_->pending_count != 0u) {
 		return false;
 	}
@@ -4457,7 +4989,7 @@ bool packet_worker_kernel::implementation::local_work_empty_() const noexcept
 		if (batch == nullptr) {
 			std::terminate();
 		}
-		if (batch->count != 0) {
+		if (batch->count != 0 || (batch->local != nullptr && !batch->local->empty())) {
 			return false;
 		}
 	}
@@ -5138,9 +5670,9 @@ void packet_worker_kernel::run() noexcept
 	implementation_->run();
 }
 
-const native_packet_binding *packet_worker_kernel::native_binding() const noexcept
+std::span<const worker_packet_input_binding> packet_worker_kernel::packet_inputs() const noexcept
 {
-	return implementation_->native_binding();
+	return implementation_->packet_inputs();
 }
 
 uint32_t packet_worker_kernel::worker_index() const noexcept

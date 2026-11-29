@@ -4,7 +4,10 @@ import math
 
 from ..engine.json_contract import (
     require_array, require_bool, require_exact_keys, require_int, require_number, require_object, require_trex_identity,
+    require_string,
 )
+
+REMOTE_TIMESTAMP_SOURCE = "trex_endpoint_monotonic"
 
 REMOTE_SUCCESS_KEYS = {
     "minimum_frame": frozenset({
@@ -25,6 +28,7 @@ REMOTE_SUCCESS_KEYS = {
             "port_counter_baseline", "port_counter_final", "trex_identity", "pgid_demand",
         }
     ),
+    "generation_sample": frozenset({"ok", "action", "frames"}),
     "generation_start": frozenset(
         {
             "ok", "action", "duration_s", "initial_generation_tag",
@@ -74,6 +78,8 @@ REMOTE_GENERATION_RUN_KEYS = REMOTE_RUN_BASE_KEYS | {
     "overlap_window_ms",
 }
 REMOTE_REQUEST_KEYS = {
+    "generation_sample": frozenset({"action", "ports", "egress_ports", "source_ports", "generation_tag",
+                                    "trex_server", "trex_api_path", "work_dir"}),
     "minimum_frame": frozenset({
         "action", "ports", "egress_ports", "trex_server", "trex_api_path", "work_dir", "trex_identity",
         "ingress_port", "frames", "capture", "pps", "duration_s",
@@ -250,7 +256,7 @@ def generation_pgid_layout(ingress_count: int, num_flows: int) -> dict:
 
 
 def require_generation_flow_plan(plan: object, ingress_streams: list, num_flows: int,
-                                 initial_tag: int, next_tag: int) -> None:
+                                 initial_tag: int, next_tag: int, source_ports=()) -> None:
     """Validate exact PGID ownership without forecasting a population's duration.
 
     The enclosing request owns admitted ingress metadata and distinct tags.
@@ -263,6 +269,10 @@ def require_generation_flow_plan(plan: object, ingress_streams: list, num_flows:
     if len(ports) != len(ingress_streams):
         raise RuntimeError("trex generation ingress identity is duplicated")
     fields = {"pg_id", "generation_tag", "logical_name", "port_id", "flow_id", "role"}
+    if source_ports:
+        if len(source_ports) != num_flows:
+            raise RuntimeError("trex source-port population differs from the flow count")
+        fields.add("source_port")
     seen = set()
     for row in plan:
         if not isinstance(row, dict) or set(row) != fields:
@@ -281,6 +291,9 @@ def require_generation_flow_plan(plan: object, ingress_streams: list, num_flows:
         expected_tag = initial_tag if role == "pre_overlap" else next_tag
         population = layout["initial" if role == "pre_overlap" else "next"]
         expected_pgid = population[port[0] * num_flows + row["flow_id"]]
+        if source_ports and (not isinstance(row["source_port"], int) or isinstance(row["source_port"], bool)
+                             or row["source_port"] != source_ports[row["flow_id"]]):
+            raise RuntimeError("trex flow source port differs from its measured RSS key")
         if row["generation_tag"] != expected_tag or row["pg_id"] != expected_pgid:
             raise RuntimeError("trex generation flow identity disagrees with the request")
         if row["pg_id"] in seen:
@@ -337,3 +350,175 @@ def require_trex_capacity(identity: dict, observation_ports: list, demand: int) 
                 f"TRex observation port {port_id} requires {demand} distinct PGID counters, "
                 f"reports {row['rx_counters']} in {row['rx_filter_mode']} mode"
             )
+
+
+def generation_counts(value: object, context: str) -> dict[int, int]:
+    """Parse one canonical 16-bit generation-tag counter object."""
+    counts = require_object(value, context)
+    result: dict[int, int] = {}
+    for tag_text, count_value in counts.items():
+        if not tag_text.isascii() or not tag_text.isdecimal():
+            raise RuntimeError(f"{context} contains a malformed tag")
+        tag = int(tag_text)
+        if str(tag) != tag_text or tag > 0xffff:
+            raise RuntimeError(f"{context} contains a noncanonical tag")
+        result[tag] = require_int(
+            count_value, f"{context} count", minimum=0, maximum=(1 << 64) - 1
+        )
+    return result
+
+
+def generation_expected_count(payload: dict, rate: int) -> int:
+    """Check the aggregate expectation against the endpoints of both measured offers."""
+    start, end, next_start, next_end = (
+        require_number(payload[key], key, minimum=0.0) for key in
+        ("start_monotonic", "initial_pause_monotonic", "next_start_monotonic", "next_pause_monotonic")
+    )
+    expected = generation_flow_expected_tx(rate, 1, 1, end - start + next_end - next_start)
+    if require_int(payload["expected_tx_count"], "TRex expected TX", minimum=1, maximum=(1 << 64) - 1) != expected:
+        raise RuntimeError("trex expected TX disagrees with the local run contract")
+    return expected
+
+
+def require_generation_delivery(payload: dict, ingress_streams: list, flows: int, rate: int,
+                                initial_tag: int, next_tag: int, source_ports=()) -> None:
+    """Reconcile the overlapping offers, PGID populations, and totals with the admitted flow plan."""
+    if require_string(
+        payload["generation_overlap_method"], "TRex overlap method"
+    ) != "orchestrator_controlled_sustained_overlap":
+        raise RuntimeError("trex overlap method is foreign")
+    if require_string(
+        payload["overlap_window_timestamp_source"],
+        "TRex overlap timestamp source",
+    ) != REMOTE_TIMESTAMP_SOURCE:
+        raise RuntimeError("trex overlap timestamp source is foreign")
+    if require_string(
+        payload["expected_tx_count_source"], "TRex expected-TX source"
+    ) != "measured_generation_intervals":
+        raise RuntimeError("trex expected-TX source is not interval-measured")
+    start_sample = require_number(
+        payload["start_monotonic"], "TRex monotonic start", minimum=0.0
+    )
+    next_start = require_number(
+        payload["next_start_monotonic"], "TRex next monotonic start",
+        minimum=0.0,
+    )
+    initial_pause = require_number(
+        payload["initial_pause_monotonic"], "TRex initial pause sample",
+        minimum=0.0,
+    )
+    next_pause = require_number(
+        payload["next_pause_monotonic"], "TRex next pause sample",
+        minimum=0.0,
+    )
+    measured = require_number(
+        payload["overlap_window_ms_measured"], "TRex measured overlap",
+        minimum=0.0,
+    )
+    requested_overlap = require_int(
+        payload["requested_overlap_window_ms"],
+        "TRex requested overlap",
+        minimum=1,
+        maximum=(1 << 32) - 1,
+    )
+    if (
+        next_start <= start_sample
+        or initial_pause <= next_start
+        or next_pause <= initial_pause
+        or abs(measured - ((initial_pause - next_start) * 1000.0)) > 0.001
+        or measured + 0.001 < requested_overlap
+    ):
+        raise RuntimeError("trex measured overlap timestamps disagree")
+    require_number(payload["next_start_time"], "TRex next wall start", minimum=0.0)
+    require_number(payload["initial_pause_time"], "TRex initial wall pause", minimum=0.0)
+    require_number(payload["next_pause_time"], "TRex next wall pause", minimum=0.0)
+    if (require_int(payload["steady_state_target_pps"], "TRex steady target", minimum=1) != rate
+            or require_int(payload["overlap_aggregate_target_pps"], "TRex overlap target", minimum=2) != 2 * rate):
+        raise RuntimeError("trex overlap target arithmetic disagrees")
+    require_number(
+        payload["initial_duration_s_requested"],
+        "TRex requested initial duration", minimum=0.0,
+    )
+    plan = require_array(
+        payload["generation_flow_plan"], "TRex generation flow plan"
+    )
+    require_generation_flow_plan(plan, ingress_streams, flows, initial_tag, next_tag, source_ports)
+    expected_by_role = {
+        "pre_overlap": generation_flow_expected_tx(
+            rate, len(ingress_streams), flows, initial_pause - start_sample,
+        ),
+        "post_overlap": generation_flow_expected_tx(
+            rate, len(ingress_streams), flows, next_pause - next_start,
+        ),
+    }
+    plan_by_pgid = {row["pg_id"]: row for row in plan}
+    observed = require_object(
+        payload["generation_pgid_stats"], "TRex generation PGID stats"
+    )
+    if set(observed) != {str(value) for value in plan_by_pgid}:
+        raise RuntimeError("trex PGID observation membership disagrees")
+    tx_by_tag: dict[int, int] = {}
+    rx_by_tag: dict[int, int] = {}
+    for pg_text, item in observed.items():
+        row = require_object(item, "TRex generation PGID row")
+        require_exact_keys(
+            row,
+            {
+                "generation_tag", "logical_name", "port_id", "flow_id",
+                "role", "expected_tx", "tx_pkts", "rx_pkts",
+            },
+            "TRex generation PGID row",
+        )
+        expected = plan_by_pgid[int(pg_text)]
+        tag = require_int(
+            row["generation_tag"], "TRex PGID tag", minimum=0,
+            maximum=0xffff,
+        )
+        normalized_identity = {
+            "generation_tag": tag,
+            "logical_name": require_string(
+                row["logical_name"], "TRex PGID logical name"
+            ),
+            "port_id": require_int(
+                row["port_id"], "TRex PGID port", minimum=0,
+                maximum=(1 << 32) - 1,
+            ),
+            "flow_id": require_int(
+                row["flow_id"], "TRex PGID flow", minimum=0,
+                maximum=(1 << 32) - 1,
+            ),
+            "role": require_string(row["role"], "TRex PGID role"),
+        }
+        if any(
+            observed_value != expected[field]
+            for field, observed_value in normalized_identity.items()
+        ):
+            raise RuntimeError("trex PGID identity disagrees with flow plan")
+        tx_packets = require_int(
+            row["tx_pkts"], "TRex PGID TX", minimum=0,
+            maximum=(1 << 64) - 1,
+        )
+        rx_packets = require_int(
+            row["rx_pkts"], "TRex PGID RX", minimum=0,
+            maximum=(1 << 64) - 1,
+        )
+        expected_tx = require_int(
+            row["expected_tx"], "TRex PGID expected TX", minimum=1, maximum=(1 << 64) - 1,
+        )
+        if expected_tx != expected_by_role[normalized_identity["role"]]:
+            raise RuntimeError("trex PGID expected TX disagrees with its measured interval")
+        if (
+            rx_packets > tx_packets
+            or tx_packets * 100 < expected_tx * 95
+        ):
+            raise RuntimeError("trex PGID traffic achievement is incomplete")
+        tx_by_tag[tag] = tx_by_tag.setdefault(tag, 0) + tx_packets
+        rx_by_tag[tag] = rx_by_tag.setdefault(tag, 0) + rx_packets
+    if tx_by_tag != generation_counts(
+        payload["generation_tag_counts"], "TRex TX generation tags"
+    ) or rx_by_tag != generation_counts(
+        payload["tag_counts"], "TRex RX generation tags"
+    ):
+        raise RuntimeError("trex PGID aggregates disagree with generation totals")
+    if (sum(tx_by_tag.values()), sum(rx_by_tag.values())) != (payload["tx_count"], payload["rx_count"]):
+        raise RuntimeError("trex PGID aggregates disagree with the scored packet totals")

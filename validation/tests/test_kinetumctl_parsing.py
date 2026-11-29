@@ -76,7 +76,12 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
                 if selected:
                     count = payload["telemetry"]["runtime"]["expected_workers"]
                     payload["telemetry"]["packet_bindings"] = {"rows": [
-                        {"worker_index": index, "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+                        {"worker_index": index, "inputs": [
+                            {"rx_stream_id": stream["io_stream_id"],
+                             "representation": "WORKER_PACKET_REPRESENTATION_FULL_RECORD"}
+                            for stream in payload["telemetry"]["streams"] if stream["worker_index"] == index
+                            and stream["direction"] == "IO_STREAM_DIRECTION_RX"
+                        ]}
                         for index in range(count)
                     ]}
                 client = KinetumCtl(Path("/opt/kinetum"))
@@ -691,7 +696,7 @@ class TestKinetumctlStatsParsing(unittest.TestCase):
     """Regression tests for exact validation-side stats parsing."""
 
     def test_direct_native_binding_agrees_with_selected_and_mandatory_topology(self):
-        """A one-worker direct route has two stages, both named streams and its original storage domain."""
+        """Each local representation agrees with its selected queues, worker and original storage domain."""
         payload = _full_stats_object()
         telemetry = payload["telemetry"]
         for key, value in telemetry.items():
@@ -709,26 +714,27 @@ class TestKinetumctlStatsParsing(unittest.TestCase):
         rx, tx = telemetry["streams"]
         tx.update(owning_region_id=0, worker_index=0)
         telemetry["stages"][1]["stage_id"] = "tx"
-        route = {"rx_stream_id": rx["io_stream_id"], "tx_stream_id": tx["io_stream_id"],
-                 "storage_domain_id": telemetry["storage_domains"][0]["storage_domain_id"]}
-        telemetry["packet_bindings"] = {"rows": [
-            {"worker_index": 0, "representation": "WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE", "native_route": route},
-        ]}
+        egress = {"tx_stream_id": tx["io_stream_id"],
+                  "storage_domain_id": telemetry["storage_domains"][0]["storage_domain_id"]}
+        source = {"rx_stream_id": rx["io_stream_id"], "representation": "WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE",
+                  "local_egress": egress}
+        telemetry["packet_bindings"] = {"rows": [{"worker_index": 0, "inputs": [source]}]}
         selected = StatsSelection(include_topology_stats=True, include_stream_stats=True,
                                   include_storage_domain_stats=True, include_stage_stats=True)
         self.assertTrue(parse_stats_json(json.dumps(payload), selected).success)
         self.assertFalse(parse_stats_json(json.dumps(payload), StatsSelection()).success)
-        for field in ("stages", "streams", "storage_domains", "packet_bindings"):
+        without_stages = copy.deepcopy(payload)
+        without_stages["telemetry"]["stages"] = []
+        self.assertTrue(parse_stats_json(json.dumps(without_stages), selected).success)
+        for field in ("streams", "storage_domains", "packet_bindings"):
             altered = copy.deepcopy(payload)
             del altered["telemetry"][field]
             with self.subTest(field=field):
                 self.assertFalse(parse_stats_json(json.dumps(altered), selected).success)
-        for field in ("boundary_count", "module_context_count"):
-            altered = copy.deepcopy(payload)
-            altered["telemetry"]["transition"][field] = 1
-            with self.subTest(field=field):
-                self.assertFalse(parse_stats_json(json.dumps(altered), selected).success)
-        route["rx_stream_id"], route["tx_stream_id"] = route["tx_stream_id"], route["rx_stream_id"]
+        for mode in ("WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE", "WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW"):
+            source["representation"] = mode
+            self.assertTrue(parse_stats_json(json.dumps(payload), selected).success)
+        source["rx_stream_id"], egress["tx_stream_id"] = egress["tx_stream_id"], source["rx_stream_id"]
         self.assertFalse(parse_stats_json(json.dumps(payload), selected).success)
 
     def test_full_stats_success(self):

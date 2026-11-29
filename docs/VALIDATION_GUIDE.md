@@ -345,7 +345,7 @@ short option is accepted.
 | `--duration` | `0.0` | Traffic duration in seconds. Zero uses `count / pps`. A positive duration must schedule at least one packet and keep `pps * duration` inside uint32. |
 | `--packet-size` | `64` | Supplied bytes for tagged tests, in `[64, 9000]`. For `minimum-frame`, 64 is the wire size including FCS. |
 | `--all-sizes` | off | Sweep `(64, 128, 256, 512, 1024, 1514)` for standard packet tests. Leave off for `minimum-frame`. |
-| `--num-flows` | `64` for `minimum-frame`, otherwise `1` | TRex flows per ingress port, varying the UDP source port from 10000. Minimum-frame requires exactly 64. Tagged TRex traffic accepts `1..55536`, with at least 64 for `rx-rss-2`. Generation admission requires enough counters at every observation port and a result within the shared 16 MiB JSON limit. Native TAP uses one flow. |
+| `--num-flows` | `64` for `minimum-frame`, otherwise `1` | TRex flows per ingress port, varying the UDP source port from 10000. Minimum-frame requires exactly 64. Tagged TRex traffic accepts `1..55536`. Gateway `rx-rss-2` requires at least 64 flows. The two-lane `parser-qos` epoch test requires exactly 64. Generation admission requires enough counters at every observation port and a result within the shared 16 MiB JSON limit. Native TAP uses one flow. |
 | `--src-ip` | `10.0.0.100` | Source IP of generated UDP flow. |
 | `--dst-ip` | `192.168.1.1` | Destination IP. |
 | `--runtime-root` | required | Explicit finalized installed runtime root. It and every consumed `bin/` or `lib/` path component must be absolute and symlink-free. Exact regular runtime executables and, for module deployments, `lib/modules/` are required. |
@@ -911,7 +911,9 @@ Its packets do not enter throughput, latency, or RSS-balance measurements.
 Use `--test-type minimum-frame --backend dpdk-pci` with
 `--deployment passthrough` or `--deployment parser-qos` and the TRex endpoint
 options. Passthrough measures forwarding between two ports. Parser/QoS
-measures forwarding through the IPv4 parser and the QoS module on one worker.
+measures forwarding through the IPv4 parser and the QoS module. The default
+binding uses one worker. `--stream-topology rx-rss-2` uses two workers, each
+with its own RX queue, QoS context and TX queue.
 Set the offered rate with `--pps`. The validation CLI accepts `--duration`
 in seconds. For benchmark runs the duration is `count / pps`.
 
@@ -940,27 +942,36 @@ for every measured result, including one that exceeded the loss limit.
 The epoch test establishes the intended ingress load before applying one
 snapshot, retains that traffic through exact completion, then qualifies load
 under the target configuration. The packet tag is a 16-bit traffic-profile
-discriminator; it never carries or predicts a DP epoch. Packet observations,
-load qualification and the Ordered-CUT Boundary Protocol proof are separate
-requirements for success.
+discriminator. The worker activation and boundary observations identify the DP epoch.
 
 **Goal.** Validate loss and exact boundary completion during a live snapshot
 apply under the recorded workload. Every compiled boundary must finish the
 same transition with its consumed cut, open endpoints, complete edge timing
-and zero new typed protocol faults.
+and zero new typed protocol faults. All planned workers must activate, the
+execution and reader certificates must complete, and reader grace must finish.
+A plan with zero DATA boundaries reports `execution_transition_validated`
+and leaves `boundary_ordering_validated` false.
 
 **Inputs.**
 
-- Use `--deployment fan-in-edge-gateway` for the epoch test. The runner
-  rejects transition test types on `passthrough` and `parser-qos` before
-  acquiring the run lock, creating the output directory, starting Photon
-  or sending traffic.
+- Use `--deployment fan-in-edge-gateway` or `--deployment parser-qos` with
+  PCI. The gateway also supports TAP. The runner rejects transition tests on
+  `passthrough` before acquiring the run lock, creating the output directory,
+  starting Photon or sending traffic.
 - `--epoch-duration` (default `30.0` s), `--epoch-pps` (default `1000`),
   `--epoch-initial-duration` (default `5.0` s) and `--epoch-overlap-ms`
   (default `500` ms).
 - `--packet-size` (default `64` bytes), shared by both traffic populations.
 - Snapshots `config_snapshot.pbtxt` (already active during setup) and
   `config_snapshot_v2.pbtxt` (the Apply target).
+
+On `parser-qos` with `--stream-topology rx-rss-2`, the kit probes UDP keys
+against the two queues and freezes 32 flows per lane.
+It checks the combined offer before timing and requires three qualifying
+intervals on each lane and the ingress port on both sides of Apply. During
+the same offer it checks ordered marker frames on each lane, including their
+IPv4 and UDP checksums and their old and new QoS marks. The tester's per-flow
+counts must reconcile with the receiving queues.
 
 Both gateway snapshots retain a 10 Gb/s per-flow QoS rate and a 4096 KiB burst
 allowance; v2 changes DSCP marking from 10 to 20. Each TRex population uses the
@@ -1013,11 +1024,13 @@ Repeated reads create no sample. Each interval then requires:
 | Owner elapsed time | Between 1 and 3 seconds for every worker. |
 | Common coverage | The earliest ending publication is later than the latest starting publication. |
 | Counter resolution | Summed one-count rate increments from a port's owners are at most 0.5% of that port's target. |
-| Rate | The measured rate on each logical ingress port is within 1% of its target. |
+| Rate | Each ingress port and each RX stream with a lane target must be within 1% of its target. |
 
 For each port, group its RX streams by owner and divide each owner's packet
 delta by that owner's elapsed publication time, then sum those contributions.
-RSS queues need not have equal rates. Collection time is a freshness barrier,
+On a port-only workload its RSS queues may contribute different rates.
+A lane target uses the stream's owner interval and the same resolution bound.
+Collection time is a freshness barrier,
 not a rate denominator; TRex endpoint clocks are not subtracted from DUT clocks.
 
 Progress, elapsed time, common coverage and resolution determine completeness.
@@ -1698,6 +1711,7 @@ The `epoch_test` block, illustrating a 30-second native-TAP window:
   "completed_boundaries": 2,
   "protocol_faults_observed": 0,
   "backpressure_events": 23,
+  "execution_transition_validated": true,
   "boundary_ordering_validated": true,
   "load_qualified": true,
   "message": "..."
@@ -1804,7 +1818,7 @@ Top-level fields:
 | `port_stats` | array | Exact logical/driver identity plus typed optional native counter tuple. |
 | `traffic_steering_stats` | array | One entry per compiled traffic-steering profile. |
 | `module_context_domains` | array | Exact module ID and ordered context IDs for each compiled population. |
-| `packet_bindings` | object when selected | One row per worker in index order. A direct native row identifies its RX stream, TX stream and original storage domain. |
+| `packet_bindings` | object when selected | One row per worker in index order. Its inputs name each RX stream and representation. Local inputs also name their TX stream and original storage domain. |
 
 The following excerpts show selected row fields.
 
@@ -2015,10 +2029,12 @@ requires `load_qualified` and this artifact's matching successful verdict.
 | `run_root` | Exact absolute run directory; readers reject a proof copied from another run. |
 | `old`, `new` | Phase evidence, or null if that phase was never constructed. |
 | `apply` | The collected Apply result, including a late result after the traffic deadline, or null if unavailable. |
+| `execution` | The observed completion, worker activations, boundary owners, certificate and reader grace. Present after completion. |
+| `rss` | On two-lane `parser-qos`, the measured flow map, commissioning counts, sampled frames and DUT counter endpoints gathered during the run. |
 | `load_qualified` | Both phases completed the required streak under the exact advancing Apply identity. |
 | `failure` | Empty on scenario success; otherwise its diagnostic, including retirement failure. |
 
-Each phase contains its runtime/configuration identity, per-port targets, policy
+Each phase contains its runtime/configuration identity, port and stream targets, policy
 bounds, barrier read, up to four qualifying endpoints and their rates, latest
 observation, and last rejected interval. Endpoints retain the worker and stream
 fields used in the calculation. Common coverage and counter resolution establish
@@ -2431,7 +2447,7 @@ This section summarizes the exact validation-profile and evidence boundaries.
 | Dry run | Bundle construction, verification, and metadata only; no live packet or transition evidence. |
 | Standard and transition scenarios | The recipes in Sections 9-13 define each verdict. `full` composes them under the shared lifecycle; a successful run qualifies only its recorded workload and environment. |
 | Local TAP | Packet identity, loss, per-input ordering, and local sender-to-capture latency. Native generation is single-flow. |
-| Physical PCI/TRex | Port counters, generation-separated PGIDs for epoch traffic, and a finite byte-checked capture for minimum frames. Flows vary UDP source ports. Timed runs report aggregate delivery and rate. Per-packet ordering and latency are unavailable. |
+| Physical PCI/TRex | Port counters, generation-separated PGIDs for epoch traffic, and a finite byte-checked capture for minimum frames. Flows vary UDP source ports. Timed runs report aggregate delivery and rate. The two-lane epoch test also checks the sequence of sampled markers. Per-packet latency is unavailable. |
 | Unavailable latency | TRex artifacts carry null latency, aggregation omits its distributions, tables show `n/a`, and no latency figure is emitted. |
 | RSS and per-queue storage | [Section 8.3](#83-dpdkpcibackend) requires exact topology and final stream/pool/port evidence. This does not establish a throughput ceiling. |
 | Runtime wiring and launch | The verified plan owns runtime resources; installed Photon owns DP/CP. [Section 20](#20-process-lifecycle) defines the harness's process ownership. |

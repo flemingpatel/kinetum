@@ -1653,12 +1653,12 @@ static status validate_runtime_telemetry_impl(const telemetry::RuntimeTelemetry 
 			}
 		}
 	}
-	using stream_identity = std::pair<std::string_view, kinetum::gluon::v1::IoStreamDirection>;
+	using stream_identity = std::pair<std::string_view, const telemetry::StreamStats *>;
 	std::vector<stream_identity> stream_identities;
 	if (selection.include_stream_stats() && selection.include_topology_stats()) {
 		stream_identities.reserve(static_cast<std::size_t>(value.streams_size()));
 		for (const auto &stream : value.streams()) {
-			stream_identities.emplace_back(stream.io_stream_id(), stream.direction());
+			stream_identities.emplace_back(stream.io_stream_id(), &stream);
 		}
 		std::sort(stream_identities.begin(), stream_identities.end());
 	}
@@ -1689,47 +1689,68 @@ static status validate_runtime_telemetry_impl(const telemetry::RuntimeTelemetry 
 			return status::invalid_argument(
 				"RuntimeTelemetry worker packet binding membership is incomplete");
 		}
+		std::vector<std::string_view> receivers;
+		const auto owned_stream = [&](std::string_view id, uint32_t worker,
+					      kinetum::gluon::v1::IoStreamDirection direction) {
+			const auto stream = find_stream(id);
+			return stream != stream_identities.end() && stream->first == id &&
+			       stream->second->worker_index() == worker && stream->second->direction() == direction;
+		};
 		for (int index = 0; index < bindings.rows_size(); ++index) {
 			const auto &row = bindings.rows(index);
 			if (row.worker_index() != static_cast<uint32_t>(index)) {
 				return status::invalid_argument(
 					"RuntimeTelemetry packet bindings are out of worker order");
 			}
-			if (row.representation() == telemetry::WORKER_PACKET_REPRESENTATION_FULL_RECORD &&
-			    !row.has_native_route()) {
-				continue;
-			}
-			const auto &route = row.native_route();
-			if (row.representation() != telemetry::WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE ||
-			    bindings.rows_size() != 1 || transition.boundary_count() != 0u ||
-			    transition.module_context_count() != 0u ||
-			    (selection.include_stage_stats() && value.stages_size() != 2) || !row.has_native_route() ||
-			    !identity_present(route.rx_stream_id()) || !identity_present(route.tx_stream_id()) ||
-			    route.rx_stream_id() == route.tx_stream_id() ||
-			    !identity_present(route.storage_domain_id())) {
-				return status::invalid_argument(
-					"RuntimeTelemetry worker packet binding has an invalid representation or route");
-			}
-			if (selection.include_stream_stats()) {
-				const auto rx = find_stream(route.rx_stream_id());
-				const auto tx = find_stream(route.tx_stream_id());
-				if (value.streams_size() != 2 || rx == stream_identities.end() ||
-				    rx->first != route.rx_stream_id() ||
-				    rx->second != kinetum::gluon::v1::IO_STREAM_DIRECTION_RX ||
-				    tx == stream_identities.end() || tx->first != route.tx_stream_id() ||
-				    tx->second != kinetum::gluon::v1::IO_STREAM_DIRECTION_TX) {
+			std::string_view previous;
+			for (const auto &input : row.inputs()) {
+				const auto &rx = input.rx_stream_id();
+				if (!identity_present(rx) || rx <= previous ||
+				    (selection.include_stream_stats() &&
+				     !owned_stream(rx, row.worker_index(),
+						   kinetum::gluon::v1::IO_STREAM_DIRECTION_RX))) {
 					return status::invalid_argument(
-						"RuntimeTelemetry native binding contradicts the selected streams");
+						"RuntimeTelemetry packet input has an invalid receiver or order");
+				}
+				previous = rx;
+				receivers.emplace_back(rx);
+				if (input.representation() == telemetry::WORKER_PACKET_REPRESENTATION_FULL_RECORD &&
+				    !input.has_local_egress()) {
+					continue;
+				}
+				const auto &egress = input.local_egress();
+				if ((input.representation() != telemetry::WORKER_PACKET_REPRESENTATION_DIRECT_NATIVE &&
+				     input.representation() !=
+					     telemetry::WORKER_PACKET_REPRESENTATION_MAPPED_NATIVE_VIEW) ||
+				    !input.has_local_egress() || !identity_present(egress.tx_stream_id()) ||
+				    !identity_present(egress.storage_domain_id()) || egress.tx_stream_id() == rx ||
+				    (selection.include_stream_stats() &&
+				     !owned_stream(egress.tx_stream_id(), row.worker_index(),
+						   kinetum::gluon::v1::IO_STREAM_DIRECTION_TX))) {
+					return status::invalid_argument(
+						"RuntimeTelemetry packet input has an invalid local egress");
+				}
+				if (selection.include_storage_domain_stats() &&
+				    std::none_of(value.storage_domains().begin(), value.storage_domains().end(),
+						 [&](const auto &domain) {
+							 return domain.storage_domain_id() ==
+								egress.storage_domain_id();
+						 })) {
+					return status::invalid_argument(
+						"RuntimeTelemetry local egress references an unknown selected domain");
 				}
 			}
-			if (selection.include_storage_domain_stats() &&
-			    std::none_of(value.storage_domains().begin(), value.storage_domains().end(),
-					 [&](const auto &domain) {
-						 return domain.storage_domain_id() == route.storage_domain_id();
-					 })) {
-				return status::invalid_argument(
-					"RuntimeTelemetry native binding references an unknown selected domain");
-			}
+		}
+		std::sort(receivers.begin(), receivers.end());
+		if (std::adjacent_find(receivers.begin(), receivers.end()) != receivers.end() ||
+		    (selection.include_stream_stats() &&
+		     std::cmp_not_equal(
+			     receivers.size(),
+			     std::count_if(value.streams().begin(), value.streams().end(), [](const auto &stream) {
+				     return stream.direction() == kinetum::gluon::v1::IO_STREAM_DIRECTION_RX;
+			     })))) {
+			return status::invalid_argument(
+				"RuntimeTelemetry packet input membership disagrees with RX ownership");
 		}
 	}
 	return validate_module_context_domains(value, selection, transition.module_context_count());
