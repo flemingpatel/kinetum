@@ -8,9 +8,8 @@
  *
  * The tests pin strict state classification, bounded retry semantics,
  * post-response liveness checking, exact DP/CP argv construction, and complete
- * dependency-ordered rollback using controlled monotonic time. A reserved
- * loopback endpoint separately exercises real gRPC connection waiting without
- * a listening server.
+ * dependency-ordered rollback using controlled monotonic time. A private
+ * socket directory exercises the transient absence of the DP listener.
  */
 
 #include <gtest/gtest.h>
@@ -25,8 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <grpcpp/grpcpp.h>
@@ -38,6 +35,7 @@
 #include "src/common/version.hpp"
 #include "src/photon/readiness.hpp"
 #include "src/photon/startup.hpp"
+#include "tests/control_socket_fixture.hpp"
 
 namespace kinetum::photon
 {
@@ -81,39 +79,6 @@ class manual_readiness_clock final : public readiness_clock {
     private:
 	std::chrono::steady_clock::time_point now_{};	///< Sole component-test time authority.
 	std::vector<std::chrono::milliseconds> waits_;	///< Ordered requested retry delays.
-};
-
-/** @brief Reserve an unavailable loopback endpoint without a port-allocation race. */
-class PhotonReadinessTransportTest : public ::testing::Test {
-    protected:
-	/** @brief Bind but do not listen, so every connection receives a real refusal. */
-	void SetUp() override
-	{
-		descriptor_ = ::socket(AF_INET, SOCK_STREAM, 0);
-		ASSERT_GE(descriptor_, 0);
-		sockaddr_in address{};
-		address.sin_family = AF_INET;
-		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		ASSERT_EQ(::bind(descriptor_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)), 0);
-		socklen_t size = sizeof(address);
-		ASSERT_EQ(::getsockname(descriptor_, reinterpret_cast<sockaddr *>(&address), &size), 0);
-		ASSERT_EQ(size, sizeof(address));
-		endpoint_ = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
-	}
-
-	/** @brief Release only the endpoint retained by this fixture. */
-	void TearDown() override
-	{
-		if (descriptor_ >= 0) {
-			EXPECT_EQ(::close(descriptor_), 0);
-			descriptor_ = -1;
-		}
-	}
-
-	std::string endpoint_;	///< Exact reserved endpoint for both real clients.
-
-    private:
-	int descriptor_{-1};  ///< Sole bound socket, retained through every client call.
 };
 
 /**
@@ -176,16 +141,17 @@ class scripted_health_observer final : public dp_health_observer {
 
 	/**
 	 * @brief Return the next scripted health observation.
+	 * @param child_pid Expected listening process for this check.
 	 * @param rpc_timeout Per-attempt bound recorded for the assertion ledger.
 	 * @return Next finite result, then the retained fallback result.
 	 */
-	[[nodiscard]] status_or<health_response> observe(std::chrono::milliseconds rpc_timeout) override
+	[[nodiscard]] status_or<health_response> observe(int child_pid, std::chrono::milliseconds rpc_timeout) override
 	{
+		observed_pids_.push_back(child_pid);
 		observed_timeouts_.push_back(rpc_timeout);
 		if (events_ != nullptr) {
 			events_->emplace_back("health");
 		}
-		++calls_;
 		if (next_ < script_.size()) {
 			return script_[next_++];
 		}
@@ -199,7 +165,13 @@ class scripted_health_observer final : public dp_health_observer {
 	 */
 	[[nodiscard]] std::size_t calls() const noexcept
 	{
-		return calls_;
+		return observed_pids_.size();
+	}
+
+	/** @return Child PID supplied to each readiness call, in order. */
+	[[nodiscard]] const std::vector<int> &observed_pids() const noexcept
+	{
+		return observed_pids_;
 	}
 
 	/**
@@ -218,7 +190,7 @@ class scripted_health_observer final : public dp_health_observer {
 	std::vector<std::string> *events_{nullptr};  ///< Optional borrowed shared event trace.
 	std::vector<std::chrono::milliseconds> observed_timeouts_;  ///< Per-call timeout evidence.
 	std::size_t next_{0};					    ///< Next scripted observation ordinal.
-	std::size_t calls_{0};					    ///< Completed observer call count.
+	std::vector<int> observed_pids_;			    ///< DP PID supplied on each call.
 };
 
 /**
@@ -243,7 +215,7 @@ class delayed_ready_observer final : public dp_health_observer {
 	 * @param rpc_timeout Caller bound deliberately ignored by this test double.
 	 * @return One delayed CONTROL_READY observation.
 	 */
-	[[nodiscard]] status_or<health_response> observe(std::chrono::milliseconds rpc_timeout) override
+	[[nodiscard]] status_or<health_response> observe(int, std::chrono::milliseconds rpc_timeout) override
 	{
 		(void)rpc_timeout;
 		clock_.advance(delay_);
@@ -350,8 +322,8 @@ supervised_startup_spec valid_startup_spec()
 	spec.dp_executable = "/opt/kinetum/bin/kinetum_dp";
 	spec.cp_executable = "/opt/kinetum/bin/kinetum_cp";
 	spec.bundle_root = "/verified";
-	spec.dp_endpoint = "127.0.0.1:50052";
-	spec.cp_listen = "127.0.0.1:50051";
+	spec.dp_endpoint = kinetum::common::DP_SOCKET_ENDPOINT;
+	spec.cp_listeners.local = kinetum::common::CP_SOCKET_ENDPOINT;
 	spec.config_store_dir = "/var/lib/kinetum/config";
 	spec.bootstrap_snapshot_path = "/verified/configs/config_snapshot.pbtxt";
 	spec.plan_content_hash = std::string(64, 'a');
@@ -541,23 +513,14 @@ TEST(photon_readiness, unknown_health_state_is_terminal)
 	EXPECT_NE(result.error().message().find("UNKNOWN_STATE(1234)"), std::string::npos);
 }
 
-/** @brief A readiness RPC waits through a proven connection refusal until its own deadline. */
-TEST_F(PhotonReadinessTransportTest, connection_wait_remains_bounded_by_the_rpc_deadline)
+/** @brief An absent DP socket returns UNAVAILABLE to the readiness loop. */
+TEST(photon_readiness, missing_local_socket_is_a_transient_observation)
 {
-	auto channel = grpc::CreateChannel(endpoint_, grpc::InsecureChannelCredentials());
-	auto stub = kinetum::dataplane::v1::DataplaneService::NewStub(channel);
-	grpc::ClientContext control;
-	control.set_wait_for_ready(false);
-	control.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-	kinetum::dataplane::v1::HealthRequest request;
-	health_response response;
-	const auto refused = stub->Health(&control, request, &response);
-	ASSERT_EQ(refused.error_code(), grpc::StatusCode::UNAVAILABLE) << refused.error_message();
-
-	grpc_dp_health_observer observer(endpoint_);
-	const auto observed = observer.observe(std::chrono::milliseconds(50));
+	kinetum::test::control_socket_fixture socket(kinetum::common::control_role::DP);
+	grpc_dp_health_observer observer(socket.endpoint());
+	auto observed = observer.observe(::getpid(), std::chrono::milliseconds(50));
 	ASSERT_FALSE(observed.is_ok());
-	EXPECT_EQ(observed.error().code(), status_code::DEADLINE_EXCEEDED);
+	EXPECT_EQ(observed.error().code(), status_code::UNAVAILABLE);
 }
 
 /** @brief Verify only transient transport failures are retried to exact readiness. */
@@ -569,7 +532,7 @@ TEST(photon_readiness, transient_transport_failures_retry)
 					   healthy(health_response::STATE_CONTROL_READY)});
 	const readiness_wait_policy policy{std::chrono::milliseconds(1), std::chrono::milliseconds(1),
 					   std::chrono::milliseconds(20)};
-	const auto result = wait_for_exact_readiness(observer, readiness_gate::CONTROL, policy, clock);
+	const auto result = wait_for_exact_readiness(observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_TRUE(result.is_ok()) << result.error().message();
 	EXPECT_EQ(result->state, health_response::STATE_CONTROL_READY);
 	EXPECT_EQ(result->runtime_generation, 1u);
@@ -603,14 +566,15 @@ TEST(photon_readiness, application_and_nontransient_transport_errors_are_termina
 	scripted_health_observer observer({response}, healthy(health_response::STATE_CONTROL_READY));
 	const readiness_wait_policy policy{std::chrono::milliseconds(1), std::chrono::milliseconds(1),
 					   std::chrono::milliseconds(10)};
-	const auto result = wait_for_exact_readiness(observer, readiness_gate::CONTROL, policy, clock);
+	const auto result = wait_for_exact_readiness(observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(result.is_ok());
 	EXPECT_EQ(result.error().code(), status_code::FAILED_PRECONDITION);
 	EXPECT_EQ(observer.calls(), 1U);
 
 	scripted_health_observer denied_observer({status::permission_denied("denied")},
 						 healthy(health_response::STATE_CONTROL_READY));
-	const auto denied_result = wait_for_exact_readiness(denied_observer, readiness_gate::CONTROL, policy, clock);
+	const auto denied_result =
+		wait_for_exact_readiness(denied_observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(denied_result.is_ok());
 	EXPECT_EQ(denied_result.error().code(), status_code::PERMISSION_DENIED);
 	EXPECT_EQ(denied_observer.calls(), 1U);
@@ -628,7 +592,7 @@ TEST(photon_readiness, malformed_application_status_is_terminal_before_state_cla
 	const readiness_wait_policy policy{std::chrono::milliseconds(1), std::chrono::milliseconds(1),
 					   std::chrono::milliseconds(10)};
 	const auto unspecified_result =
-		wait_for_exact_readiness(unspecified_observer, readiness_gate::CONTROL, policy, clock);
+		wait_for_exact_readiness(unspecified_observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(unspecified_result.is_ok());
 	EXPECT_EQ(unspecified_result.error().code(), status_code::DATA_LOSS);
 	EXPECT_EQ(unspecified_observer.calls(), 1U);
@@ -637,7 +601,7 @@ TEST(photon_readiness, malformed_application_status_is_terminal_before_state_cla
 	contradictory.mutable_status()->set_error_code(kinetum::common::v1::ERROR_CODE_UNAVAILABLE);
 	scripted_health_observer contradictory_observer({contradictory}, healthy(health_response::STATE_CONTROL_READY));
 	const auto contradictory_result =
-		wait_for_exact_readiness(contradictory_observer, readiness_gate::CONTROL, policy, clock);
+		wait_for_exact_readiness(contradictory_observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(contradictory_result.is_ok());
 	EXPECT_EQ(contradictory_result.error().code(), status_code::DATA_LOSS);
 	EXPECT_EQ(contradictory_observer.calls(), 1U);
@@ -646,7 +610,7 @@ TEST(photon_readiness, malformed_application_status_is_terminal_before_state_cla
 	undeclared.mutable_status()->set_error_code(static_cast<kinetum::common::v1::ErrorCode>(1234));
 	scripted_health_observer undeclared_observer({undeclared}, healthy(health_response::STATE_CONTROL_READY));
 	const auto undeclared_result =
-		wait_for_exact_readiness(undeclared_observer, readiness_gate::CONTROL, policy, clock);
+		wait_for_exact_readiness(undeclared_observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(undeclared_result.is_ok());
 	EXPECT_EQ(undeclared_result.error().code(), status_code::DATA_LOSS);
 	EXPECT_EQ(undeclared_observer.calls(), 1U);
@@ -665,7 +629,7 @@ TEST(photon_readiness, malformed_application_status_is_terminal_before_state_cla
 		scripted_health_observer removed_observer({removed_wire},
 							  healthy(health_response::STATE_CONTROL_READY));
 		const auto removed_result =
-			wait_for_exact_readiness(removed_observer, readiness_gate::CONTROL, policy, clock);
+			wait_for_exact_readiness(removed_observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 		ASSERT_FALSE(removed_result.is_ok());
 		EXPECT_EQ(removed_result.error().code(), status_code::DATA_LOSS);
 		EXPECT_EQ(removed_observer.calls(), 1U);
@@ -683,7 +647,7 @@ TEST(photon_readiness, overall_timeout_reports_last_observation)
 	scripted_health_observer observer({starting}, starting);
 	const readiness_wait_policy policy{std::chrono::milliseconds(4), std::chrono::milliseconds(3),
 					   std::chrono::milliseconds(5)};
-	const auto result = wait_for_exact_readiness(observer, readiness_gate::CONTROL, policy, clock);
+	const auto result = wait_for_exact_readiness(observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(result.is_ok());
 	EXPECT_EQ(result.error().code(), status_code::DEADLINE_EXCEEDED);
 	EXPECT_NE(result.error().details().find("STATE_STARTING"), std::string::npos);
@@ -703,7 +667,7 @@ TEST(photon_readiness, late_target_response_is_deadline_exceeded)
 	delayed_ready_observer observer(clock, std::chrono::milliseconds(8));
 	const readiness_wait_policy policy{std::chrono::milliseconds(1), std::chrono::milliseconds(1),
 					   std::chrono::milliseconds(4)};
-	const auto result = wait_for_exact_readiness(observer, readiness_gate::CONTROL, policy, clock);
+	const auto result = wait_for_exact_readiness(observer, ::getpid(), readiness_gate::CONTROL, policy, clock);
 	ASSERT_FALSE(result.is_ok());
 	EXPECT_EQ(result.error().code(), status_code::DEADLINE_EXCEEDED);
 	EXPECT_NE(result.error().details().find("after the overall readiness deadline"), std::string::npos);
@@ -722,16 +686,17 @@ TEST(photon_readiness, target_response_does_not_bypass_final_progress_check)
 		manual_readiness_clock clock;
 		scripted_health_observer observer({healthy(health_response::STATE_CONTROL_READY)});
 		int checks = 0;
-		const auto result = wait_for_exact_readiness(observer, readiness_gate::CONTROL, policy, clock, [&]() {
-			++checks;
-			if (checks == 2) {
-				if (cancelled) {
-					return status::cancelled("cancelled after response");
+		const auto result =
+			wait_for_exact_readiness(observer, ::getpid(), readiness_gate::CONTROL, policy, clock, [&]() {
+				++checks;
+				if (checks == 2) {
+					if (cancelled) {
+						return status::cancelled("cancelled after response");
+					}
+					clock.advance(policy.overall_timeout);
 				}
-				clock.advance(policy.overall_timeout);
-			}
-			return status::ok();
-		});
+				return status::ok();
+			});
 		ASSERT_FALSE(result.is_ok());
 		EXPECT_EQ(result.error().code(), cancelled ? status_code::CANCELLED : status_code::DEADLINE_EXCEEDED);
 		EXPECT_EQ(checks, 2);
@@ -752,7 +717,7 @@ TEST(photon_startup, exact_gate_order_and_bootstrap_handoff_succeed)
 		"--bundle",
 		"/verified",
 		"--listen",
-		"127.0.0.1:50052",
+		kinetum::common::DP_SOCKET_ENDPOINT,
 		"--log-dir",
 		"/var/log/kinetum",
 		"--log-level",
@@ -765,9 +730,9 @@ TEST(photon_startup, exact_gate_order_and_bootstrap_handoff_succeed)
 	const std::vector<std::string> expected_cp{
 		"/opt/kinetum/bin/kinetum_cp",
 		"--listen-addr",
-		"127.0.0.1:50051",
+		kinetum::common::CP_SOCKET_ENDPOINT,
 		"--dp-addr",
-		"127.0.0.1:50052",
+		kinetum::common::DP_SOCKET_ENDPOINT,
 		"--config-store-dir",
 		"/var/lib/kinetum/config",
 		"--bootstrap-snapshot",
@@ -797,6 +762,7 @@ TEST(photon_startup, exact_gate_order_and_bootstrap_handoff_succeed)
 		EXPECT_EQ(processes.spawns.size(), 2U);
 		EXPECT_TRUE(processes.terminated_names.empty());
 		EXPECT_EQ(children.dp.name, "dp");
+		EXPECT_EQ(observer.observed_pids(), (std::vector<int>{children.dp.pid, children.dp.pid}));
 		EXPECT_EQ(children.cp.name, "cp");
 		EXPECT_EQ(processes.spawns[0].argv, expected_dp);
 		EXPECT_EQ(processes.spawns[1].argv, expected_cp);
@@ -816,6 +782,41 @@ TEST(photon_startup, exact_gate_order_and_bootstrap_handoff_succeed)
 	}
 	EXPECT_EQ(processes.terminated_names, (std::vector<std::string>{"cp", "dp"}));
 	EXPECT_EQ(processes.termination_timeouts, (std::vector<int>{37, 37}));
+}
+
+/** @brief Give the optional network listener and identity only to CP, retaining both local sockets. */
+TEST(photon_startup, remote_administration_is_an_additional_cp_listener)
+{
+	auto spec = valid_startup_spec();
+	spec.cp_listeners.network = kinetum::common::network_control_endpoint{
+		"127.0.0.1:7443",
+		{"/etc/kinetum/server.pem", "/etc/kinetum/server.key", "/etc/kinetum/operator-ca.pem"}};
+	manual_readiness_clock clock;
+	fake_startup_process_controller processes;
+	scripted_health_observer observer(
+		{healthy(health_response::STATE_CONTROL_READY), healthy(health_response::STATE_PACKET_READY)});
+	auto result = start_supervised_children(spec, observer, processes, clock);
+	if constexpr (KINETUM_TEST_INFO_ENABLE_TLS == 0) {
+		ASSERT_FALSE(result.is_ok());
+		EXPECT_TRUE(processes.spawns.empty());
+		return;
+	}
+	ASSERT_TRUE(result.is_ok()) << result.error().message();
+	supervised_pair_owner owner(std::move(result).value(), std::move(spec), restart_policy::NEVER, processes);
+	ASSERT_EQ(processes.spawns.size(), 2U);
+	const auto &dp = processes.spawns[0].argv;
+	const auto &cp = processes.spawns[1].argv;
+	const std::array<std::string_view, 8> remote{"--listen-addr", "127.0.0.1:7443",
+						     "--tls-cert",    "/etc/kinetum/server.pem",
+						     "--tls-key",     "/etc/kinetum/server.key",
+						     "--tls-ca",      "/etc/kinetum/operator-ca.pem"};
+	EXPECT_TRUE(std::ranges::none_of(dp, [&](const auto &arg) {
+		return std::ranges::find(remote, arg) != remote.end();
+	}));
+	ASSERT_GE(cp.size(), 3U);
+	EXPECT_EQ(cp[1], "--listen-addr");
+	EXPECT_EQ(cp[2], kinetum::common::CP_SOCKET_ENDPOINT);
+	EXPECT_FALSE(std::ranges::search(cp, remote).empty());
 }
 
 /** @brief Verify moving one child transfers rather than duplicates live authority. */
@@ -892,14 +893,10 @@ TEST(photon_startup, malformed_authority_fails_before_startup_side_effects)
 	EXPECT_TRUE(processes.events.empty());
 	EXPECT_EQ(observer.calls(), 0U);
 
-	const std::array<std::string supervised_startup_spec::*, 7> text_fields{
-		&supervised_startup_spec::dp_executable,
-		&supervised_startup_spec::cp_executable,
-		&supervised_startup_spec::bundle_root,
-		&supervised_startup_spec::dp_endpoint,
-		&supervised_startup_spec::cp_listen,
-		&supervised_startup_spec::config_store_dir,
-		&supervised_startup_spec::bootstrap_snapshot_path,
+	const std::array<std::string supervised_startup_spec::*, 6> text_fields{
+		&supervised_startup_spec::dp_executable,    &supervised_startup_spec::cp_executable,
+		&supervised_startup_spec::bundle_root,	    &supervised_startup_spec::dp_endpoint,
+		&supervised_startup_spec::config_store_dir, &supervised_startup_spec::bootstrap_snapshot_path,
 	};
 	for (const auto field : text_fields) {
 		auto nul_spec = valid_startup_spec();
@@ -1068,6 +1065,7 @@ TEST(photon_startup, dp_failure_restarts_complete_pair_through_bundle_and_readin
 	ASSERT_EQ(processes.spawns.size(), 2u);
 	EXPECT_EQ(processes.spawns[0].argv, expected_dp);
 	EXPECT_EQ(processes.spawns[1].name, "cp");
+	EXPECT_EQ(observer.observed_pids(), (std::vector<int>{replacement.dp.pid, replacement.dp.pid}));
 	EXPECT_EQ(replacement.restart_count, 1u);
 	EXPECT_TRUE(replacement.dp.is_running());
 	EXPECT_TRUE(replacement.cp.is_running());
@@ -1095,6 +1093,7 @@ TEST(photon_startup, cp_failure_restarts_complete_pair_through_bundle_and_readin
 	EXPECT_EQ(processes.spawns[0].name, "dp");
 	EXPECT_EQ(processes.spawns[1].name, "cp");
 	EXPECT_EQ(observer.calls(), 2u);
+	EXPECT_EQ(observer.observed_pids(), (std::vector<int>{replacement.dp.pid, replacement.dp.pid}));
 	EXPECT_EQ(replacement.restart_count, 1u);
 	EXPECT_TRUE(replacement.dp.is_running());
 	EXPECT_TRUE(replacement.cp.is_running());

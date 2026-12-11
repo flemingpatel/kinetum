@@ -54,6 +54,7 @@
 #include "src/common/status.hpp"
 #include "src/common/status_or.hpp"
 #include "src/common/version.hpp"
+#include "tests/control_socket_fixture.hpp"
 
 /** @brief Process environment inherited by isolated kinetumctl children. */
 extern char **environ;
@@ -554,9 +555,9 @@ class poisoned_stats_service final : public kinetum::control::v1::ControlService
 	 * @brief Return one configured status and payload relation.
 	 *
 	 * @param context gRPC server context; unused.
-	 * @param request Statistics request; unused.
+	 * @param request Statistics request recorded for comparison across attempts.
 	 * @param response Response receiving the selected exact or contradictory shape.
-	 * @return Transport success so application admission is the only gate.
+	 * @return Scripted transport error, or OK with the selected application response.
 	 */
 	grpc::Status GetStats(grpc::ServerContext *context, const kinetum::control::v1::StatsRequest *request,
 			      kinetum::control::v1::StatsResponse *response) override
@@ -660,25 +661,18 @@ class poisoned_stats_service final : public kinetum::control::v1::ControlService
 /** @brief Fixture owning one in-process fake CP server. */
 class KinetumctlStatsTest : public ::testing::Test {
     protected:
-	/** @brief Start the fake on one OS-assigned loopback port. */
+	/** @brief Start the fake with an admitted local operator socket. */
 	void SetUp() override
 	{
-		grpc::ServerBuilder builder;
-		int selected_port = 0;
-		builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-		builder.RegisterService(&service_);
-		server_ = builder.BuildAndStart();
-		ASSERT_NE(server_, nullptr);
-		ASSERT_GT(selected_port, 0);
-		endpoint_ = "127.0.0.1:" + std::to_string(selected_port);
+		const auto started = server_.start(service_);
+		ASSERT_TRUE(started.is_ok()) << started.message();
+		endpoint_ = server_.endpoint();
 	}
 
 	/** @brief Stop the fake after every spawned client has exited. */
 	void TearDown() override
 	{
-		if (server_ != nullptr) {
-			server_->Shutdown();
-		}
+		server_.stop();
 	}
 
 	/**
@@ -711,9 +705,9 @@ class KinetumctlStatsTest : public ::testing::Test {
 		EXPECT_EQ(service_.calls.load(std::memory_order_relaxed), calls_before + 2u);
 	}
 
-	poisoned_stats_service service_;	///< Exact fake service implementation.
-	std::unique_ptr<grpc::Server> server_;	///< Owned in-process server.
-	std::string endpoint_;			///< Exact loopback endpoint selected by gRPC.
+	poisoned_stats_service service_;		///< Exact fake service implementation.
+	kinetum::test::control_socket_fixture server_;	///< Owned CP endpoint.
+	std::string endpoint_;				///< Exact socket endpoint selected for the fixture.
 };
 
 /** @brief Verify ordinary and payload-bearing failures reach neither formatter. */
@@ -791,6 +785,16 @@ TEST_F(KinetumctlStatsTest, mixed_retry_exhaustion_stops_at_the_shared_attempt_l
 	EXPECT_LE(result->standard_error.size(), MAX_STATS_DIAGNOSTIC_BYTES);
 	EXPECT_EQ(std::count(result->standard_error.begin(), result->standard_error.end(), '\n'), 1);
 	EXPECT_NE(result->standard_error.find("application status 4"), std::string::npos);
+
+	service_.calls.store(0u);
+	service_.script = {{.transport = grpc::StatusCode::UNAVAILABLE}};
+	const auto unavailable = run_kinetumctl(endpoint_, {"stats"}, 0);
+	ASSERT_TRUE(unavailable.is_ok()) << unavailable.error().message();
+	EXPECT_EQ(unavailable->exit_code, 1);
+	EXPECT_EQ(service_.calls.load(), 1u);
+	EXPECT_TRUE(unavailable->standard_output.empty());
+	EXPECT_EQ(unavailable->standard_error, "statistics transport failed: Control plane unavailable at '" +
+						       endpoint_ + "': scripted transport failure\n");
 }
 
 /** @brief Invalid transient envelopes and terminal application errors never use remaining attempts. */
@@ -884,13 +888,9 @@ class retrying_set_config_service final : public kinetum::control::v1::ControlSe
 TEST(kinetumctl_mutation, generated_idempotency_key_is_stable_across_retry)
 {
 	retrying_set_config_service service;
-	grpc::ServerBuilder builder;
-	int selected_port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	ASSERT_GT(selected_port, 0);
+	kinetum::test::control_socket_fixture server;
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
 
 	const auto snapshot_path =
 		std::filesystem::temp_directory_path() /
@@ -904,13 +904,13 @@ TEST(kinetumctl_mutation, generated_idempotency_key_is_stable_across_retry)
 		output.close();
 		ASSERT_TRUE(output.good());
 	}
-	const std::string endpoint = "127.0.0.1:" + std::to_string(selected_port);
+	const std::string endpoint = server.endpoint();
 	auto result_or = run_kinetumctl(endpoint, {"set-config", snapshot_path.string()}, 1);
 	service.malformed_success.store(true, std::memory_order_release);
 	auto malformed_or = run_kinetumctl(endpoint, {"set-config", snapshot_path.string()}, 0);
 	std::error_code remove_error;
 	(void)std::filesystem::remove(snapshot_path, remove_error);
-	server->Shutdown();
+	server.stop();
 	ASSERT_TRUE(result_or.is_ok()) << result_or.error().message();
 	EXPECT_EQ(result_or->exit_code, 0) << result_or->standard_error;
 	ASSERT_TRUE(malformed_or.is_ok()) << malformed_or.error().message();
@@ -1038,14 +1038,10 @@ class retrying_policy_service final : public kinetum::control::v1::ControlServic
 TEST(kinetumctl_mutation, guardrails_policy_and_key_are_exact_across_transport_retry)
 {
 	retrying_policy_service service;
-	grpc::ServerBuilder builder;
-	int selected_port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	ASSERT_GT(selected_port, 0);
-	const std::string endpoint = "127.0.0.1:" + std::to_string(selected_port);
+	kinetum::test::control_socket_fixture server;
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
+	const std::string endpoint = server.endpoint();
 	auto result_or = run_kinetumctl(endpoint,
 					{"guardrails", "on", "--poll-ms", "1000", "--window-ms", "30000",
 					 "--max-drop-ratio", "0.05", "--min-tx-ratio", "0.70", "--min-packets", "1000"},
@@ -1059,7 +1055,7 @@ TEST(kinetumctl_mutation, guardrails_policy_and_key_are_exact_across_transport_r
 						   {"guardrails", "on", "--poll-ms", "1000", "--window-ms", "30000",
 						    "--max-drop-ratio", "0.05", "--min-tx-ratio", "0.70"},
 						   0);
-	server->Shutdown();
+	server.stop();
 	ASSERT_TRUE(result_or.is_ok()) << result_or.error().message();
 	EXPECT_EQ(result_or->exit_code, 0) << result_or->standard_error;
 	ASSERT_TRUE(independent_window_or.is_ok()) << independent_window_or.error().message();
@@ -1091,21 +1087,17 @@ TEST(kinetumctl_mutation, guardrails_policy_and_key_are_exact_across_transport_r
 TEST(kinetumctl_mutation, confirmation_identity_and_key_are_exact_across_transport_retry)
 {
 	retrying_policy_service service;
-	grpc::ServerBuilder builder;
-	int selected_port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	ASSERT_GT(selected_port, 0);
-	const std::string endpoint = "127.0.0.1:" + std::to_string(selected_port);
+	kinetum::test::control_socket_fixture server;
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
+	const std::string endpoint = server.endpoint();
 	auto result_or = run_kinetumctl(endpoint, {"confirm", "snapshot.zero", "--epoch", "7", "--revision", "0"}, 1);
 	auto reserved_epoch_or = run_kinetumctl(
 		endpoint, {"confirm", "snapshot.zero", "--epoch", std::to_string(UINT64_MAX), "--revision", "0"}, 0);
 	service.zero_confirm_remaining.store(true, std::memory_order_release);
 	auto malformed_or =
 		run_kinetumctl(endpoint, {"confirm", "snapshot.zero", "--epoch", "7", "--revision", "0"}, 0);
-	server->Shutdown();
+	server.stop();
 	ASSERT_TRUE(result_or.is_ok()) << result_or.error().message();
 	EXPECT_EQ(result_or->exit_code, 0) << result_or->standard_error;
 	ASSERT_TRUE(reserved_epoch_or.is_ok()) << reserved_epoch_or.error().message();
@@ -1245,14 +1237,10 @@ class complete_cli_surface_service final : public kinetum::control::v1::ControlS
 TEST(kinetumctl_surface, listing_active_rollback_and_health_are_exact)
 {
 	complete_cli_surface_service service;
-	grpc::ServerBuilder builder;
-	int selected_port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	ASSERT_GT(selected_port, 0);
-	const std::string endpoint = "127.0.0.1:" + std::to_string(selected_port);
+	kinetum::test::control_socket_fixture server;
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
+	const std::string endpoint = server.endpoint();
 	const std::array<std::vector<std::string>, 4> COMMANDS{{
 		{"list-snapshots", "--page-size", "1", "--format", "json"},
 		{"get-active", "--format", "json"},
@@ -1266,7 +1254,7 @@ TEST(kinetumctl_surface, listing_active_rollback_and_health_are_exact)
 		EXPECT_FALSE(result_or->standard_output.empty());
 		EXPECT_TRUE(result_or->standard_error.empty()) << result_or->standard_error;
 	}
-	server->Shutdown();
+	server.stop();
 }
 
 /** @brief Exact DP health producer with independently selectable logging evidence. */
@@ -1319,13 +1307,10 @@ class dp_health_service final : public kinetum::dataplane::v1::DataplaneService:
 TEST(kinetumctl_surface, dp_health_validates_logging_without_changing_readiness)
 {
 	dp_health_service service;
-	grpc::ServerBuilder builder;
-	int selected_port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	const std::string endpoint = "127.0.0.1:" + std::to_string(selected_port);
+	kinetum::test::control_socket_fixture server(kinetum::common::control_role::DP);
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
+	const std::string endpoint = server.endpoint();
 	const std::vector<std::string> COMMAND{"health", "--service", "dp", "--format", "json"};
 	auto available = run_kinetumctl(endpoint, COMMAND, 0);
 	service.unavailable.store(true, std::memory_order_release);
@@ -1333,7 +1318,7 @@ TEST(kinetumctl_surface, dp_health_validates_logging_without_changing_readiness)
 	service.omit_presence.store(true, std::memory_order_release);
 	auto malformed = run_kinetumctl(endpoint, COMMAND, 0);
 	auto implicit_endpoint = run_kinetumctl(endpoint, COMMAND, 0, false);
-	server->Shutdown();
+	server.stop();
 	ASSERT_TRUE(available.is_ok());
 	EXPECT_EQ(available->exit_code, 0) << available->standard_error;
 	EXPECT_NE(available->standard_output.find("STATE_PACKET_READY"), std::string::npos);

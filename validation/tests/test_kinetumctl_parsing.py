@@ -12,6 +12,7 @@ from kinetum_validation.engine.json_contract import (
     JsonContractError,
     parse_exact_json_object,
 )
+from kinetum_validation.config.types import CONSTANTS
 from kinetum_validation.process.kinetumctl import KinetumCtl
 from kinetum_validation.process.response_reader import parse_stats_json
 from kinetum_validation.process.telemetry import StatsSelection
@@ -58,7 +59,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
             ]),
         ):
             with self.subTest(selection=selection):
-                client = KinetumCtl(Path("/opt/kinetum"))
+                client = KinetumCtl(Path("/opt/kinetum"), CONSTANTS.CP_ENDPOINT)
                 invoke = AsyncMock(return_value=(1, "", "statistics unavailable"))
                 client._run = invoke  # pylint: disable=protected-access
                 result = await client.get_stats(selection)
@@ -84,7 +85,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
                         ]}
                         for index in range(count)
                     ]}
-                client = KinetumCtl(Path("/opt/kinetum"))
+                client = KinetumCtl(Path("/opt/kinetum"), CONSTANTS.CP_ENDPOINT)
                 client._run = AsyncMock(return_value=(0, json.dumps(payload), ""))  # pylint: disable=protected-access
                 result = await client.get_stats(StatsSelection(include_topology_stats=selected))
                 self.assertEqual(result.success, not selected or included, result.diagnostic)
@@ -94,7 +95,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             snapshot = Path(directory) / "snapshot.pbtxt"
             snapshot.write_text('snapshot_id: "snap"\n', encoding="utf-8")
-            client = KinetumCtl(Path(directory))
+            client = KinetumCtl(Path(directory), CONSTANTS.CP_ENDPOINT)
             client._run = AsyncMock(return_value=(  # pylint: disable=protected-access
                 0,
                 json.dumps({
@@ -145,7 +146,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirm_always_supplies_epoch_revision_and_one_call(self) -> None:
         """Confirm has no optional identity or wildcard path."""
-        client = KinetumCtl(Path("/runtime"))
+        client = KinetumCtl(Path("/runtime"), CONSTANTS.CP_ENDPOINT)
         invocation = AsyncMock(return_value=(
             0,
             json.dumps({
@@ -200,7 +201,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
 
     async def test_rollback_success_carries_identity_without_diagnostic(self) -> None:
         """A successful rollback result carries no failure-output residue."""
-        client = KinetumCtl(Path("/runtime"))
+        client = KinetumCtl(Path("/runtime"), CONSTANTS.CP_ENDPOINT)
         client._run = AsyncMock(return_value=(  # pylint: disable=protected-access
             0,
             json.dumps({
@@ -222,7 +223,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_active_returns_exact_module_content(self) -> None:
         """Rollback validation can compare canonical module bytes directly."""
-        client = KinetumCtl(Path("/runtime"))
+        client = KinetumCtl(Path("/runtime"), CONSTANTS.CP_ENDPOINT)
         response = {
             "status": {"error_code": "ERROR_CODE_OK"},
             "snapshot": {
@@ -280,7 +281,7 @@ class TestKinetumctlMutationIdentity(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             binary.chmod(0o755)
-            client = KinetumCtl(runtime_root)
+            client = KinetumCtl(runtime_root, CONSTANTS.CP_ENDPOINT)
 
             return_code, stdout, stderr = await client._run(  # pylint: disable=protected-access
                 "health"

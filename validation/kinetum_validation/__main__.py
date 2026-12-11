@@ -71,6 +71,7 @@ from .config.types import (
     TestConfig,
     TestType,
     TrafficEndpointConfig,
+    control_socket_directories,
     epoch_window_has_capacity,
     packet_shape_errors,
     timed_packet_count_fits,
@@ -260,15 +261,13 @@ def parse_args() -> argparse.Namespace:
     )
     process_group.add_argument(
         "--dp-endpoint",
-        type=str,
-        default=CONSTANTS.DP_ENDPOINT,
-        help=f"DP gRPC endpoint (default: {CONSTANTS.DP_ENDPOINT})",
+        action="append", metavar="unix:/path",
+        help=f"Private DP socket (default: {CONSTANTS.DP_ENDPOINT})",
     )
     process_group.add_argument(
         "--cp-endpoint",
-        type=str,
-        default=CONSTANTS.CP_ENDPOINT,
-        help=f"CP gRPC endpoint (default: {CONSTANTS.CP_ENDPOINT})",
+        action="append", metavar="unix:/path",
+        help=f"Local CP socket (default: {CONSTANTS.CP_ENDPOINT})",
     )
 
     # Epoch configuration
@@ -331,7 +330,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    def single_endpoint(values: list[str] | None, option: str, default: str) -> str:
+        """Resolve one role override and reject repeated occurrences."""
+        if values and len(values) != 1:
+            parser.error(f"{option} may be supplied only once")
+        return values[0] if values else default
+
     args = parser.parse_args()
+    args.cp_endpoint = single_endpoint(args.cp_endpoint, "--cp-endpoint", CONSTANTS.CP_ENDPOINT)
+    args.dp_endpoint = single_endpoint(args.dp_endpoint, "--dp-endpoint", CONSTANTS.DP_ENDPOINT)
     if args.num_flows is None:
         args.num_flows = TestType(args.test_type.replace("-", "_")).default_num_flows
     return args
@@ -446,18 +453,6 @@ def _validate_numeric_args(
                 raise ipaddress.AddressValueError(value)
         except ipaddress.AddressValueError:
             errors.append(f"{option} must be canonical dotted-decimal IPv4")
-    for option, value in (
-        ("--dp-endpoint", args.dp_endpoint),
-        ("--cp-endpoint", args.cp_endpoint),
-    ):
-        if (
-            not value
-            or len(value.encode("utf-8")) > 512
-            or not value.isprintable()
-            or any(character.isspace() for character in value)
-            or value.startswith("-")
-        ):
-            errors.append(f"{option} must be one bounded printable endpoint")
 
 
 def validate_args(args: argparse.Namespace) -> bool:
@@ -490,6 +485,10 @@ def validate_args(args: argparse.Namespace) -> bool:
         args, backend_type, backend_profile, errors,
     )
     _validate_numeric_args(args, backend_type, stream_topology, errors)
+    try:
+        control_socket_directories(args.cp_endpoint, args.dp_endpoint)
+    except ValueError as error:
+        errors.append(str(error))
     if not args.output_dir.is_absolute():
         errors.append("--output-dir must be absolute")
 

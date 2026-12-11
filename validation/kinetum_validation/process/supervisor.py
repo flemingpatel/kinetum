@@ -13,11 +13,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, TextIO
 
-from ..config.types import CONSTANTS, ProcessConfig
+from ..config.types import CONSTANTS, ProcessConfig, control_socket_directories
 from ..config.logger import log_info, log_warn
 from .installation import (
     is_symlink_free_directory,
@@ -25,6 +26,54 @@ from .installation import (
 )
 from .system_tools import exact_subprocess_environment
 from .kinetumctl import KinetumCtl
+
+
+def _private_directory(parent: int, name: str, *, exist_ok: bool = False) -> int:
+    """Return a descriptor for a caller-owned 0700 directory under parent.
+
+    The caller closes the descriptor. An existing child must already have that
+    owner and mode and is accepted only when exist_ok is set.
+    """
+    created = False
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent)
+        created = True
+    except FileExistsError:
+        if not exist_ok:
+            raise
+    fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if created:
+            # The creation mask may remove read permission. Set the mode on the pinned directory.
+            os.chmod(f"/proc/self/fd/{fd}", 0o700)
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise RuntimeError("kit directory has the wrong owner or mode")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _prepare_control_directories(config: ProcessConfig) -> None:
+    """Provision only standard kit paths under the live run owner's system lock."""
+    cp_dir, dp_dir = control_socket_directories(config.cp_endpoint, config.dp_endpoint)
+    roles = [role for role, selected, default in (
+        (cp_dir, config.cp_endpoint, CONSTANTS.CP_ENDPOINT), (dp_dir, config.dp_endpoint, CONSTANTS.DP_ENDPOINT)
+    ) if selected == default]
+    if not roles:
+        return
+    base = roles[0].parent
+    with contextlib.ExitStack() as stack:
+        root_fd = os.open(base.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, root_fd)
+        root_info = os.fstat(root_fd)
+        if root_info.st_uid != 0 or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise RuntimeError("untrusted parent of kit control directories")
+        base_fd = _private_directory(root_fd, base.name, exist_ok=True)
+        stack.callback(os.close, base_fd)
+        for role in roles:
+            os.close(_private_directory(base_fd, role.name, exist_ok=True))
 
 
 class AsyncProcessSupervisor:
@@ -97,10 +146,15 @@ class AsyncProcessSupervisor:
 
         if not is_symlink_free_directory(self.output_dir):
             raise RuntimeError("validation output root is not exact")
+        _prepare_control_directories(self.config)
         cp_store_dir = self.output_dir / "cp_store"
-        cp_store_dir.mkdir(mode=0o700)
         log_dir = self.output_dir / "logs"
-        log_dir.mkdir(mode=0o700)
+        output_fd = os.open(self.output_dir, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            for directory in (cp_store_dir, log_dir):
+                os.close(_private_directory(output_fd, directory.name))
+        finally:
+            os.close(output_fd)
 
         cmd = [
             str(photon),

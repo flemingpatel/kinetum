@@ -114,10 +114,10 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     O->PH: bundle + durable CP-store path
     PH->PH: admit sibling images, signals, logging, and bundle
     PH->DP: spawn with verified bundle root
-    DP->DP: block termination/reopen signals and create control event loop
+    DP->DP: block termination/reopen signals, create control event loop\nand lock private socket directory
     DP->DP: independently verify bundle and retain compiled topology
     DP->DP: Quark proves CPU, NUMA, and memory requirements
-    DP->DP: admit logging, native capture, and TLS
+    DP->DP: admit logging and native capture
     DP->PR: authenticate and load required provider components
     PR-->DP: sealed component catalog
     DP->DP: create coordinator and module contexts\nconstruct lifecycle owners; invoke INIT
@@ -128,13 +128,13 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     PR->TX: configure queue and accepted storage set
     PR-->DP: complete provider generation
     DP->DP: construct worker kernels, queues, boundaries, and telemetry
-    DP->DP: start cold services and publish CONTROL_READY
-    PH->DP: bounded Health polling
+    DP->DP: start cold services and publish runtime CONTROL_READY\nbind and verify the private socket before serving that state
+    PH->DP: verify peer PID on connected socket; bounded Health polling
     DP-->PH: CONTROL_READY with admitted runtime identity
     PH->CP: spawn with verified snapshot path and plan hash
 
     note over O,S: BOOTSTRAP EPOCH E
-    CP->CP: admit startup files, signals, logging, and durable store
+    CP->CP: admit signals, logging and startup files\nbind local and optional mTLS listeners before opening store
     CP->DP: Health before fresh import
     DP-->CP: CONTROL_READY
     CP->CP: persist Bootstrap content, epoch E, and allocator watermarks
@@ -155,14 +155,17 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     DP->PR: activate complete driver set
     PR-->DP: ingress activated
     DP->DP: publish PACKET_READY
-    DP->W0: release packet body
-    DP->W1: release packet body
-    DP->W2: release packet body
-    DP-->CP: Bootstrap COMPLETE with restored identity
-    CP->CP: start mutation worker, guardrails, and RPC service
-    PH->DP: bounded Health polling
-    DP-->PH: PACKET_READY with same runtime identity
-    PH->PH: supervise pair
+    par Complete Bootstrap and open CP to operator calls
+        DP->W0: release packet body
+        DP->W1: release packet body
+        DP->W2: release packet body
+        DP-->CP: Bootstrap COMPLETE with restored identity
+        CP->CP: reconcile state, start mutation worker and guardrails\npublish CP service state
+    else Photon observes DP packet readiness
+        PH->DP: Health on the private socket after checking the peer PID
+        DP-->PH: PACKET_READY with the same generation and expected worker count
+        PH->PH: supervise pair
+    end
 
     note over O,S: FORWARD A WAN0 PACKET AT EPOCH E
     W0->W0: reserve local role capacity
@@ -274,9 +277,9 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
 
 Photon and DP verify the bundle independently. CP owns durable configuration;
 DP owns packet execution; Photon owns process supervision. A pair restart
-repeats the same readiness gates after stopping CP before DP. Photon uses its
-configured plaintext endpoints, with loopback defaults; direct CP/DP launch
-exposes the documented TLS options.
+repeats the same readiness gates after stopping CP before DP. Photon and CP
+reach DP over its private socket. The local operator socket and optional mTLS
+listener serve the same CP state after reconciliation.
 
 ### End-to-end source anchors and detail
 
@@ -877,9 +880,10 @@ profiles are `fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt` and
 
 ## 5. Photon Supervision
 
-Photon admits a bundle, resolves sibling DP/CP images from its Linux process
-identity, and owns their startup, supervision, restart, and shutdown. Each
-child validates its own state; Photon does not choose configuration or providers.
+Photon resolves the sibling DP and CP images from its Linux process identity,
+sets up signals and logging, and verifies the bundle. It retains these launch
+settings for the first pair and any replacement. Each child validates its own
+inputs on every launch.
 
 ### Photon authorities and flow
 
@@ -888,17 +892,16 @@ child validates its own state; Photon does not choose configuration or providers
 skinparam linetype ortho
 skinparam nodesep 60
 skinparam ranksep 60
+state "Admit sibling images, signals, logging,\nnative capture and bundle" as ADMIT
 state "Start one supervised pair" as STARTUP {
-    state "Admit sibling images, bundle,\nsignals, logging, and native capture" as ADMIT
     state "Spawn DP\nStartup transaction owns it" as DP
     state "Wait for exact CONTROL_READY" as CONTROL
     CONTROL : STARTING / retryable transport: keep waiting
     state "Spawn CP\nVerified snapshot + plan hash + store" as CP
     state "Wait for exact PACKET_READY\nCheck both children and runtime identity" as PACKET
     PACKET : CONTROL_READY / retryable transport: keep waiting
-    PACKET : Require the same runtime and worker population
-    [*] --> ADMIT
-    ADMIT --> DP
+    PACKET : Match the runtime generation and expected worker count
+    [*] --> DP
     DP --> CONTROL
     CONTROL --> CP : exact CONTROL_READY
     CP --> PACKET
@@ -907,9 +910,9 @@ state "Pair owner\nCheck children and wait for signal / interval" as RUNNING
 RUNNING : SIGINT / SIGTERM or process-observation error: cleanup
 state "Reopen own logs\nForward SIGUSR1 to both children" as REOPEN
 state "Retain child status\nStop and reap the complete pair" as RETIRE
-RETIRE : If cleanup fails, retain ownership
-RETIRE : for the final cleanup attempt
-RETIRE : Complete reap permits the restart decision
+RETIRE : Cleanup error: retain handles for final cleanup
+RETIRE : After a complete reap, restart requires ON_FAILURE,
+RETIRE : a nonzero exit and a count below UINT32_MAX.
 state RESTART <<choice>>
 state "Terminate and reap owned CP before DP" as CLEAN
 state REAP <<choice>>
@@ -917,7 +920,8 @@ state "Exit 0 for requested cancellation\nOtherwise exit 1" as EXIT
 state "Fail stop with raw diagnostic" as FATAL
 state "Exit 1" as FAIL
 
-[*] --> STARTUP
+[*] --> ADMIT
+ADMIT --> STARTUP
 PACKET ---> RUNNING : exact PACKET_READY
 STARTUP --> CLEAN : spawn failure or gate error\nchild exit or cancellation\ndeadline expired
 RUNNING --> REOPEN : SIGUSR1
@@ -926,7 +930,7 @@ RUNNING -right-> CLEAN
 RUNNING --> RETIRE : observed child exit
 RETIRE --> RESTART
 RETIRE --> CLEAN
-RESTART -[norank]left-> STARTUP : ON_FAILURE\nnonzero exit\nrestart budget\navailable
+RESTART -[norank]left-> DP : replace
 RESTART --> FAIL : otherwise
 CLEAN --> REAP
 REAP --> EXIT : final reap proven
@@ -936,22 +940,31 @@ FAIL --> [*]
 @enduml
 ```
 
-Photon strips loader interposition variables from each child environment and
-uses `posix_spawn` with absolute images. It passes no provider selector, EAL
-command, loose plan, or module path. Each readiness gate has per-RPC and total
-deadlines; unknown or regressing states fail it.
+Both checks call DP's `Health` over its private socket. On each attempt Photon
+verifies the peer PID on the same connection it uses for the RPC. The first
+check waits through `STARTING`, the second through `CONTROL_READY`. Both
+retry transient transport failures within their per-call and overall deadlines.
+An unexpected state or application error ends startup. Photon rechecks that
+DP is alive after the first target reply and that both children are alive
+after the second. The runtime generation and expected worker count must match
+across both replies.
 
 ### Photon cross-component invariants
 
-- `CONTROL_READY` starts CP; `PACKET_READY` starts steady pair
-  ownership. Neither gate is inferred from time.
-- Any incomplete startup cleans up CP before DP.
-- A restart replaces the complete pair; CP is never restarted alone against an
-  unowned live DP generation.
-- A final unproved child reap terminates Photon rather than discarding process
-  authority.
-- The supervised child command has no TLS forwarding surface. Operators needing
-  CP/DP TLS use direct process orchestration and the exact binary flags.
+- Photon uses absolute images with `posix_spawn` and removes `LD_*` variables
+  from child environments. Provider and module choices come from the bundle.
+- Photon passes optional network credential paths only to CP. CP binds its
+  local socket and any mTLS listener before bootstrap. Operator calls become
+  available after CP reconciliation and guardrails startup. Photon can observe
+  DP packet readiness before CP reaches that point.
+- Photon uses the child exit statuses observed during supervision, before
+  cleanup. Replacement requires `--restart-on-failure`, a nonzero observed
+  exit and room in the restart counter. A failed startup or replacement ends the run.
+- `SIGUSR1` requests log reopen for Photon and its children. A request during
+  startup is forwarded once the pair is running. `SIGINT` or `SIGTERM` exits
+  cleanly after shutdown. An unrecovered child exit or liveness error exits 1.
+- After a cleanup error Photon retains the child handles. If the final attempt
+  cannot prove they were reaped, Photon emits a diagnostic and terminates.
 
 ### Photon source anchors and detail
 
@@ -1764,11 +1777,11 @@ participant "Packet workers" as W
 participant "Control plane" as CP
 
 group Verify inputs and admit provider components
-    D->D: block termination/reopen signals\ncreate control event loop and wake descriptor
+    D->D: block termination/reopen signals\ncreate control event loop and lock the private role directory
     D->V: verify manifest, paths, plan, and bootstrap snapshot
     V-->D: sole compiled topology
     D->V: Quark live CPU / NUMA and host-memory proof
-    D->D: admit coordinator-CPU logging, native capture, and TLS\npreallocate coordinator mailbox
+    D->D: admit coordinator-CPU logging and native capture\npreallocate coordinator mailbox
     D->P: authenticate inventory before parsing metadata
     P->P: hold and inspect exact ELF / dependencies\nprove private closure before loading
     P->P: load required components\nvalidate descriptors and host-proof results
@@ -1784,7 +1797,7 @@ group Construct the complete cold generation
     D->D: allocate NUMA-local endpoint slabs, DATA/CUT/ACK,\ninput/future queues, holds, telemetry, and active state
     D->D: freeze kernel roots, tables, and scratch on owner NUMA\nbind activation, lifecycle records, readers, and certificate
     D->L: start planned services
-    D->D: revalidate complete generation; publish CONTROL_READY
+    D->D: check coordinator state and publish runtime CONTROL_READY\nbind and verify the socket, then admit control RPCs
     note over D,W: No packet source or worker packet body is open
 end
 group Bootstrap exact durable epoch E

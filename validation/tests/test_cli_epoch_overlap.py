@@ -100,6 +100,23 @@ def _installed_roots(tmpdir):
 class TestEpochOverlapCLI(unittest.TestCase):
     """Validate CLI admission for orchestrated TRex epoch-overlap runs."""
 
+    def test_local_control_endpoints_require_distinct_directories_and_single_overrides(self):
+        """Reject invalid or duplicate endpoints before a validation run can start Photon."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            roots = _installed_roots(tmpdir)
+            cp, dp = "unix:/tmp/cp/operator.sock", "unix:/tmp/dp/service.sock"
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(validation_cli.validate_args(_validation_args(*roots, "--cp-endpoint", cp,
+                                                                              "--dp-endpoint", dp)))
+                for endpoint in ("127.0.0.1:1", "unix:/tmp/dp/other.sock", "unix:/tmp/cp/../cp/x",
+                                 "unix:/tmp/cp/x%20", "unix:/tmp/cp/" + "x" * 108):
+                    with self.subTest(endpoint=endpoint):
+                        self.assertFalse(validation_cli.validate_args(_validation_args(
+                            *roots, "--cp-endpoint", endpoint, "--dp-endpoint", dp)))
+                for option, value in (("--cp-endpoint", cp), ("--dp-endpoint", dp)):
+                    with self.subTest(option=option), self.assertRaises(SystemExit):
+                        _validation_args(*roots, option, value, option, value)
+
     def test_old_epoch_timing_option_is_rejected_by_both_entry_points(self):
         """The initial-interval contract has one spelling and no transition-time alias."""
         with tempfile.TemporaryDirectory() as tmpdir:

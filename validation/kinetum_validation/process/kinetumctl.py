@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..config.logger import log_info, log_error
+from ..config.types import local_control_path
 from ..engine.json_contract import (
     JsonContractError,
     parse_exact_json_object,
@@ -538,27 +539,24 @@ def parse_health_ready(text: str, service: str) -> bool:
 
 class KinetumCtl:
     """
-    Async wrapper for kinetumctl CLI.
-
-    Provides async methods to interact with kinetum_cp via the
-    existing kinetumctl binary.
+    Run CP commands or direct DP health checks through the installed kinetumctl.
 
     Parameters
     ----------
     runtime_root : Path
         Exact installed runtime root containing bin/kinetumctl.
     endpoint : str
-        CP gRPC endpoint (host:port).
+        Exact local control socket selected for this role.
     """
 
     def __init__(
         self,
         runtime_root: Path,
-        endpoint: str = "127.0.0.1:50051",
+        endpoint: str,
     ) -> None:
-        """Bind one exact installed CLI image and CP endpoint."""
+        """Bind the installed CLI to a local service socket, rejecting invalid endpoints before use."""
         self.runtime_root = runtime_root
-        self.endpoint = endpoint
+        self.endpoint = f"unix:{local_control_path(endpoint)}"
         self._binary = runtime_root / "bin" / "kinetumctl"
 
     @property

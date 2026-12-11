@@ -10,19 +10,18 @@
  * management with epoch-consistent updates, exact observation, and guardrails.
  *
  * @par Architecture Overview
- * - Mutation RPCs first require a running control-loop authority
+ * - Published mutation RPCs require a running control-loop authority
  * - Admitted mutation RPCs translate wire requests into control_loop mutations
  * - The shared control_loop owns mutation ordering and published state
  * - Reads use config_store, control_loop state, or the DP stats backchannel
  * - Guardrails policy updates are published through the control_loop-owned RCU buffer
  *
  * @par Error Handling Strategy
- * - Ordinary non-null RPC calls return errors via response.status
- * - Those calls return gRPC OK; application errors use response.status.code
- * - A null response is a transport INVALID_ARGUMENT programming error
+ * - Before service publication, all nine RPCs return transport UNAVAILABLE
+ * - After publication, snapshot, guardrails and statistics calls return application outcomes in response.status
+ * - Null request or response pointers, and a missing GetStats context, are transport INVALID_ARGUMENT
  * - Response construction exhaustion is transport UNAVAILABLE with no
  *   authoritative partial payload; unexpected boundary exceptions terminate
- * - This enables rich error details and consistent error handling across languages
  *
  * @par Current Snapshot/Epoch Admission Flow
  * Packet-ready production admits SetConfigSnapshot through one durable typed
@@ -238,20 +237,26 @@ static kinetum::common::status map_successful_stats(const cp_published_state &cp
 }
 
 // =============================================================================
-// Construction
+// Service Publication and RPC Admission
 // =============================================================================
 
-control_service_impl::control_service_impl(config_store *store,
-					   std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_stub,
-					   control_loop &loop, const guardrails_runner *guardrails)
-	: store_(store)
-	, dp_(std::move(dp_stub))
-	, loop_(loop)
-	, guardrails_(guardrails)
+void control_service_impl::publish(config_store &store,
+				   std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_stub,
+				   control_loop &loop, const guardrails_runner *guardrails)
 {
-	// The single shared control_loop is injected from cp_main, ensuring one
-	// mutation authority for the entire CP. The runner consumes the loop's RCU
-	// policy projection; read RPCs consume the durable store directly.
+	if (state_) {
+		std::terminate();
+	}
+	published_.store(&state_.emplace(store, std::move(dp_stub), loop, guardrails), std::memory_order_release);
+}
+
+grpc::Status control_service_impl::admit_call_(const service_state *&state) const
+{
+	state = published_.load(std::memory_order_acquire);
+	if (state == nullptr) {
+		return grpc::Status(grpc::StatusCode::UNAVAILABLE, "starting");
+	}
+	return grpc::Status::OK;
 }
 
 // =============================================================================
@@ -263,13 +268,17 @@ grpc::Status control_service_impl::SetConfigSnapshot(grpc::ServerContext *contex
 						     const kinetum::control::v1::SetConfigSnapshotRequest *request,
 						     kinetum::control::v1::SetConfigSnapshotResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	// Null pointer safety checks
 	if (!request || !response) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
 	}
 	response->Clear();
-	if (!require_mutation_authority(loop_, response->mutable_status())) {
+	if (!require_mutation_authority(state->loop, response->mutable_status())) {
 		return mutation_response(__func__, request->snapshot().snapshot_id(), response->status());
 	}
 	const auto request_shape = validate_control_request(*request, "SetConfigSnapshotRequest");
@@ -312,7 +321,7 @@ try {
 			 request->confirm_timeout_ms());
 
 	// Submit to the control loop and wait for its exact result.
-	const auto result = loop_.submit(std::move(m));
+	const auto result = state->loop.submit(std::move(m));
 
 	// Map result to response
 	set_application_status(result.status, response->mutable_status());
@@ -337,6 +346,10 @@ grpc::Status control_service_impl::ListSnapshots(grpc::ServerContext *context,
 						 const kinetum::control::v1::ListSnapshotsRequest *request,
 						 kinetum::control::v1::ListSnapshotsResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	if (request == nullptr || response == nullptr) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
@@ -355,7 +368,7 @@ try {
 		return grpc::Status::OK;
 	}
 
-	const auto page_or = store_->list_snapshot_page(request->page_size(), request->page_token());
+	const auto page_or = state->store.list_snapshot_page(request->page_size(), request->page_token());
 	if (!page_or.is_ok()) {
 		set_application_status(page_or.error(), response->mutable_status());
 		return grpc::Status::OK;
@@ -382,6 +395,10 @@ grpc::Status control_service_impl::GetActiveSnapshot(grpc::ServerContext *contex
 						     const kinetum::control::v1::GetActiveSnapshotRequest *request,
 						     kinetum::control::v1::GetActiveSnapshotResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	if (request == nullptr || response == nullptr) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
@@ -393,7 +410,7 @@ try {
 		return grpc::Status::OK;
 	}
 
-	const auto snap_or = store_->active_snapshot();
+	const auto snap_or = state->store.active_snapshot();
 	if (!snap_or.is_ok()) {
 		set_application_status(snap_or.error(), response->mutable_status());
 		return grpc::Status::OK;
@@ -415,13 +432,17 @@ grpc::Status control_service_impl::Rollback(grpc::ServerContext *context,
 					    const kinetum::control::v1::RollbackRequest *request,
 					    kinetum::control::v1::RollbackResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	// Null pointer safety checks
 	if (!request || !response) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
 	}
 	response->Clear();
-	if (!require_mutation_authority(loop_, response->mutable_status())) {
+	if (!require_mutation_authority(state->loop, response->mutable_status())) {
 		return mutation_response(__func__, request->snapshot_id(), response->status());
 	}
 	const auto request_shape = validate_control_request(*request, "RollbackRequest");
@@ -479,7 +500,7 @@ try {
 			 request->snapshot_id(), request->module_ids_size());
 
 	// Submit to the control loop and wait for its exact result.
-	const auto result = loop_.submit(std::move(m));
+	const auto result = state->loop.submit(std::move(m));
 
 	// Map result to response
 	set_application_status(result.status, response->mutable_status());
@@ -509,13 +530,17 @@ grpc::Status control_service_impl::ConfirmConfig(grpc::ServerContext *context,
 						 const kinetum::control::v1::ConfirmConfigRequest *request,
 						 kinetum::control::v1::ConfirmConfigResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	// Null pointer safety checks
 	if (!request || !response) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
 	}
 	response->Clear();
-	if (!require_mutation_authority(loop_, response->mutable_status())) {
+	if (!require_mutation_authority(state->loop, response->mutable_status())) {
 		return mutation_response(__func__, request->snapshot_id(), response->status());
 	}
 	const auto request_shape = validate_control_request(*request, "ConfirmConfigRequest");
@@ -548,7 +573,7 @@ try {
 			 request->revision(), request->epoch());
 
 	// Submit to the control loop and wait for its exact result.
-	const auto result = loop_.submit(std::move(m));
+	const auto result = state->loop.submit(std::move(m));
 
 	// Map result to response
 	set_application_status(result.status, response->mutable_status());
@@ -582,13 +607,17 @@ grpc::Status control_service_impl::ConfigureGuardrails(grpc::ServerContext *cont
 						       const kinetum::control::v1::ConfigureGuardrailsRequest *request,
 						       kinetum::control::v1::ConfigureGuardrailsResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	// Null pointer safety checks
 	if (!request || !response) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
 	}
 	response->Clear();
-	if (!require_mutation_authority(loop_, response->mutable_status())) {
+	if (!require_mutation_authority(state->loop, response->mutable_status())) {
 		return mutation_response(__func__, {}, response->status());
 	}
 	const auto request_shape = validate_control_request(*request, "ConfigureGuardrailsRequest");
@@ -610,9 +639,7 @@ try {
 	}
 	const auto &policy = request->policy();
 
-	// -------------------------------------------------------------------------
-	// Strict Validation (shared with startup path - single authority)
-	// -------------------------------------------------------------------------
+	// Startup and live updates apply the same guardrails policy checks.
 	const auto validate_status = validate_guardrails_policy(policy);
 	if (!validate_status.is_ok()) {
 		set_application_status(validate_status, response->mutable_status());
@@ -623,7 +650,7 @@ try {
 	KINETUM_LOG_INFO("cp", "cp.guardrails.requested", "expected_generation={}",
 			 request->expected_policy_generation());
 
-	const auto result = loop_.submit(std::move(m));
+	const auto result = state->loop.submit(std::move(m));
 
 	set_application_status(result.status, response->mutable_status());
 
@@ -643,13 +670,17 @@ try {
 }
 
 // =============================================================================
-// Monitoring and Statistics
+// Statistics, guardrails observations and service health
 // =============================================================================
 
 grpc::Status control_service_impl::GetStats(grpc::ServerContext *context,
 					    const kinetum::control::v1::StatsRequest *request,
 					    kinetum::control::v1::StatsResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	if (context == nullptr || request == nullptr || response == nullptr) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null context, request, or response");
 	}
@@ -659,8 +690,8 @@ try {
 		set_application_status(selection_status, response->mutable_status());
 		return grpc::Status::OK;
 	}
-	const auto cp_state_before = loop_.published_state();
-	auto active_before_or = store_->runtime_authority();
+	const auto cp_state_before = state->loop.published_state();
+	auto active_before_or = state->store.runtime_authority();
 	if (!active_before_or.is_ok()) {
 		const auto code = active_before_or.error().code() == kinetum::common::status_code::NOT_FOUND ?
 					  kinetum::common::status_code::UNAVAILABLE :
@@ -677,9 +708,7 @@ try {
 		return grpc::Status::OK;
 	}
 
-	// ---------------------------------------------------------------------
-	// Data Plane Statistics (via gRPC)
-	// ---------------------------------------------------------------------
+	// Forward the caller's selection to DP within the remaining deadline.
 	kinetum::dataplane::v1::StatsRequest dataplane_request;
 	dataplane_request.mutable_selection()->CopyFrom(request->selection());
 
@@ -695,7 +724,7 @@ try {
 	}
 	auto dataplane_context = grpc::ClientContext::FromServerContext(*context);
 	dataplane_context->set_deadline(deadline);
-	if (dp_ == nullptr) {
+	if (state->dp == nullptr) {
 		set_stats_failure(response, static_cast<int32_t>(kinetum::common::status_code::UNAVAILABLE),
 				  kinetum::common::v1::ERROR_CODE_UNAVAILABLE,
 				  "Data Plane statistics channel is unavailable");
@@ -704,7 +733,7 @@ try {
 
 	grpc::Status grpc_status;
 	try {
-		grpc_status = dp_->GetStats(dataplane_context.get(), dataplane_request, &dataplane_response);
+		grpc_status = state->dp->GetStats(dataplane_context.get(), dataplane_request, &dataplane_response);
 	} catch (const std::bad_alloc &) {
 		throw;
 	} catch (const std::length_error &) {
@@ -760,14 +789,14 @@ try {
 		return grpc::Status::OK;
 	}
 
-	auto active_or = store_->runtime_authority();
+	auto active_or = state->store.runtime_authority();
 	if (!active_or.is_ok()) {
 		set_stats_failure(response, static_cast<int32_t>(active_or.error().code()),
 				  kinetum::common::application_error_code(active_or.error().code()),
 				  "Control Plane active statistics configuration is unavailable");
 		return grpc::Status::OK;
 	}
-	const auto cp_state_after = loop_.published_state();
+	const auto cp_state_after = state->loop.published_state();
 	const bool same_active = same_active_runtime_authority(active_before_or.value(), active_or.value());
 	if (cp_state_before.revision != cp_state_after.revision ||
 	    cp_state_before.snapshot_id != cp_state_after.snapshot_id || !same_active) {
@@ -822,15 +851,15 @@ try {
 	std::terminate();
 }
 
-// =============================================================================
-// GetGuardrails Implementation
-// =============================================================================
-
 // Read the one durable policy record; unconfigured state is successful absence.
 grpc::Status control_service_impl::GetGuardrails(grpc::ServerContext *context,
 						 const kinetum::control::v1::GetGuardrailsRequest *request,
 						 kinetum::control::v1::GetGuardrailsResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	if (request == nullptr || response == nullptr) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
@@ -841,11 +870,11 @@ try {
 		set_application_status(request_shape, response->mutable_status());
 		return grpc::Status::OK;
 	}
-	auto policy_or = store_->guardrails_policy();
+	auto policy_or = state->store.guardrails_policy();
 	if (!policy_or.is_ok()) {
 		if (policy_or.error().code() == kinetum::common::status_code::NOT_FOUND) {
-			if (guardrails_ != nullptr) {
-				auto evaluation = guardrails_->evaluation();
+			if (state->guardrails != nullptr) {
+				auto evaluation = state->guardrails->evaluation();
 				if (evaluation.has_value() && evaluation->policy_generation() == 0u) {
 					const auto valid = kinetum::common::validate_guardrails_evaluation(*evaluation,
 													   nullptr, 0u);
@@ -871,11 +900,11 @@ try {
 	response->set_policy_generation(policy_or->generation);
 	response->set_policy_hash(reinterpret_cast<const char *>(policy_or->policy_hash.data()),
 				  policy_or->policy_hash.size());
-	if (guardrails_ != nullptr) {
-		auto before_or = store_->runtime_authority();
-		auto evaluation = guardrails_->evaluation();
-		auto after_or = store_->runtime_authority();
-		auto current_policy = store_->guardrails_policy();
+	if (state->guardrails != nullptr) {
+		auto before_or = state->store.runtime_authority();
+		auto evaluation = state->guardrails->evaluation();
+		auto after_or = state->store.runtime_authority();
+		auto current_policy = state->store.guardrails_policy();
 		bool matching = evaluation.has_value() && evaluation->policy_generation() == policy_or->generation &&
 				current_policy.is_ok() && current_policy->generation == policy_or->generation &&
 				current_policy->policy_hash == policy_or->policy_hash;
@@ -917,15 +946,14 @@ try {
 	std::terminate();
 }
 
-// =============================================================================
-// HealthCheck Implementation
-// =============================================================================
-
-// SERVING describes this control surface, not packet-runtime readiness.
 grpc::Status control_service_impl::HealthCheck(grpc::ServerContext *context,
 					       const kinetum::control::v1::HealthCheckRequest *request,
 					       kinetum::control::v1::HealthCheckResponse *response)
 try {
+	const service_state *state;
+	if (auto admission = admit_call_(state); !admission.ok()) {
+		return admission;
+	}
 	(void)context;
 	if (request == nullptr || response == nullptr) {
 		return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "null request or response");
@@ -940,10 +968,8 @@ try {
 	// readiness have independent fail-closed admission gates.
 	response->set_status(kinetum::control::v1::HealthCheckResponse::STATUS_SERVING);
 
-	// Version information
 	response->set_version(kinetum::common::KINETUM_VERSION_STRING);
 
-	// Calculate uptime in seconds
 	const auto now = std::chrono::steady_clock::now();
 	const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_);
 	response->set_uptime_seconds(uptime.count());

@@ -3,41 +3,27 @@
 
 /**
  * @file tls.cpp
- * @brief TLS/SSL utilities implementation.
+ * @brief Admit server and operator credentials for mutual TLS.
  * @author Fleming Patel
- *
- * Implements TLS credential creation for gRPC using file-based certificate
- * loading. Credential construction fails closed when TLS material is missing,
- * partial, unreadable, or fails strict validation.
- *
- * Security Considerations:
- * - TLS helpers never fall back to insecure credentials
- * - Callers that intentionally run plaintext must choose grpc::Insecure*
- *   credentials outside this module
- * - Partial TLS material is rejected before channel/server construction
- *
- * Strict prevalidation always checks:
- * - Self-signed certificate detection and rejection
- * - Certificate expiry validation (notBefore, notAfter)
- * - Key size minimums (RSA 2048, EC 256)
- *
- * Root CA material may be self-signed. Hostname verification belongs to the
- * gRPC TLS handshake.
  */
 
 #include "src/common/tls.hpp"
 
+#include <filesystem>
 #include <limits>
+#include <utility>
+
+#include <sys/stat.h>
 
 #include "src/common/file_io.hpp"
-#include "src/common/log.hpp"
+#include "src/common/held_file.hpp"
 
-// OpenSSL headers for certificate validation
 #if KINETUM_TLS_HELPERS_ENABLED
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 
 namespace kinetum::common
@@ -48,76 +34,22 @@ namespace
 
 #if KINETUM_TLS_HELPERS_ENABLED
 
-/**
- * @brief RAII wrapper for OpenSSL X509 certificate.
- */
-struct x509_deleter {
-	/**
-	 * @brief Release an OpenSSL X509 object.
-	 *
-	 * @param cert Certificate pointer returned by OpenSSL.
-	 */
-	void operator()(X509 *cert) const
-	{
-		X509_free(cert);
-	}
-};
-/** Sole parsed-certificate ownership with matching OpenSSL reclamation. */
-using x509_ptr = std::unique_ptr<X509, x509_deleter>;
+// =============================================================================
+// Certificate purpose, validity and key strength
+// =============================================================================
+
+/** @brief Sole owner of a decoded X.509 certificate. */
+using certificate = std::unique_ptr<X509, decltype(&X509_free)>;
+/** @brief Memory BIO borrowing an admitted PEM buffer. */
+using memory_bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
+/** @brief Sole owner of a decoded private key. */
+using private_key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 
 /**
- * @brief RAII wrapper for OpenSSL BIO.
- */
-struct bio_deleter {
-	/**
-	 * @brief Release an OpenSSL BIO object.
-	 *
-	 * @param bio BIO pointer returned by OpenSSL.
-	 */
-	void operator()(BIO *bio) const
-	{
-		BIO_free(bio);
-	}
-};
-/** Sole OpenSSL I/O-buffer ownership used while decoding TLS material. */
-using bio_ptr = std::unique_ptr<BIO, bio_deleter>;
-
-/**
- * @brief Return whether a byte count can be passed to OpenSSL int-sized APIs.
- *
- * @param size Byte count to validate.
- * @return true when size is representable as int, false otherwise.
- */
-bool fits_openssl_int_size(size_t size)
-{
-	return size <= static_cast<size_t>(std::numeric_limits<int>::max());
-}
-
-/**
- * @brief Parse PEM certificate string into X509 object.
- *
- * Rejects oversized input before calling OpenSSL APIs that accept byte counts
- * through int-sized parameters.
- *
- * @param pem_data PEM-encoded certificate bytes.
- * @return Parsed certificate on success, nullptr on parse or size failure.
- */
-x509_ptr parse_certificate(const std::string &pem_data)
-{
-	if (!fits_openssl_int_size(pem_data.size())) {
-		return nullptr;
-	}
-	bio_ptr bio(BIO_new_mem_buf(pem_data.data(), static_cast<int>(pem_data.size())));
-	if (!bio)
-		return nullptr;
-	return x509_ptr(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-}
-
-/**
- * @brief Check if certificate is self-signed (issuer == subject).
+ * @brief Check a certificate's issuer name and signature against its own public key.
  *
  * @param cert Certificate to inspect.
- * @return true when issuer and subject are identical, false otherwise.
+ * @return True for a self-signed certificate.
  */
 bool is_self_signed(X509 *cert)
 {
@@ -129,70 +61,29 @@ bool is_self_signed(X509 *cert)
 }
 
 /**
- * @brief Check if certificate is currently valid (not expired, not yet valid).
- *
- * @param cert Certificate to inspect.
- * @param[out] error_detail Optional reason string populated on failure.
- * @return true when the current wall clock is inside the certificate validity window.
+ * @brief Admit the certificate's complete validity interval against the system wall clock.
+ * @param cert Certificate being loaded.
+ * @return Time admission result.
  */
-bool is_certificate_time_valid(X509 *cert, std::string *error_detail = nullptr)
+status check_certificate_time(X509 *cert)
 {
-	const ASN1_TIME *not_before = X509_get0_notBefore(cert);
-	const ASN1_TIME *not_after = X509_get0_notAfter(cert);
-	if (not_before == nullptr || not_after == nullptr) {
-		if (error_detail != nullptr) {
-			*error_detail = "certificate validity interval is absent";
-		}
-		return false;
+	const auto *begin = X509_get0_notBefore(cert);
+	const auto *end = X509_get0_notAfter(cert);
+	if (!begin || !end) {
+		return status::invalid_argument("certificate validity interval is absent");
 	}
-
-	int day = 0;
-	int second = 0;
-
-	if (ASN1_TIME_diff(&day, &second, nullptr, not_before) != 1) {
-		if (error_detail != nullptr) {
-			*error_detail = "certificate notBefore value is malformed";
-		}
-		return false;
+	const int starts = X509_cmp_current_time(begin);
+	const int expires = X509_cmp_current_time(end);
+	if (starts == 0 || expires == 0) {
+		return status::invalid_argument("malformed certificate validity interval");
 	}
-	if (day > 0 || second > 0) {
-		if (error_detail != nullptr) {
-			*error_detail = "certificate not yet valid (notBefore in future)";
-		}
-		return false;
+	if (starts > 0) {
+		return status::invalid_argument("certificate is not yet valid");
 	}
-
-	if (ASN1_TIME_diff(&day, &second, nullptr, not_after) != 1) {
-		if (error_detail != nullptr) {
-			*error_detail = "certificate notAfter value is malformed";
-		}
-		return false;
+	if (expires < 0) {
+		return status::invalid_argument("certificate has expired");
 	}
-	if (day < 0 || (day == 0 && second < 0)) {
-		if (error_detail != nullptr) {
-			*error_detail = "certificate has expired";
-		}
-		return false;
-	}
-
-	return true;
-}
-
-/**
- * @brief Get the key size in bits from a certificate.
- *
- * @param cert Certificate to inspect.
- * @param[out] key_type OpenSSL EVP_PKEY base ID for the certificate public key.
- * @return Public key size in bits, or 0 when the certificate has no public key.
- */
-int get_certificate_key_bits(X509 *cert, int *key_type)
-{
-	EVP_PKEY *pkey = X509_get0_pubkey(cert);
-	if (!pkey)
-		return 0;
-
-	*key_type = EVP_PKEY_base_id(pkey);
-	return EVP_PKEY_bits(pkey);
+	return status::ok();
 }
 
 /** Minimum admitted RSA public-key width. */
@@ -202,251 +93,382 @@ constexpr int MIN_RSA_KEY_BITS = 2048;
 constexpr int MIN_EC_KEY_BITS = 256;
 
 /**
- * @brief Strictly prevalidate one certificate before gRPC construction.
- *
- * @param pem_data PEM-encoded certificate bytes.
- * @param reject_self_signed Whether this certificate must be a non-root leaf.
- * @param[out] error_message Detailed failure reason.
- * @return true only for a parseable, time-valid certificate with an admitted
- *         public-key width and the required self-signing relation.
+ * @brief Validate one decoded certificate for its actual leaf or issuer role.
+ * @param cert Decoded certificate.
+ * @param issuer Require CA usage.
+ * @param purpose TLS purpose for the identity chain or peer issuers.
+ * @return Certificate admission result.
  */
-bool validate_certificate(const std::string &pem_data, bool reject_self_signed, std::string *error_message)
+status validate_certificate(X509 *cert, bool issuer, int purpose)
 {
-	x509_ptr cert = parse_certificate(pem_data);
-	if (!cert) {
-		if (error_message != nullptr) {
-			*error_message = "failed to parse certificate PEM data";
-		}
-		return false;
+	auto validity = check_certificate_time(cert);
+	if (!validity.is_ok()) {
+		return validity;
 	}
+	if (issuer != (X509_check_ca(cert) > 0) || X509_check_purpose(cert, purpose, issuer ? 1 : 0) <= 0 ||
+	    (!issuer && is_self_signed(cert))) {
+		return status::invalid_argument("certificate is unsuitable for its control identity role");
+	}
+	const EVP_PKEY *key = X509_get0_pubkey(cert);
+	if (!key) {
+		return status::invalid_argument("certificate has no public key");
+	}
+	const int type = EVP_PKEY_base_id(key);
+	const int bits = EVP_PKEY_bits(key);
+	if (bits <= 0 || (type == EVP_PKEY_RSA && bits < MIN_RSA_KEY_BITS) ||
+	    (type == EVP_PKEY_EC && bits < MIN_EC_KEY_BITS) ||
+	    (type != EVP_PKEY_RSA && type != EVP_PKEY_EC && type != EVP_PKEY_ED25519 && type != EVP_PKEY_ED448)) {
+		return status::invalid_argument("unacceptable control certificate public key");
+	}
+	return status::ok();
+}
 
-	if (reject_self_signed && is_self_signed(cert.get())) {
-		if (error_message != nullptr) {
-			*error_message = "self-signed certificate rejected";
-		}
-		return false;
-	}
+// =============================================================================
+// PEM files, certificate chains and private keys
+// =============================================================================
 
-	std::string expiry_error;
-	if (!is_certificate_time_valid(cert.get(), &expiry_error)) {
-		if (error_message != nullptr) {
-			*error_message = expiry_error;
+/**
+ * @brief Skip blank lines between complete PEM objects.
+ * @param input Unconsumed PEM bytes.
+ */
+void trim_pem_space(std::string_view &input)
+{
+	while (!input.empty()) {
+		const auto newline = input.find('\n');
+		const auto line = input.substr(0, newline);
+		if (line.find_first_not_of(" \t\r") != std::string_view::npos) {
+			return;
 		}
-		return false;
+		input.remove_prefix(newline == std::string_view::npos ? input.size() : newline + 1);
 	}
+}
 
-	int key_type = 0;
-	const int key_bits = get_certificate_key_bits(cert.get(), &key_type);
-	if (key_bits <= 0) {
-		if (error_message != nullptr) {
-			*error_message = "certificate public-key size is unavailable";
-		}
-		return false;
+/**
+ * @brief Take exactly one PEM block of the expected kind, leaving subsequent bytes for admission.
+ * @param input Unconsumed buffer, advanced over the returned object.
+ * @param label Expected PEM object type.
+ * @return Borrowed complete block or a syntax error.
+ */
+status_or<std::string_view> take_pem(std::string_view &input, std::string_view label)
+{
+	trim_pem_space(input);
+	const std::string begin = "-----BEGIN " + std::string(label) + "-----";
+	const std::string end = "-----END " + std::string(label) + "-----";
+	if (!input.starts_with(begin) ||
+	    !(input.substr(begin.size()).starts_with("\n") || input.substr(begin.size()).starts_with("\r\n"))) {
+		return status::invalid_argument("unexpected PEM block or trailing material");
 	}
-	if (key_type == EVP_PKEY_RSA && key_bits < MIN_RSA_KEY_BITS) {
-		if (error_message != nullptr) {
-			*error_message = "RSA key size " + std::to_string(key_bits) + " bits is below minimum " +
-					 std::to_string(MIN_RSA_KEY_BITS);
-		}
-		return false;
+	const auto last = input.find(end, begin.size());
+	if (last == std::string_view::npos || input[last - 1] != '\n') {
+		return status::invalid_argument("incomplete PEM block");
 	}
-	if (key_type == EVP_PKEY_EC && key_bits < MIN_EC_KEY_BITS) {
-		if (error_message != nullptr) {
-			*error_message = "EC key size " + std::to_string(key_bits) + " bits is below minimum " +
-					 std::to_string(MIN_EC_KEY_BITS);
-		}
-		return false;
+	// OpenSSL's PEM reader permits a soft end marker inside base64. Every byte in our
+	// envelope must belong to the encoded object or its line formatting.
+	constexpr std::string_view PAYLOAD_BYTES =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \t\r\n";
+	if (input.substr(begin.size(), last - begin.size()).find_first_not_of(PAYLOAD_BYTES) !=
+	    std::string_view::npos) {
+		return status::invalid_argument("invalid character in PEM data");
 	}
-	if (key_type != EVP_PKEY_RSA && key_type != EVP_PKEY_EC && key_type != EVP_PKEY_ED25519 &&
-	    key_type != EVP_PKEY_ED448) {
-		if (error_message != nullptr) {
-			*error_message = "certificate public-key algorithm is not admitted";
+	const auto block = input.substr(0, last + end.size());
+	input.remove_prefix(block.size());
+	if (!input.empty()) {
+		const auto newline = input.find('\n');
+		if (input.substr(0, newline).find_first_not_of(" \r\t") != std::string_view::npos) {
+			return status::invalid_argument("PEM delimiter must end its line");
 		}
-		return false;
 	}
+	trim_pem_space(input);
+	return block;
+}
 
+/**
+ * @brief Read bounded regular-file bytes through the same descriptor used to admit their owner and mode.
+ * @param path Exact PEM filename.
+ * @param secret Enforce private key permissions.
+ * @return Admitted bytes or a path/reading error.
+ */
+status_or<std::string> read_material(const std::string &path, bool secret)
+{
+	held_file_policy policy;
+	policy.required_owner_uid.reset();
+	policy.require_process_ownership = true;
+	policy.maximum_size_bytes = DEFAULT_MAX_FILE_SIZE;
+	policy.forbidden_mode_bits = secret ? 0077U : 0022U;
+	policy.required_mode_bits = secret ? S_IRUSR : 0U;
+	auto held = open_held_regular_file(path, policy);
+	if (!held.is_ok()) {
+		return std::move(held).error();
+	}
+	auto bytes = read_held_file(*held, DEFAULT_MAX_FILE_SIZE);
+	if (!bytes.is_ok()) {
+		return bytes;
+	}
+	if (bytes->empty() || bytes->find('\0') != std::string::npos ||
+	    bytes->size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+		return status::invalid_argument("empty or invalid TLS material: " + path);
+	}
+	return bytes;
+}
+
+/** @brief Own a single decoded DER buffer for the lifetime of its decoder. */
+struct pem_bytes {
+	unsigned char *data{};	///< OpenSSL allocation transferred by PEM_bytes_read_bio.
+	long size{};		///< Exact DER extent.
+	/** @brief Prepare empty output for the PEM decoder. */
+	pem_bytes() = default;
+	pem_bytes(const pem_bytes &) = delete;
+	pem_bytes &operator=(const pem_bytes &) = delete;
+	/** @brief Cleanse and retire the decoded bytes. */
+	~pem_bytes()
+	{
+		OPENSSL_clear_free(data, size > 0 ? static_cast<std::size_t>(size) : 0U);
+	}
+};
+
+/** @brief Refuse interactive decryption. @return Zero password bytes. */
+int no_password(char *, int, int, void *) noexcept
+{
+	return 0;
+}
+
+/**
+ * @brief Decode one unencrypted PEM envelope without discarding a subsequent object.
+ * @param input Remaining input, advanced on a complete envelope.
+ * @param label Exact object label.
+ * @param der Empty owner receiving the OpenSSL allocation.
+ * @return Decode result.
+ */
+status decode_pem(std::string_view &input, const char *label, pem_bytes &der)
+{
+	auto block = take_pem(input, label);
+	if (!block.is_ok()) {
+		return std::move(block).error();
+	}
+	memory_bio bio(BIO_new_mem_buf(block->data(), static_cast<int>(block->size())), BIO_free);
+	if (!bio || PEM_bytes_read_bio(&der.data, &der.size, nullptr, label, bio.get(), no_password, nullptr) != 1 ||
+	    der.size <= 0) {
+		return status::invalid_argument("invalid PEM object");
+	}
+	return status::ok();
+}
+
+/**
+ * @brief Validate every certificate in a trust bundle or leaf-first identity chain.
+ * @param input Exact chain or trust bundle bytes.
+ * @param trust Validate every certificate as an issuer in a trust bundle.
+ * @param purpose Expected TLS usage for this chain or trust bundle.
+ * @return First decoded certificate, or an error from any block.
+ */
+status_or<certificate> read_certificates(std::string_view input, bool trust, int purpose)
+{
+	certificate first(nullptr, X509_free);
+	certificate intermediate(nullptr, X509_free);
+	X509 *previous = nullptr;
+	do {
+		pem_bytes der;
+		const auto decoded = decode_pem(input, "CERTIFICATE", der);
+		if (!decoded.is_ok()) {
+			return decoded;
+		}
+		const unsigned char *cursor = der.data;
+		certificate cert(d2i_X509(nullptr, &cursor, der.size), X509_free);
+		if (!cert || cursor != der.data + der.size) {
+			return status::invalid_argument("invalid or trailing certificate data");
+		}
+		const auto valid = validate_certificate(cert.get(), trust || first != nullptr, purpose);
+		if (!valid.is_ok()) {
+			return valid;
+		}
+		if (!trust && previous != nullptr &&
+		    (X509_check_issued(cert.get(), previous) != X509_V_OK ||
+		     X509_verify(previous, X509_get0_pubkey(cert.get())) != 1)) {
+			return status::invalid_argument(
+				"certificate chain is out of order or has an invalid signature");
+		}
+		previous = cert.get();
+		if (!first) {
+			first = std::move(cert);
+		} else {
+			intermediate = std::move(cert);
+		}
+	} while (!input.empty());
+	return first;
+}
+
+/**
+ * @brief Decode an unencrypted private key and compare it to the leaf public key.
+ * @param input Exact PEM key bytes.
+ * @param leaf Validated leaf certificate.
+ * @return Key admission result.
+ */
+status validate_key(std::string_view input, X509 *leaf)
+{
+	trim_pem_space(input);
+	for (const auto label : {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"}) {
+		if (!input.starts_with("-----BEGIN " + std::string(label) + "-----")) {
+			continue;
+		}
+		pem_bytes der;
+		const auto decoded = decode_pem(input, label, der);
+		if (!decoded.is_ok() || !input.empty()) {
+			return status::invalid_argument("expected one unencrypted private key");
+		}
+		const unsigned char *cursor = der.data;
+		private_key key(nullptr, EVP_PKEY_free);
+		if (std::string_view(label) == "PRIVATE KEY") {
+			std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> info(
+				d2i_PKCS8_PRIV_KEY_INFO(nullptr, &cursor, der.size), PKCS8_PRIV_KEY_INFO_free);
+			if (info) {
+				key.reset(EVP_PKCS82PKEY(info.get()));
+			}
+		} else {
+			const int type = std::string_view(label) == "RSA PRIVATE KEY" ? EVP_PKEY_RSA : EVP_PKEY_EC;
+			key.reset(d2i_PrivateKey(type, nullptr, &cursor, der.size));
+		}
+		if (key && cursor == der.data + der.size && X509_check_private_key(leaf, key.get()) == 1) {
+			return status::ok();
+		}
+		break;
+	}
+	return status::invalid_argument("invalid private key or certificate/key mismatch");
+}
+
+/** @brief Exact bytes used by gRPC after complete local admission. */
+struct tls_material {
+	std::string cert;  ///< Identity chain.
+	std::string key;   ///< Private key.
+	std::string ca;	   ///< Trusted peer issuers.
+};
+
+/**
+ * @brief Load and validate each credential path for a single start.
+ * @param paths Identity and peer trust paths.
+ * @param purpose Server or client leaf usage.
+ * @return Checked bytes ready for gRPC.
+ */
+status_or<tls_material> load_material(const tls_identity_paths &paths, int purpose)
+{
+	const auto shape = paths.validate();
+	if (!shape.is_ok()) {
+		return shape;
+	}
+	auto cert = read_material(paths.cert_pem_path, false);
+	if (!cert.is_ok()) {
+		return std::move(cert).error();
+	}
+	auto key = read_material(paths.key_pem_path, true);
+	if (!key.is_ok()) {
+		return std::move(key).error();
+	}
+	auto ca = read_material(paths.ca_pem_path, false);
+	if (!ca.is_ok()) {
+		return std::move(ca).error();
+	}
+	auto leaf = read_certificates(*cert, false, purpose);
+	if (!leaf.is_ok()) {
+		return std::move(leaf).error();
+	}
+	const int peer_purpose = purpose == X509_PURPOSE_SSL_SERVER ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER;
+	auto roots = read_certificates(*ca, true, peer_purpose);
+	if (!roots.is_ok()) {
+		return std::move(roots).error();
+	}
+	const auto match = validate_key(*key, leaf->get());
+	if (!match.is_ok()) {
+		return match;
+	}
+	return tls_material{std::move(*cert), std::move(*key), std::move(*ca)};
+}
+#endif
+}  // namespace
+
+// =============================================================================
+// TLS arguments and gRPC credentials
+// =============================================================================
+
+bool tls_identity_paths::requested() const noexcept
+{
+	return !cert_pem_path.empty() || !key_pem_path.empty() || !ca_pem_path.empty();
+}
+
+status tls_identity_paths::validate() const
+{
+#if KINETUM_TLS_HELPERS_ENABLED
+	for (const std::string *value : {&cert_pem_path, &key_pem_path, &ca_pem_path}) {
+		const std::filesystem::path path(*value);
+		if (!path.is_absolute() || path.filename().empty() || path.lexically_normal().native() != *value ||
+		    value->find("//") != std::string::npos || value->find('\0') != std::string::npos) {
+			return status::invalid_argument(
+				"mutual TLS requires exact absolute certificate, key and CA paths");
+		}
+	}
+	return status::ok();
+#else
+	return status::failed_precondition("network control access requires TLS support");
+#endif
+}
+
+status_or<bool> tls_identity_paths::consume(int &index, int argc, char **argv)
+{
+	const std::string_view arg(argv[index]);
+	std::string *field = nullptr;
+	if (arg == "--tls-cert") {
+		field = &cert_pem_path;
+	} else if (arg == "--tls-key") {
+		field = &key_pem_path;
+	} else if (arg == "--tls-ca") {
+		field = &ca_pem_path;
+	} else {
+		return false;
+	}
+	if (!field->empty() || index + 1 >= argc || argv[index + 1][0] != '/') {
+		return status::invalid_argument("duplicate or missing absolute path for " + std::string(arg));
+	}
+	*field = argv[++index];
 	return true;
 }
 
-#else  // !KINETUM_TLS_HELPERS_ENABLED
-
-/**
- * @brief Fail closed when strict certificate helpers are not compiled.
- *
- * @param pem_data Unused PEM certificate bytes.
- * @param reject_self_signed Unused certificate-role policy.
- * @param[out] error_message Detailed failure reason.
- * @return false because strict certificate prevalidation is unavailable.
- */
-bool validate_certificate(const std::string &pem_data, bool reject_self_signed, std::string *error_message)
+status_or<std::shared_ptr<grpc::ServerCredentials>> make_server_credentials(const tls_identity_paths &paths)
 {
-	(void)pem_data;
-	(void)reject_self_signed;
-	if (error_message != nullptr) {
-		*error_message = "TLS certificate helpers are disabled for strict certificate pre-validation";
+#if KINETUM_TLS_HELPERS_ENABLED
+	auto pem = load_material(paths, X509_PURPOSE_SSL_SERVER);
+	if (!pem.is_ok()) {
+		return std::move(pem).error();
 	}
-	return false;
+	grpc::SslServerCredentialsOptions options;
+	options.pem_root_certs = std::move(pem->ca);
+	options.pem_key_cert_pairs.push_back({std::move(pem->key), std::move(pem->cert)});
+	options.client_certificate_request = GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY;
+	auto creds = grpc::SslServerCredentials(options);
+	if (!creds) {
+		return status::failed_precondition("gRPC rejected server credentials");
+	}
+	return creds;
+#else
+	return paths.validate();
+#endif
 }
 
-#endif	// KINETUM_TLS_HELPERS_ENABLED
-
-}  // namespace
-
-std::shared_ptr<grpc::ServerCredentials> make_server_credentials(const tls_server_config &cfg)
+status_or<std::shared_ptr<grpc::ChannelCredentials>> make_channel_credentials(const tls_identity_paths &paths)
 {
-	if (cfg.cert_pem_path.empty() || cfg.key_pem_path.empty()) {
-		KINETUM_LOG_ERROR("tls", "tls.server.missing_paths",
-				  "TLS server credentials require both cert and key paths");
-		return nullptr;
+#if KINETUM_TLS_HELPERS_ENABLED
+	auto pem = load_material(paths, X509_PURPOSE_SSL_CLIENT);
+	if (!pem.is_ok()) {
+		return std::move(pem).error();
 	}
-
-	if (cfg.require_client_auth && cfg.ca_pem_path.empty()) {
-		KINETUM_LOG_ERROR("tls", "tls.server.missing_ca", "mTLS server credentials require --tls-ca");
-		return nullptr;
+	grpc::SslCredentialsOptions options;
+	options.pem_root_certs = std::move(pem->ca);
+	options.pem_private_key = std::move(pem->key);
+	options.pem_cert_chain = std::move(pem->cert);
+	auto creds = grpc::SslCredentials(options);
+	if (!creds) {
+		return status::failed_precondition("gRPC rejected client credentials");
 	}
-
-	auto cert_or = read_file_to_string(cfg.cert_pem_path);
-	auto key_or = read_file_to_string(cfg.key_pem_path);
-	auto ca_or = cfg.ca_pem_path.empty() ? status_or<std::string>(std::string{}) :
-					       read_file_to_string(cfg.ca_pem_path);
-
-	if (!cert_or.is_ok() || !key_or.is_ok() || !ca_or.is_ok()) {
-		// Build detailed error message for diagnostics
-		std::string details;
-		if (!cert_or.is_ok())
-			details += "cert=" + cfg.cert_pem_path + " ";
-		if (!key_or.is_ok())
-			details += "key=" + cfg.key_pem_path + " ";
-		if (!ca_or.is_ok())
-			details += "ca=" + cfg.ca_pem_path;
-
-		KINETUM_LOG_ERROR("tls", "tls.server.read_failed", "Failed to read TLS server material ({})", details);
-		return nullptr;
-	}
-	if (cert_or.value().empty() || key_or.value().empty() || (!cfg.ca_pem_path.empty() && ca_or.value().empty())) {
-		KINETUM_LOG_ERROR("tls", "tls.server.empty_material",
-				  "TLS server material files must contain nonempty PEM data");
-		return nullptr;
-	}
-
-	std::string validation_error;
-	if (!validate_certificate(cert_or.value(), true, &validation_error)) {
-		KINETUM_LOG_ERROR("tls", "tls.server.invalid_certificate",
-				  "SECURITY: Server certificate pre-validation failed: {}", validation_error);
-		return nullptr;
-	}
-	if (!ca_or.value().empty()) {
-		if (!validate_certificate(ca_or.value(), false, &validation_error)) {
-			KINETUM_LOG_ERROR("tls", "tls.server.invalid_ca",
-					  "SECURITY: Server CA certificate pre-validation failed: {}",
-					  validation_error);
-			return nullptr;
-		}
-	}
-
-	grpc::SslServerCredentialsOptions::PemKeyCertPair kp;
-	kp.private_key = key_or.value();
-	kp.cert_chain = cert_or.value();
-
-	grpc::SslServerCredentialsOptions opts;
-	opts.pem_key_cert_pairs.push_back(kp);
-	opts.pem_root_certs = ca_or.value();
-	opts.client_certificate_request = cfg.require_client_auth ?
-						  GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY :
-						  GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE;
-
-	return grpc::SslServerCredentials(opts);
-}
-
-std::shared_ptr<grpc::ChannelCredentials> make_channel_credentials(const tls_client_config &cfg)
-{
-	if (cfg.ca_pem_path.empty() && cfg.cert_pem_path.empty() && cfg.key_pem_path.empty()) {
-		KINETUM_LOG_ERROR("tls", "tls.client.missing_material",
-				  "TLS channel credentials require at least one TLS material path");
-		return nullptr;
-	}
-
-	if (cfg.cert_pem_path.empty() != cfg.key_pem_path.empty()) {
-		KINETUM_LOG_ERROR("tls", "tls.client.missing_paths",
-				  "mTLS client credentials require both cert and key paths");
-		return nullptr;
-	}
-
-	grpc::SslCredentialsOptions opts;
-	bool had_errors = false;
-	std::string ca_pem_content;
-	std::string cert_pem_content;
-	std::string key_pem_content;
-
-	// Read CA certificate
-	if (!cfg.ca_pem_path.empty()) {
-		auto ca_or = read_file_to_string(cfg.ca_pem_path);
-		if (ca_or.is_ok()) {
-			ca_pem_content = ca_or.value();
-			opts.pem_root_certs = ca_pem_content;
-		} else {
-			KINETUM_LOG_ERROR("tls", "tls.client.ca_read_failed", "Failed to read CA cert: {}",
-					  cfg.ca_pem_path);
-			had_errors = true;
-		}
-	}
-
-	// Read client certificate (for mTLS)
-	if (!cfg.cert_pem_path.empty()) {
-		auto cert_or = read_file_to_string(cfg.cert_pem_path);
-		if (cert_or.is_ok()) {
-			cert_pem_content = cert_or.value();
-			opts.pem_cert_chain = cert_pem_content;
-		} else {
-			KINETUM_LOG_ERROR("tls", "tls.client.cert_read_failed", "Failed to read client cert: {}",
-					  cfg.cert_pem_path);
-			had_errors = true;
-		}
-	}
-
-	// Read client private key (for mTLS)
-	if (!cfg.key_pem_path.empty()) {
-		auto key_or = read_file_to_string(cfg.key_pem_path);
-		if (key_or.is_ok()) {
-			key_pem_content = key_or.value();
-			opts.pem_private_key = key_pem_content;
-		} else {
-			KINETUM_LOG_ERROR("tls", "tls.client.key_read_failed", "Failed to read client key: {}",
-					  cfg.key_pem_path);
-			had_errors = true;
-		}
-	}
-
-	// Handle file read errors
-	if (had_errors) {
-		KINETUM_LOG_ERROR("tls", "tls.client.material_rejected",
-				  "Client TLS file errors - refusing to create partial credentials");
-		return nullptr;
-	}
-	if ((!cfg.ca_pem_path.empty() && ca_pem_content.empty()) ||
-	    (!cfg.cert_pem_path.empty() && cert_pem_content.empty()) ||
-	    (!cfg.key_pem_path.empty() && key_pem_content.empty())) {
-		KINETUM_LOG_ERROR("tls", "tls.client.empty_material",
-				  "Configured TLS client material files must contain nonempty PEM data");
-		return nullptr;
-	}
-
-	std::string validation_error;
-	if (!cfg.ca_pem_path.empty() && !validate_certificate(ca_pem_content, false, &validation_error)) {
-		KINETUM_LOG_ERROR("tls", "tls.client.invalid_ca", "SECURITY: CA certificate pre-validation failed: {}",
-				  validation_error);
-		return nullptr;
-	}
-	if (!cfg.cert_pem_path.empty() && !validate_certificate(cert_pem_content, true, &validation_error)) {
-		KINETUM_LOG_ERROR("tls", "tls.client.invalid_certificate",
-				  "SECURITY: Client certificate pre-validation failed: {}", validation_error);
-		return nullptr;
-	}
-
-	KINETUM_LOG_INFO("tls", "tls.client.validated",
-			 "Certificate pre-validation passed (self-signed=reject, expiry=check, ca_self_signed=allow)");
-
-	return grpc::SslCredentials(opts);
+	return creds;
+#else
+	return paths.validate();
+#endif
 }
 
 }  // namespace kinetum::common

@@ -17,9 +17,7 @@
 #include <new>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
-#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -34,73 +32,6 @@ namespace
 
 /** @brief Fixed descriptor-read chunk size. */
 constexpr std::size_t HELD_FILE_IO_CHUNK_BYTES = std::size_t{64} * 1024u;
-
-/** @brief Unique local file-descriptor owner used during path traversal. */
-class unique_fd {
-    public:
-	/**
-	 * @brief Adopt one descriptor.
-	 * @param descriptor Sole descriptor transferred to this guard, or -1 for an empty guard.
-	 */
-	explicit unique_fd(int descriptor = -1) noexcept
-		: descriptor_(descriptor)
-	{
-	}
-
-	/** @brief Close the descriptor. */
-	~unique_fd()
-	{
-		if (descriptor_ >= 0) {
-			(void)::close(descriptor_);
-		}
-	}
-
-	/** @brief Disable descriptor aliasing. */
-	unique_fd(const unique_fd &) = delete;
-
-	/** @brief Disable descriptor aliasing by assignment. */
-	unique_fd &operator=(const unique_fd &) = delete;
-
-	/**
-	 * @brief Transfer one descriptor.
-	 * @param other Source guard, left empty after transfer.
-	 */
-	unique_fd(unique_fd &&other) noexcept
-		: descriptor_(std::exchange(other.descriptor_, -1))
-	{
-	}
-
-	/**
-	 * @brief Close this guard's descriptor and transfer another; self-assignment preserves ownership.
-	 * @param other Source guard, left empty after a distinct-owner transfer.
-	 * @return This guard after transfer.
-	 */
-	unique_fd &operator=(unique_fd &&other) noexcept
-	{
-		if (this != &other) {
-			if (descriptor_ >= 0) {
-				(void)::close(descriptor_);
-			}
-			descriptor_ = std::exchange(other.descriptor_, -1);
-		}
-		return *this;
-	}
-
-	/** @return Borrowed descriptor, or -1 for an empty guard. */
-	[[nodiscard]] int get() const noexcept
-	{
-		return descriptor_;
-	}
-
-	/** @return Descriptor transferred to the caller without closing; this guard becomes empty. */
-	[[nodiscard]] int release() noexcept
-	{
-		return std::exchange(descriptor_, -1);
-	}
-
-    private:
-	int descriptor_{-1};  ///< Unique descriptor.
-};
 
 /**
  * @brief Map one errno value to the platform status taxonomy.
@@ -143,9 +74,10 @@ bool stable_file_metadata(const struct stat &before, const struct stat &after) n
  * @brief Hash one descriptor without mutating its shared file offset.
  *
  * @param descriptor Open regular-file descriptor.
+ * @param maximum Optional caller-supplied upper bound, enforced throughout the read.
  * @return Exact digest and bytes read, or an explicit pread/provider failure.
  */
-status_or<held_file_identity> hash_descriptor(int descriptor)
+status_or<held_file_identity> hash_descriptor(int descriptor, std::optional<uint64_t> maximum)
 {
 	sha256_hasher hasher;
 	std::array<uint8_t, HELD_FILE_IO_CHUNK_BYTES> buffer{};
@@ -166,8 +98,9 @@ status_or<held_file_identity> hash_descriptor(int descriptor)
 			break;
 		}
 		const auto chunk_size = static_cast<uint64_t>(count);
-		if (offset > std::numeric_limits<uint64_t>::max() - chunk_size) {
-			return status::resource_exhausted("artifact size exceeds uint64 range");
+		if (offset > std::numeric_limits<uint64_t>::max() - chunk_size ||
+		    (maximum && offset + chunk_size > *maximum)) {
+			return status::resource_exhausted("artifact exceeds its admitted size bound");
 		}
 		hasher.update(buffer.data(), static_cast<std::size_t>(count));
 		offset += chunk_size;
@@ -179,6 +112,10 @@ status_or<held_file_identity> hash_descriptor(int descriptor)
 	}
 	return held_file_identity{std::move(digest_or).value(), offset};
 }
+
+// =============================================================================
+// Directory traversal and ownership
+// =============================================================================
 
 /**
  * @brief Return whether one normalized absolute path is at or below another.
@@ -229,36 +166,103 @@ status validate_directory_authority(int descriptor, const held_directory_policy 
 	return status::ok();
 }
 
+/**
+ * @brief Check who can replace entries beneath an already opened directory.
+ * @param descriptor Held directory, including the root of the traversal.
+ * @param path Path used for diagnostics.
+ * @return Ownership decision for a process credential or control socket.
+ */
+status validate_process_directory(int descriptor, const std::filesystem::path &path)
+{
+	struct stat metadata{};
+	if (::fstat(descriptor, &metadata) != 0) {
+		return descriptor_error(errno, "inspect directory", path);
+	}
+	const bool sticky_root = metadata.st_uid == 0 && (metadata.st_mode & S_ISVTX) != 0;
+	if ((metadata.st_uid != 0 && metadata.st_uid != ::geteuid()) ||
+	    ((metadata.st_mode & (S_IWGRP | S_IWOTH)) != 0 && !sticky_root)) {
+		return status::permission_denied("untrusted control path directory: " + path.string());
+	}
+	return status::ok();
+}
+
+/**
+ * @brief Walk a directory by descriptor and apply the requested ownership policy at each component.
+ * @param path Exact absolute directory path.
+ * @param subtree Optional artifact admission policy for a specific subtree.
+ * @param process_owned Require trusted owners and deny untrusted entry replacement.
+ * @param final_access Open mode needed on the returned directory descriptor.
+ * @return Descriptor for the directory, or the first validation or system error.
+ */
+status_or<unique_fd> open_directory(const std::filesystem::path &path,
+				    const std::optional<held_directory_policy> &subtree, bool process_owned,
+				    int final_access)
+{
+	if (!path.is_absolute() || path.native() != path.lexically_normal().native() ||
+	    path.native().find("//") != std::string::npos || path.native().find('\0') != std::string::npos) {
+		return status::invalid_argument("directory path must be exact and absolute");
+	}
+	const int ancestor_access = process_owned ? O_PATH : O_RDONLY;
+	unique_fd current(::open("/", O_DIRECTORY | O_CLOEXEC | (path == "/" ? final_access : ancestor_access)));
+	if (current.get() < 0) {
+		return descriptor_error(errno, "open filesystem root", path);
+	}
+	std::filesystem::path traversed = "/";
+	if (process_owned) {
+		auto valid = validate_process_directory(current.get(), traversed);
+		if (!valid.is_ok()) {
+			return valid;
+		}
+	}
+	for (const auto &component : path.relative_path()) {
+		if (component.empty() || component == "." || component == "..") {
+			return status::invalid_argument("directory contains a noncanonical component");
+		}
+		traversed /= component;
+		unique_fd next(::openat(current.get(), component.c_str(),
+					(traversed == path ? final_access : ancestor_access) | O_DIRECTORY |
+						O_NOFOLLOW | O_CLOEXEC));
+		if (next.get() < 0) {
+			return descriptor_error(errno, "failed symlink-free directory traversal", traversed);
+		}
+		if (process_owned) {
+			auto valid = validate_process_directory(next.get(), traversed);
+			if (!valid.is_ok()) {
+				return valid;
+			}
+		}
+		if (subtree && is_at_or_beneath(traversed, subtree->root)) {
+			const auto admitted = validate_directory_authority(next.get(), *subtree);
+			if (!admitted.is_ok()) {
+				return admitted;
+			}
+		}
+		current = std::move(next);
+	}
+	return current;
+}
 }  // namespace
 
-held_file::held_file(int descriptor, std::filesystem::path path, held_file_identity identity) noexcept
-	: descriptor_(descriptor)
+status_or<unique_fd> open_trusted_directory(const std::filesystem::path &path)
+{
+	return open_directory(path, std::nullopt, true, O_RDONLY);
+}
+
+// =============================================================================
+// Held regular files and content verification
+// =============================================================================
+
+held_file::held_file(unique_fd descriptor, std::filesystem::path path, held_file_identity identity) noexcept
+	: descriptor_(std::move(descriptor))
 	, path_(std::move(path))
 	, identity_(identity)
-{
-}
-
-held_file::~held_file()
-{
-	if (descriptor_ >= 0) {
-		(void)::close(descriptor_);
-	}
-}
-
-held_file::held_file(held_file &&other) noexcept
-	: descriptor_(std::exchange(other.descriptor_, -1))
-	, path_(std::move(other.path_))
-	, identity_(other.identity_)
 {
 }
 
 held_file &held_file::operator=(held_file &&other) noexcept
 {
 	if (this != &other) {
-		if (descriptor_ >= 0) {
-			(void)::close(descriptor_);
-		}
-		descriptor_ = std::exchange(other.descriptor_, -1);
+		descriptor_ = std::move(other.descriptor_);
 		path_ = std::move(other.path_);
 		identity_ = other.identity_;
 	}
@@ -267,12 +271,12 @@ held_file &held_file::operator=(held_file &&other) noexcept
 
 bool held_file::valid() const noexcept
 {
-	return descriptor_ >= 0;
+	return descriptor_.get() >= 0;
 }
 
 int held_file::descriptor() const noexcept
 {
-	return descriptor_;
+	return descriptor_.get();
 }
 
 const std::filesystem::path &held_file::path() const noexcept
@@ -290,7 +294,7 @@ std::string held_file::proc_descriptor_path() const
 	if (!valid()) {
 		return {};
 	}
-	return "/proc/self/fd/" + std::to_string(descriptor_);
+	return "/proc/self/fd/" + std::to_string(descriptor_.get());
 }
 
 status_or<held_file> open_held_regular_file(const std::filesystem::path &path, const held_file_policy &policy)
@@ -309,41 +313,16 @@ status_or<held_file> open_held_regular_file(const std::filesystem::path &path, c
 		}
 	}
 
-	unique_fd current(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-	if (current.get() < 0) {
-		return descriptor_error(errno, "failed to open filesystem root", path);
+	if (path.filename().empty() || path.filename() == "." || path.filename() == "..") {
+		return status::invalid_argument("held artifact must name a regular file");
 	}
-
-	std::vector<std::filesystem::path> components;
-	for (const auto &component : path.relative_path()) {
-		if (component.empty() || component == "." || component == ".." || component.has_parent_path()) {
-			return status::invalid_argument("held artifact path contains a noncanonical component");
-		}
-		components.push_back(component);
+	auto parent = open_directory(path.parent_path(), policy.directories, policy.require_process_ownership,
+				     policy.require_process_ownership ? O_PATH : O_RDONLY);
+	if (!parent.is_ok()) {
+		return parent.error();
 	}
-	if (components.empty()) {
-		return status::invalid_argument("held artifact path must name a regular file");
-	}
-
-	std::filesystem::path traversed = "/";
-	for (std::size_t index = 0; index + 1u < components.size(); ++index) {
-		const int next = ::openat(current.get(), components[index].c_str(),
-					  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (next < 0) {
-			return descriptor_error(errno, "failed symlink-free artifact-directory admission", path);
-		}
-		current = unique_fd(next);
-		traversed /= components[index];
-		if (policy.directories.has_value() && is_at_or_beneath(traversed, policy.directories->root)) {
-			const auto directory_status = validate_directory_authority(current.get(), *policy.directories);
-			if (!directory_status.is_ok()) {
-				return directory_status;
-			}
-		}
-	}
-
 	unique_fd artifact(
-		::openat(current.get(), components.back().c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+		::openat(parent->get(), path.filename().c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
 	if (artifact.get() < 0) {
 		return descriptor_error(errno, "failed symlink-free artifact admission", path);
 	}
@@ -355,6 +334,9 @@ status_or<held_file> open_held_regular_file(const std::filesystem::path &path, c
 	if (!S_ISREG(before.st_mode)) {
 		return status::failed_precondition("held artifact is not a regular file");
 	}
+	if (policy.require_process_ownership && before.st_uid != 0 && before.st_uid != ::geteuid()) {
+		return status::permission_denied("untrusted control credential owner");
+	}
 	if (policy.required_owner_uid.has_value() &&
 	    static_cast<uint64_t>(before.st_uid) != static_cast<uint64_t>(*policy.required_owner_uid)) {
 		return status::permission_denied(
@@ -362,6 +344,9 @@ status_or<held_file> open_held_regular_file(const std::filesystem::path &path, c
 	}
 	if ((static_cast<uint32_t>(before.st_mode) & policy.forbidden_mode_bits) != 0u) {
 		return status::permission_denied("held artifact has forbidden writable permission bits");
+	}
+	if ((static_cast<uint32_t>(before.st_mode) & policy.required_mode_bits) != policy.required_mode_bits) {
+		return status::permission_denied("held artifact lacks required permissions");
 	}
 	if (policy.require_single_link && before.st_nlink != 1) {
 		return status::failed_precondition("held artifact must have exactly one filesystem link");
@@ -374,7 +359,7 @@ status_or<held_file> open_held_regular_file(const std::filesystem::path &path, c
 		return status::resource_exhausted("held artifact exceeds the admission size bound");
 	}
 
-	auto identity_or = hash_descriptor(artifact.get());
+	auto identity_or = hash_descriptor(artifact.get(), policy.maximum_size_bytes);
 	if (!identity_or.is_ok()) {
 		return identity_or.error();
 	}
@@ -387,7 +372,7 @@ status_or<held_file> open_held_regular_file(const std::filesystem::path &path, c
 		return status::failed_precondition("held artifact changed while its identity was computed");
 	}
 
-	return held_file(artifact.release(), path, std::move(identity_or).value());
+	return held_file(std::move(artifact), path, std::move(identity_or).value());
 }
 
 status verify_held_file_identity(const held_file &file, const sha256_digest &expected_sha256,

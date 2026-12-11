@@ -3,16 +3,16 @@
 
 /**
  * @file kinetumctl_main.cpp
- * @brief kinetumctl: gRPC CLI for ControlService.
+ * @brief Operator CLI for the Control Plane and direct Data Plane health checks.
  * @author Fleming Patel
  *
- * Usage examples:
- *   kinetumctl --endpoint 127.0.0.1:50051 stats
- *   kinetumctl --endpoint 127.0.0.1:50051 set-config examples/fan_in_edge_gateway/config_snapshot.pbtxt
- *   kinetumctl --endpoint 127.0.0.1:50051 confirm SNAPSHOT_ID --epoch E --revision R
- *   kinetumctl --endpoint 127.0.0.1:50051 list-snapshots
- *   kinetumctl --endpoint 127.0.0.1:50051 rollback SNAPSHOT_ID
- *   kinetumctl --endpoint 127.0.0.1:50051 guardrails on
+ * @par Usage examples
+ *   kinetumctl stats
+ *   kinetumctl set-config examples/fan_in_edge_gateway/config_snapshot.pbtxt
+ *   kinetumctl confirm SNAPSHOT_ID --epoch E --revision R
+ *   kinetumctl list-snapshots
+ *   kinetumctl rollback SNAPSHOT_ID
+ *   kinetumctl guardrails on
  *       --poll-ms 250 --window-ms 5000 --max-drop-ratio 0.05 --min-tx-ratio 0.95
  */
 
@@ -59,7 +59,7 @@
 #include "src/common/protobuf_contract.hpp"
 #include "src/common/runtime_telemetry_contract.hpp"
 #include "src/common/sha256.hpp"
-#include "src/common/tls.hpp"
+#include "src/common/control_socket.hpp"
 #include "src/common/transition_idempotency_key.hpp"
 #include "src/common/version.hpp"
 #include "src/cp/guardrails_policy.hpp"
@@ -68,6 +68,10 @@
 
 namespace
 {
+
+// =============================================================================
+// Command arguments and limits
+// =============================================================================
 
 /** Default 30-second gRPC deadline for one CLI attempt. */
 constexpr auto DEFAULT_TIMEOUT = std::chrono::seconds(30);
@@ -307,6 +311,10 @@ inline bool is_transient_error(grpc::StatusCode code)
 	return code == grpc::StatusCode::UNAVAILABLE || code == grpc::StatusCode::DEADLINE_EXCEEDED;
 }
 
+// =============================================================================
+// Diagnostics and response encoding
+// =============================================================================
+
 /**
  * @brief Replace untrusted control bytes in one bounded diagnostic.
  * @param value Remote diagnostic bytes.
@@ -353,7 +361,7 @@ int report_terminal_exception(std::string_view message) noexcept
  *
  * @param status Final gRPC status.
  * @param endpoint Control-plane endpoint used by the command.
- * @return Multi-line diagnostic with an operator action hint.
+ * @return Diagnostic for the transport status and endpoint. UNAVAILABLE preserves the reported cause.
  */
 std::string format_error_message(const grpc::Status &status, const std::string &endpoint)
 {
@@ -361,18 +369,8 @@ std::string format_error_message(const grpc::Status &status, const std::string &
 	const std::string detail = sanitized_diagnostic(status.error_message());
 	switch (status.error_code()) {
 	case grpc::StatusCode::UNAVAILABLE:
-		msg = "Control plane unavailable at '" + endpoint +
-		      "'.\n"
-		      "  Details: " +
-		      detail +
-		      "\n"
-		      "  Possible causes:\n"
-		      "    - The service is not running or reachable\n"
-		      "    - The service could not construct a trustworthy response\n"
-		      "  How to fix:\n"
-		      "    - Verify the service is running: systemctl status kinetum-cp\n"
-		      "    - Check the endpoint address and port are correct\n"
-		      "    - Check control plane logs for the reported detail";
+		msg = "Control plane unavailable at '" + endpoint + "'";
+		msg += detail.empty() ? ". Check the selected socket or network endpoint." : ": " + detail;
 		break;
 	case grpc::StatusCode::DEADLINE_EXCEEDED:
 		msg = "Request timed out: The control plane at '" + endpoint +
@@ -386,10 +384,9 @@ std::string format_error_message(const grpc::Status &status, const std::string &
 		      "    - Try again later after reducing service load";
 		break;
 	case grpc::StatusCode::PERMISSION_DENIED:
-		msg = "Permission denied: Authentication or authorization failed.\n"
-		      "  How to fix:\n"
-		      "    - Verify TLS certificates are correct (--tls-ca, --tls-cert, --tls-key)\n"
-		      "    - Ensure the client has proper access permissions";
+		msg = "Permission denied at '" + endpoint + "': " + detail +
+		      (endpoint.starts_with("unix:/") ? ". Check the service directory and socket permissions." :
+							". Check the operator credentials and their file permissions.");
 		break;
 	case grpc::StatusCode::UNAUTHENTICATED:
 		msg = "Authentication failed: Invalid or missing credentials.\n"
@@ -579,6 +576,10 @@ validate_successful_guardrails_read(const kinetum::control::v1::GetGuardrailsRes
 	return kinetum::common::status::ok();
 }
 
+// =============================================================================
+// RPC connections and retry budgets
+// =============================================================================
+
 /**
  * @brief Execute a gRPC call with retry logic and exponential backoff.
  *
@@ -625,8 +626,66 @@ grpc::Status execute_with_retry(const std::function<grpc::Status()> &call_func, 
 }
 
 /**
+ * @brief Reuse a command's stub, re-admitting the Unix peer on a transport retry.
+ * @tparam service_type Generated control or dataplane service.
+ */
+template <class service_type>
+class rpc_client {
+    public:
+	/** @brief Borrow the admitted target for one command.
+	 * @param target Complete endpoint and credential selection.
+	 * @param role Service expected at that endpoint.
+	 */
+	rpc_client(const kinetum::common::control_target &target, kinetum::common::control_role role)
+		: target_(target)
+		, role_(role)
+	{
+	}
+	/** @brief Execute one attempt under the caller's existing retry budget.
+	 * @tparam method_type Generated unary member-function pointer.
+	 * @tparam request_type Request accepted by the method.
+	 * @tparam reply_type Response produced by the method.
+	 * @param method Generated unary RPC.
+	 * @param context Fresh caller-owned context and deadline.
+	 * @param request Exact request retained across retries.
+	 * @param reply Caller-owned output for this attempt.
+	 * @return Connection or remote transport result.
+	 */
+	template <class method_type, class request_type, class reply_type>
+	grpc::Status call(method_type method, grpc::ClientContext *context, const request_type &request,
+			  reply_type *reply)
+	{
+		if (!stub_) {
+			auto connected = kinetum::common::connect_control_target(target_, role_);
+			if (!connected.is_ok()) {
+				const auto &error = connected.error();
+				auto code = grpc::StatusCode::FAILED_PRECONDITION;
+				if (error.code() == kinetum::common::status_code::UNAVAILABLE) {
+					code = grpc::StatusCode::UNAVAILABLE;
+				} else if (error.code() == kinetum::common::status_code::PERMISSION_DENIED) {
+					code = grpc::StatusCode::PERMISSION_DENIED;
+				}
+				return grpc::Status(code, error.to_string());
+			}
+			stub_ = service_type::NewStub(*connected);
+		}
+		auto result = std::invoke(method, *stub_, context, request, reply);
+		if (!result.ok() && is_transient_error(result.error_code()) &&
+		    std::holds_alternative<std::filesystem::path>(target_)) {
+			stub_.reset();
+		}
+		return result;
+	}
+
+    private:
+	const kinetum::common::control_target &target_;	     ///< Command-lifetime target.
+	kinetum::common::control_role role_;		     ///< Expected local permission policy.
+	std::unique_ptr<typename service_type::Stub> stub_;  ///< Owns its admitted channel.
+};
+
+/**
  * @brief Execute one statistics selection under one transport/application retry budget.
- * @param stub Exact ControlService client.
+ * @param client Endpoint-admitted ControlService client.
  * @param request Immutable selection retained across attempts.
  * @param endpoint Operator-facing address for the final transport diagnostic.
  * @param max_retries Number of additional attempts, already admitted in 0..100.
@@ -634,7 +693,7 @@ grpc::Status execute_with_retry(const std::function<grpc::Status()> &call_func, 
  * @param format Success encoding selected by the caller.
  * @return Zero after one complete success write; one after one terminal diagnostic.
  */
-int execute_stats_command(kinetum::control::v1::ControlService::Stub &stub,
+int execute_stats_command(rpc_client<kinetum::control::v1::ControlService> &client,
 			  const kinetum::control::v1::StatsRequest &request, const std::string &endpoint,
 			  int max_retries, int initial_delay_ms, command_output_format format)
 {
@@ -643,7 +702,8 @@ int execute_stats_command(kinetum::control::v1::ControlService::Stub &stub,
 		grpc::ClientContext context;
 		set_deadline(context);
 		kinetum::control::v1::StatsResponse response;
-		const auto transport = stub.GetStats(&context, request, &response);
+		const auto transport = client.call(&kinetum::control::v1::ControlService::Stub::GetStats, &context,
+						   request, &response);
 		if (!transport.ok()) {
 			if (!is_transient_error(transport.error_code()) || attempt == max_retries) {
 				std::cerr << "statistics transport failed: "
@@ -684,6 +744,10 @@ int execute_stats_command(kinetum::control::v1::ControlService::Stub &stub,
 	std::terminate();
 }
 
+// =============================================================================
+// Command-line help and dispatch
+// =============================================================================
+
 /**
  * @brief Print command-line usage.
  *
@@ -692,7 +756,7 @@ int execute_stats_command(kinetum::control::v1::ControlService::Stub &stub,
 void usage(std::ostream &os)
 {
 	os << "Usage:\n"
-	   << "  kinetumctl --endpoint ip:port [--tls-ca ca.pem --tls-cert client.pem --tls-key client.key]\n"
+	   << "  kinetumctl [--endpoint <unix:/path|host:port>] [--tls-ca <path> --tls-cert <path> --tls-key <path>]\n"
 	   << "            [--retries N] [--retry-delay ms]\n"
 	   << "           stats [--format text|json] [--stage-stats] [--module-metrics]\n"
 	   << "                 [--module-health] [--worker-epoch-stats] [--region-epoch-stats]\n"
@@ -711,14 +775,15 @@ void usage(std::ostream &os)
 	   << "\n"
 	   << "Options:\n"
 	   << "  --help               Show this help text and exit\n"
-	   << "  --endpoint ip:port   Service endpoint (CP default: 127.0.0.1:50051; required for DP health)\n"
+	   << "  --endpoint <address> CP defaults to " << kinetum::common::CP_SOCKET_ENDPOINT
+	   << "; DP health requires an explicit Unix socket\n"
 	   << "  --retries N          Retry attempts for transient failures (0..100, default: 3)\n"
 	   << "  --retry-delay ms     Initial retry delay in ms (0..3600000, default: 1000)\n"
 	   << "                       Delay doubles after each retry (exponential backoff)\n"
-	   << "  --tls-ca ca.pem      CA certificate for TLS\n"
-	   << "  --tls-cert cert.pem  Client certificate for TLS\n"
-	   << "  --tls-key key.pem    Client private key for TLS\n"
-	   << "                       If any TLS flag is supplied, TLS material must load successfully\n"
+	   << "  --tls-ca <path>      Absolute path to trusted CP issuers\n"
+	   << "  --tls-cert <path>    Absolute path to the operator certificate chain\n"
+	   << "  --tls-key <path>     Absolute path to the operator private key\n"
+	   << "                       Network CP requires all three paths; Unix sockets take no TLS arguments\n"
 	   << "\n"
 	   << "Commit-Confirmed Pattern:\n"
 	   << "  Use --confirm-timeout with set-config to enable commit-confirmed mode.\n"
@@ -756,9 +821,8 @@ void usage(std::ostream &os)
 /**
  * @brief Entry point for the kinetumctl command-line client.
  *
- * Parses global options, opens the ControlService gRPC channel, dispatches one
- * command, prints command output, and exits. Usage errors return `2`,
- * operational failures return `1`, and successful commands return `0`.
+ * Parses global options and selects CP or, for explicit DP health, DataplaneService.
+ * The first RPC opens the admitted channel. Each command owns its request and retry budget.
  *
  * @param argc Argument count.
  * @param argv Argument vector.
@@ -769,13 +833,12 @@ int main(int argc, char **argv)
 {
 	kinetum::common::set_command_log_identity("kinetumctl");
 	try {
-		std::string endpoint = "127.0.0.1:50051";
+		std::string endpoint = kinetum::common::CP_SOCKET_ENDPOINT;
 		bool endpoint_supplied = false;
 		command_output_format out_format = command_output_format::TEXT;
 		int max_retries = DEFAULT_RETRIES;
 		int retry_delay_ms = DEFAULT_RETRY_DELAY_MS;
-		kinetum::common::tls_client_config tls;
-		bool tls_enabled = false;
+		kinetum::common::tls_identity_paths tls;
 
 		int i = 1;
 		for (; i < argc; i++) {
@@ -789,38 +852,24 @@ int main(int argc, char **argv)
 					.complete_exit_code = 0,
 				});
 			}
+			auto consumed = tls.consume(i, argc, argv);
+			if (!consumed.is_ok()) {
+				std::cerr << consumed.error().message() << '\n';
+				return 2;
+			}
+			if (*consumed) {
+				continue;
+			}
 			if (a == "--endpoint") {
-				if (!take_required_value(argc, argv, i, a, &value)) {
+				if (endpoint_supplied) {
+					std::cerr << "duplicate --endpoint\n";
 					return 2;
 				}
-				if (value.empty() || value.size() > 512u || value.front() == '-' ||
-				    !std::all_of(value.begin(), value.end(), [](char character) {
-					    const auto byte = static_cast<unsigned char>(character);
-					    return byte >= 0x21u && byte <= 0x7eu;
-				    })) {
-					std::cerr << "--endpoint must be one bounded printable atom\n";
+				if (!take_required_value(argc, argv, i, a, &value)) {
 					return 2;
 				}
 				endpoint = std::string(value);
 				endpoint_supplied = true;
-			} else if (a == "--tls-ca") {
-				if (!take_required_value(argc, argv, i, a, &value)) {
-					return 2;
-				}
-				tls.ca_pem_path = std::string(value);
-				tls_enabled = true;
-			} else if (a == "--tls-cert") {
-				if (!take_required_value(argc, argv, i, a, &value)) {
-					return 2;
-				}
-				tls.cert_pem_path = std::string(value);
-				tls_enabled = true;
-			} else if (a == "--tls-key") {
-				if (!take_required_value(argc, argv, i, a, &value)) {
-					return 2;
-				}
-				tls.key_pem_path = std::string(value);
-				tls_enabled = true;
 			} else if (a == "--retries") {
 				if (!take_required_value(argc, argv, i, a, &value)) {
 					return 2;
@@ -840,6 +889,10 @@ int main(int argc, char **argv)
 					return 2;
 				}
 			} else {
+				if (a.starts_with("-")) {
+					std::cerr << "unknown connection option: " << a << '\n';
+					return 2;
+				}
 				break;
 			}
 		}
@@ -886,20 +939,14 @@ int main(int argc, char **argv)
 		}
 		auto grpc_logging = std::move(grpc_logging_or).value();
 
-		std::shared_ptr<grpc::ChannelCredentials> creds;
-		if (tls_enabled) {
-			creds = kinetum::common::make_channel_credentials(tls);
-			if (!creds) {
-				std::cerr
-					<< "failed to configure TLS credentials; check --tls-ca/--tls-cert/--tls-key\n";
-				return 1;
-			}
-		} else {
-			creds = grpc::InsecureChannelCredentials();
+		const auto role = health_dp ? kinetum::common::control_role::DP : kinetum::common::control_role::CP;
+		auto target = kinetum::common::select_control_target(endpoint, role, std::move(tls));
+		if (!target.is_ok()) {
+			std::cerr << target.error().message() << '\n';
+			return 2;
 		}
-		auto chan = grpc::CreateChannel(endpoint, creds);
 		if (health_dp) {
-			auto dataplane = kinetum::dataplane::v1::DataplaneService::NewStub(chan);
+			rpc_client<kinetum::dataplane::v1::DataplaneService> dataplane(*target, role);
 			kinetum::dataplane::v1::HealthRequest request;
 			kinetum::dataplane::v1::HealthResponse response;
 			const auto transport = execute_with_retry(
@@ -907,7 +954,8 @@ int main(int argc, char **argv)
 					response.Clear();
 					grpc::ClientContext context;
 					set_deadline(context);
-					return dataplane->Health(&context, request, &response);
+					return dataplane.call(&kinetum::dataplane::v1::DataplaneService::Stub::Health,
+							      &context, request, &response);
 				},
 				max_retries, retry_delay_ms);
 			if (!transport.ok()) {
@@ -923,7 +971,7 @@ int main(int argc, char **argv)
 			}
 			return emit_success_response(response, out_format) ? 0 : 1;
 		}
-		auto stub = kinetum::control::v1::ControlService::NewStub(chan);
+		rpc_client<kinetum::control::v1::ControlService> client(*target, role);
 
 		if (cmd == "stats") {
 			// Parse optional flags for this command.
@@ -998,7 +1046,7 @@ int main(int argc, char **argv)
 			selection->set_include_storage_domain_stats(include_storage_domain_stats);
 			selection->set_include_port_stats(include_port_stats);
 			selection->set_include_topology_stats(include_topology_stats);
-			return execute_stats_command(*stub, req, endpoint, max_retries, retry_delay_ms, out_format);
+			return execute_stats_command(client, req, endpoint, max_retries, retry_delay_ms, out_format);
 		}
 
 		if (cmd == "set-config") {
@@ -1083,7 +1131,9 @@ int main(int argc, char **argv)
 					resp.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->SetConfigSnapshot(&ctx, req, &resp);
+					return client.call(
+						&kinetum::control::v1::ControlService::Stub::SetConfigSnapshot, &ctx,
+						req, &resp);
 				},
 				max_retries, retry_delay_ms);
 
@@ -1161,7 +1211,9 @@ int main(int argc, char **argv)
 						resp.Clear();
 						grpc::ClientContext ctx;
 						set_deadline(ctx);
-						return stub->ListSnapshots(&ctx, req, &resp);
+						return client.call(
+							&kinetum::control::v1::ControlService::Stub::ListSnapshots,
+							&ctx, req, &resp);
 					},
 					max_retries, retry_delay_ms);
 				if (!st.ok()) {
@@ -1271,7 +1323,9 @@ int main(int argc, char **argv)
 					resp.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->GetActiveSnapshot(&ctx, req, &resp);
+					return client.call(
+						&kinetum::control::v1::ControlService::Stub::GetActiveSnapshot, &ctx,
+						req, &resp);
 				},
 				max_retries, retry_delay_ms);
 			if (!st.ok()) {
@@ -1398,7 +1452,8 @@ int main(int argc, char **argv)
 					resp.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->Rollback(&ctx, req, &resp);
+					return client.call(&kinetum::control::v1::ControlService::Stub::Rollback, &ctx,
+							   req, &resp);
 				},
 				max_retries, retry_delay_ms);
 
@@ -1507,7 +1562,8 @@ int main(int argc, char **argv)
 					resp.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->ConfirmConfig(&ctx, req, &resp);
+					return client.call(&kinetum::control::v1::ControlService::Stub::ConfirmConfig,
+							   &ctx, req, &resp);
 				},
 				max_retries, retry_delay_ms);
 
@@ -1573,7 +1629,9 @@ int main(int argc, char **argv)
 						response.Clear();
 						grpc::ClientContext context;
 						set_deadline(context);
-						return stub->GetGuardrails(&context, request, &response);
+						return client.call(
+							&kinetum::control::v1::ControlService::Stub::GetGuardrails,
+							&context, request, &response);
 					},
 					max_retries, retry_delay_ms);
 				if (!transport.ok()) {
@@ -1747,7 +1805,8 @@ int main(int argc, char **argv)
 					current_response.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->GetGuardrails(&ctx, current_request, &current_response);
+					return client.call(&kinetum::control::v1::ControlService::Stub::GetGuardrails,
+							   &ctx, current_request, &current_response);
 				},
 				max_retries, retry_delay_ms);
 			if (!current_status.ok()) {
@@ -1793,7 +1852,9 @@ int main(int argc, char **argv)
 					resp.Clear();
 					grpc::ClientContext ctx;
 					set_deadline(ctx);
-					return stub->ConfigureGuardrails(&ctx, req, &resp);
+					return client.call(
+						&kinetum::control::v1::ControlService::Stub::ConfigureGuardrails, &ctx,
+						req, &resp);
 				},
 				max_retries, retry_delay_ms);
 
@@ -1835,7 +1896,8 @@ int main(int argc, char **argv)
 					response.Clear();
 					grpc::ClientContext context;
 					set_deadline(context);
-					return stub->HealthCheck(&context, request, &response);
+					return client.call(&kinetum::control::v1::ControlService::Stub::HealthCheck,
+							   &context, request, &response);
 				},
 				max_retries, retry_delay_ms);
 			if (!transport.ok()) {

@@ -377,7 +377,7 @@ Run with the default files:
 sudo /opt/kinetum/bin/kinetum_photon --bundle /var/lib/kinetum/bundles/edge
 ```
 
-Select another instance directory and an optional console mirror:
+To change the log directory and also see records in the terminal, run
 
 ```bash
 sudo /opt/kinetum/bin/kinetum_photon --log-console \
@@ -386,12 +386,12 @@ sudo /opt/kinetum/bin/kinetum_photon --log-console \
   --log-component-level module=debug
 ```
 
-Inspect files and typed health:
+For the default paths, inspect the DP log and both services' health.
 
 ```bash
 sudo tail -f /var/log/kinetum/kinetum_dp.log
-/opt/kinetum/bin/kinetumctl --endpoint 127.0.0.1:50051 health --service cp --format json
-/opt/kinetum/bin/kinetumctl --endpoint 127.0.0.1:50052 health --service dp --format json
+sudo /opt/kinetum/bin/kinetumctl health --service cp --format json
+sudo /opt/kinetum/bin/kinetumctl --endpoint unix:/run/kinetum/dp/service.sock health --service dp --format json
 ```
 
 After resolving a destination failure, send `SIGUSR1` to the exact Photon PID

@@ -8,10 +8,10 @@
  * @brief Data Plane gRPC adapter for one complete packet-runtime generation.
  * @author Fleming Patel
  *
- * The production DP host constructs one complete CONTROL_READY runtime before
- * exposing this service. Bootstrap delegates to that runtime's sole startup
- * owner, while Health observes only its immutable status publication. The
- * service never reads mutable workers, provider state, or configuration slots.
+ * The production DP host materializes a complete runtime before binding the
+ * service. A valid Health call reports STARTING until the host verifies the
+ * socket and publishes the service. Bootstrap then delegates to the runtime's
+ * sole startup owner, and Health reads coherent runtime status.
  * Prepare, Activate, Abort, and Status submit to the sole transition
  * coordinator and return typed identity, state, and failure observations.
  * GetStats delegates to the generation-scoped all-or-none telemetry source.
@@ -26,12 +26,16 @@
  * @par Thread Safety
  * gRPC may invoke handlers concurrently. Bootstrap and all four transition
  * operations submit through the bounded runtime mailbox and wait
- * unconditionally for the sole coordinator consumer. Health reads only the
- * immutable runtime-status publication. GetStats claims the runtime's
- * serialized cold source without holding a platform lock across provider
- * callbacks. Unavailable handlers write only caller-owned response memory.
- * The runtime must outlive the service.
+ * unconditionally for the sole coordinator consumer. Health gets its readiness
+ * identity from the runtime-status publication and its logging counters from
+ * the process logger. GetStats claims the runtime's serialized cold source
+ * without holding a platform lock across provider callbacks. Handlers never
+ * read mutable worker, provider or configuration-slot state directly.
+ * Unavailable handlers write only caller-owned response memory. The runtime
+ * must outlive the service.
  */
+
+#include <atomic>
 
 #include <grpcpp/grpcpp.h>
 
@@ -44,17 +48,18 @@ class partitioned_runtime;
 /**
  * @brief Serve one exact materialized packet-runtime generation.
  *
- * Health reports the generation's coherent CONTROL_READY or PACKET_READY
- * publication. Bootstrap owns fixed startup, while passive, synchronous-active,
- * and tracked-async live transitions consume the exact coordinator and ordered
- * worker protocol. A plan without
- * transition policy and surfaces without a final coherent owner return typed
- * application-level refusal.
+ * Before publish(), only Health can return a readiness observation. Other RPCs
+ * return transport UNAVAILABLE before touching the runtime. The method contracts
+ * below apply after publication. Health then reports CONTROL_READY or PACKET_READY
+ * from the generation's coherent status. Bootstrap owns fixed startup. Live
+ * transitions in passive, synchronous-active and tracked-async pipelines use the
+ * coordinator and ordered worker protocol. A plan without a transition policy
+ * rejects live transitions through the application status.
  *
  * @invariant runtime_ denotes one complete runtime that outlives the service.
  *
  * @par Thread Safety
- * Immutable and safe for concurrent gRPC dispatch.
+ * One startup thread publishes the verified listener. Concurrent handlers acquire that decision.
  */
 class dataplane_control_service final : public kinetum::dataplane::v1::DataplaneService::Service {
     public:
@@ -63,9 +68,15 @@ class dataplane_control_service final : public kinetum::dataplane::v1::Dataplane
 	 *
 	 * @param runtime Sole runtime generation owner. It must outlive this service.
 	 *
-	 * @post Health observes only @p runtime's immutable status publication.
+	 * @post Health reports STARTING until the listener owner calls publish().
 	 */
 	explicit dataplane_control_service(partitioned_runtime &runtime) noexcept;
+
+	/** @brief Admit control calls after verification of the bound socket inode. */
+	void publish() noexcept
+	{
+		published_.store(true, std::memory_order_release);
+	}
 
 	/**
 	 * @brief Restore one exact fixed bootstrap epoch before packet admission.
@@ -220,7 +231,8 @@ class dataplane_control_service final : public kinetum::dataplane::v1::Dataplane
 			       kinetum::dataplane::v1::DumpStateResponse *response) override;
 
     private:
-	partitioned_runtime &runtime_;	///< Sole complete generation owner; never nullable.
+	std::atomic<bool> published_{false};  ///< Health reports STARTING until socket admission commits.
+	partitioned_runtime &runtime_;	      ///< Sole complete generation owner; never nullable.
 };
 
 }  // namespace kinetum::dp

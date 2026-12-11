@@ -459,10 +459,35 @@ TEST(dataplane_control_service, health_schema_preserves_control_and_packet_ready
 	EXPECT_EQ(health->reserved_name_count(), 0);
 }
 
+/** @brief A materialized runtime stays behind STARTING until its control socket is admitted. */
+TEST_F(DataplaneControlServiceTest, unpublished_socket_has_no_readiness_or_mutation_authority)
+{
+	dataplane_control_service service(owner_->runtime());
+	grpc::ServerContext context;
+	kinetum::dataplane::v1::HealthRequest request;
+	kinetum::dataplane::v1::HealthResponse response;
+	ASSERT_TRUE(service.Health(&context, &request, &response).ok());
+	EXPECT_EQ(response.state(), kinetum::dataplane::v1::HealthResponse::STATE_STARTING);
+	EXPECT_EQ(response.runtime_generation(), 0U);
+	EXPECT_EQ(response.expected_workers(), 0U);
+	const auto unavailable = grpc::StatusCode::UNAVAILABLE;
+	EXPECT_EQ(service.BootstrapConfigSnapshot(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.PrepareConfigSnapshot(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.ActivateConfigSnapshot(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.AbortPreparedConfigSnapshot(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.GetEpochTransitionStatus(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.GetStats(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.Drain(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.DrainStatus(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.Shutdown(nullptr, nullptr, nullptr).error_code(), unavailable);
+	EXPECT_EQ(service.DumpState(nullptr, nullptr, nullptr).error_code(), unavailable);
+}
+
 /** @brief Prove Health reports only the coherent CONTROL_READY publication. */
 TEST_F(DataplaneControlServiceTest, health_reports_exact_control_ready_generation)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::HealthRequest request;
 	kinetum::dataplane::v1::HealthResponse response;
@@ -490,6 +515,7 @@ TEST_F(DataplaneControlServiceTest, health_reports_exact_control_ready_generatio
 TEST_F(DataplaneControlServiceTest, exact_bootstrap_maps_complete_packet_ready_result)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	grpc::ServerContext bootstrap_context;
 	kinetum::dataplane::v1::BootstrapConfigSnapshotResponse bootstrap_response;
 	const auto bootstrap_status = owner_->run_control_producer([&]() {
@@ -526,6 +552,7 @@ TEST_F(DataplaneControlServiceTest, exact_bootstrap_maps_complete_packet_ready_r
 TEST_F(DataplaneControlServiceTest, malformed_bootstrap_clears_every_result_field)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	auto malformed = owner_->bootstrap_request();
 	malformed.clear_idempotency_key();
 	grpc::ServerContext context;
@@ -551,6 +578,7 @@ TEST_F(DataplaneControlServiceTest, malformed_bootstrap_clears_every_result_fiel
 TEST_F(DataplaneControlServiceTest, post_ready_bootstrap_is_status_only_unavailable)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	grpc::ServerContext first_context;
 	kinetum::dataplane::v1::BootstrapConfigSnapshotResponse first_response;
 	const auto first_status = owner_->run_control_producer([&]() {
@@ -581,6 +609,7 @@ TEST_F(DataplaneControlServiceTest, live_transition_rpcs_map_exact_runtime_obser
 	kinetum::test_support::log_stderr_capture capture;
 	ASSERT_TRUE(capture.valid());
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	expect_live_transition_completion(*owner_, service);
 	std::string output;
 	ASSERT_TRUE(capture.finish(output));
@@ -626,6 +655,7 @@ TEST_F(DataplaneControlServiceTest, live_transition_rpcs_map_exact_runtime_obser
 TEST_F(DataplaneControlServiceTest, all_rpc_handlers_reject_null_inputs_uniformly)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	expect_all_null_inputs_rejected(service);
 }
 
@@ -633,6 +663,7 @@ TEST_F(DataplaneControlServiceTest, all_rpc_handlers_reject_null_inputs_uniforml
 TEST_F(DataplaneControlServiceTest, stats_are_status_only_unavailable_at_control_ready)
 {
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::StatsRequest request;
 	request.mutable_selection()->set_include_stage_stats(true);
@@ -650,6 +681,7 @@ TEST_F(DataplaneControlServiceTest, stats_publish_complete_operator_telemetry_af
 {
 	ASSERT_TRUE(owner_->bootstrap().is_ok());
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	kinetum::dataplane::v1::StatsRequest request;
 	request.mutable_selection();
 	kinetum::dataplane::v1::StatsResponse response;
@@ -669,6 +701,7 @@ TEST_F(DataplaneControlServiceTest, stats_selected_families_use_one_generation_s
 {
 	ASSERT_TRUE(owner_->bootstrap().is_ok());
 	dataplane_control_service service(owner_->runtime());
+	service.publish();
 	kinetum::dataplane::v1::StatsRequest request;
 	auto *selection = request.mutable_selection();
 	selection->set_include_stage_stats(true);

@@ -28,6 +28,7 @@
 #include "src/common/application_status.hpp"
 #include "src/dp/runtime_telemetry_source_owner.hpp"
 #include "src/dp/runtime_telemetry_snapshot_source.hpp"
+#include "tests/control_socket_fixture.hpp"
 
 namespace kinetum::dp
 {
@@ -537,15 +538,10 @@ TEST(runtime_io_backend, client_cancellation_does_not_release_an_accepted_collec
 	probe.owner = &owner;
 	ASSERT_TRUE(owner.publish(FIRST_TEST_GENERATION, std::make_unique<blocking_telemetry_source>(probe)).is_ok());
 	claimed_statistics_service service(owner);
-	grpc::ServerBuilder builder;
-	int port = 0;
-	builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-	builder.RegisterService(&service);
-	auto server = builder.BuildAndStart();
-	ASSERT_NE(server, nullptr);
-	ASSERT_GT(port, 0);
-	auto stub = kinetum::dataplane::v1::DataplaneService::NewStub(
-		grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+	kinetum::test::control_socket_fixture server(common::control_role::DP);
+	const auto started = server.start(service);
+	ASSERT_TRUE(started.is_ok()) << started.message();
+	auto stub = kinetum::dataplane::v1::DataplaneService::NewStub(server.channel());
 	grpc::ClientContext context;
 	context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
 	auto reply = std::async(std::launch::async, [&context, &stub] {
@@ -587,8 +583,7 @@ TEST(runtime_io_backend, client_cancellation_does_not_release_an_accepted_collec
 	}
 	probe.cv.notify_all();
 	retirement.join();
-	server->Shutdown();
-	server->Wait();
+	server.stop();
 	EXPECT_TRUE(probe.destroyed);
 	EXPECT_TRUE(probe.destroyed_without_owner_lock);
 }

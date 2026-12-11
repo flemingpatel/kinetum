@@ -11,14 +11,13 @@
  * This module implements the Control Plane's gRPC API, which provides configuration
  * management, snapshot operations, and guardrails for the Kinetum platform.
  *
- * Core Responsibilities:
+ * @par Core responsibilities
  * - Configuration snapshot lifecycle (apply, list, inspect, rollback)
  * - Fail-closed admission for exact Data Plane transitions
  * - Guardrails policy configuration and monitoring
  * - Health and statistics reporting
  *
- * Exact Transition Boundary:
- * ==========================
+ * @par Exact transition boundary
  * The permanent CP-to-DP wire carries a CP-allocated epoch, mutation sequence,
  * validation hash, and idempotency identity through Prepare, Activate, Abort,
  * and Status. Exact Bootstrap restores a fresh CONTROL_READY runtime;
@@ -35,7 +34,7 @@
  * idempotency identity. Any other exception at this process boundary is
  * terminate-class.
  *
- * Thread Safety:
+ * @par Thread safety
  * - All RPC handlers are thread-safe (gRPC may invoke handlers concurrently)
  * - All config mutations are serialized through the shared control_loop
  * - Guardrails policy is propagated via versioned_rcu_buffer (pinned reader views)
@@ -43,7 +42,9 @@
  *
  */
 
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <memory>
 #include <string>
 
@@ -65,10 +66,11 @@ class guardrails_runner;
  * all configuration management and monitoring capabilities for the platform.
  *
  * @par Service Responsibilities
- * The service holds:
- * - Reference to persistent config_store for snapshot storage
- * - gRPC stub to Data Plane for applying configuration updates
- * - Reference to the shared control_loop for all mutations
+ * After publication the service holds these dependencies.
+ * - A reference to the persistent config_store for snapshots and guardrails policy
+ * - An optional shared Data Plane stub for GetStats
+ * - A reference to the single control_loop for snapshot and guardrails mutations
+ * - An optional guardrails_runner for evaluation observations
  *
  * Mutation handlers require the shared control loop to be running. When the
  * host exposes only its control surface, they return `UNAVAILABLE` before
@@ -83,45 +85,28 @@ class guardrails_runner;
  * keeps the loop stopped and rejects before mutation construction.
  *
  * @par Lifecycle
- * 1. Construct with config_store and DP stub
- * 2. Register with gRPC ServerBuilder
- * 3. Handle RPCs (gRPC manages threading)
- * 4. Shutdown automatically when server stops
- *
- * @warning The config_store pointer must remain valid for the entire service
- *          lifetime. A non-null DP stub is shared-owned; a null stub
- *          deliberately makes DP-backed reads fail closed.
- *
- * @invariant store_ is non-null and valid for the lifetime of the service
- * @invariant dp_ either owns a valid stub or is null, in which case DP-backed
- *            reads return application UNAVAILABLE
+ * Bind the service before store admission. All nine RPCs return UNAVAILABLE until publish()
+ * installs the reconciled owners. The method contracts below apply after publication.
+ * Drain the server before retiring those owners.
  *
  * @see config_store For snapshot persistence
  * @see guardrails_runner For automatic rollback monitoring
  */
 class control_service_impl final : public kinetum::control::v1::ControlService::Service {
     public:
-	// ---------------------------------------------------------------------------
-	// Construction
-	// ---------------------------------------------------------------------------
+	// Service publication
 
 	/**
-	 * @brief Construct the control service.
-	 *
-	 * @param store Pointer to config_store; must outlive this object.
-	 * @param dp_stub Shared pointer to the Data Plane gRPC stub.
-	 * @param loop Sole control_loop; must outlive this object and serializes all
-	 *             mutations without an owned fallback.
-	 * @param guardrails Read-only evaluator source, or null without a runner.
-	 *                   A nonnull owner must outlive this service.
+	 * @brief Publish the reconciled state once from the sole startup thread.
+	 * @param store Durable authority that outlives all admitted calls.
+	 * @param dp_stub DP client, optionally absent for unavailable DP-backed reads.
+	 * @param loop Sole configuration writer, possibly stopped in control-only mode.
+	 * @param guardrails Optional evaluator that outlives admitted calls.
 	 */
-	control_service_impl(config_store *store,
-			     std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_stub,
-			     control_loop &loop, const guardrails_runner *guardrails);
+	void publish(config_store &store, std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_stub,
+		     control_loop &loop, const guardrails_runner *guardrails);
 
-	// ---------------------------------------------------------------------------
-	// Configuration Snapshot Operations
-	// ---------------------------------------------------------------------------
+	// Configuration snapshot operations
 
 	/**
 	 * @brief Set (or create) a configuration snapshot and make it active.
@@ -205,9 +190,7 @@ class control_service_impl final : public kinetum::control::v1::ControlService::
 	grpc::Status Rollback(grpc::ServerContext *context, const kinetum::control::v1::RollbackRequest *request,
 			      kinetum::control::v1::RollbackResponse *response) override;
 
-	// ---------------------------------------------------------------------------
-	// Commit-Confirmed Pattern
-	// ---------------------------------------------------------------------------
+	// Commit-confirmed updates
 
 	/**
 	 * @brief Confirm a pending configuration, preventing auto-rollback.
@@ -239,9 +222,7 @@ class control_service_impl final : public kinetum::control::v1::ControlService::
 				   const kinetum::control::v1::ConfirmConfigRequest *request,
 				   kinetum::control::v1::ConfirmConfigResponse *response) override;
 
-	// ---------------------------------------------------------------------------
-	// Guardrails Operations
-	// ---------------------------------------------------------------------------
+	// Guardrails operations
 
 	/**
 	 * @brief Configure the guardrails policy for automatic rollback.
@@ -283,21 +264,20 @@ class control_service_impl final : public kinetum::control::v1::ControlService::
 	 *
 	 * @param context Borrowed gRPC server context.
 	 * @param request Empty request.
-	 * @param response Cleared destination for optional policy and exact identity.
+	 * @param response Cleared destination for optional policy, its identity and matching evaluator evidence.
 	 * @return Transport OK with application status in @p response, transport
 	 *         INVALID_ARGUMENT for a null direct invocation, or transport
 	 *         UNAVAILABLE when the response cannot be represented.
 	 *
 	 * @par Thread Safety
-	 * Thread-safe. Reads the config store's coherent durable record.
+	 * The evaluation must name the durable policy generation. A second policy read checks its generation and hash.
+	 * If the evaluation names an active snapshot, that identity must match both reads bracketing the copy.
 	 */
 	grpc::Status GetGuardrails(grpc::ServerContext *context,
 				   const kinetum::control::v1::GetGuardrailsRequest *request,
 				   kinetum::control::v1::GetGuardrailsResponse *response) override;
 
-	// ---------------------------------------------------------------------------
-	// Health Check
-	// ---------------------------------------------------------------------------
+	// Service health
 
 	/**
 	 * @brief Check control-plane service health and readiness.
@@ -307,20 +287,18 @@ class control_service_impl final : public kinetum::control::v1::ControlService::
 	 *
 	 * @param context Borrowed gRPC server context.
 	 * @param request Empty request.
-	 * @param response Destination for serving state, version, and uptime.
+	 * @param response Destination for serving state, version, uptime and process logging status.
 	 * @return Transport OK with one exact health projection, transport
-	 *         INVALID_ARGUMENT for a null direct invocation, or transport
+	 *         INVALID_ARGUMENT for a null request or response or a malformed request, or transport
 	 *         UNAVAILABLE when the response cannot be represented.
 	 *
 	 * @par Thread Safety
-	 * Thread-safe. Only immutable identity and monotonic elapsed time are read.
+	 * Concurrent calls read the service start time and the process logging observation.
 	 */
 	grpc::Status HealthCheck(grpc::ServerContext *context, const kinetum::control::v1::HealthCheckRequest *request,
 				 kinetum::control::v1::HealthCheckResponse *response) override;
 
-	// ---------------------------------------------------------------------------
-	// Monitoring and Statistics
-	// ---------------------------------------------------------------------------
+	// Monitoring and statistics
 
 	/**
 	 * @brief Get one all-or-none Control Plane and Data Plane observation.
@@ -345,25 +323,26 @@ class control_service_impl final : public kinetum::control::v1::ControlService::
 			      kinetum::control::v1::StatsResponse *response) override;
 
     private:
-	// ---------------------------------------------------------------------------
-	// Member Variables
-	// ---------------------------------------------------------------------------
+	/** @brief Immutable set of RPC dependencies retained through server drain. */
+	struct service_state {
+		config_store &store;						     ///< Durable snapshots.
+		std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp;  ///< DP stats client.
+		control_loop &loop;						     ///< Sole mutation writer.
+		const guardrails_runner *guardrails;				     ///< Optional evaluator.
+	};
 
-	config_store *store_{nullptr};					      ///< Persistent snapshot storage.
-	std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_;  ///< Data Plane stub.
+	/**
+	 * @brief Acquire the published authorities before reading an RPC request.
+	 * @param[out] state Borrowed authorities for this call, or null during startup.
+	 * @return Transport admission for the running service.
+	 */
+	[[nodiscard]] grpc::Status admit_call_(const service_state *&state) const;
 
-	// ---------------------------------------------------------------------------
-	// Single Shared Authority (eliminates split-brain)
-	// ---------------------------------------------------------------------------
-	// All config mutations AND guardrails policy changes go through this single
-	// shared control_loop. No owned loop fallback - single mutation authority.
-	// GetGuardrails fences the runner's copied evidence against durable truth.
-	control_loop &loop_;		       ///< Sole shared semantic mutation authority.
-	const guardrails_runner *guardrails_;  ///< Optional process-owned observation publisher.
+	// Handlers acquire published_ before borrowing the references held in state_.
+	std::optional<service_state> state_;			 ///< Startup-owned storage.
+	std::atomic<const service_state *> published_{nullptr};	 ///< Null until publication.
 
-	// Service startup time (for uptime tracking)
-	std::chrono::steady_clock::time_point start_time_{
-		std::chrono::steady_clock::now()};  ///< Monotonic service start for uptime projection.
+	std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};  ///< Uptime origin.
 };
 
 }  // namespace kinetum::cp

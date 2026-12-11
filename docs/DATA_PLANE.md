@@ -51,7 +51,7 @@ that runs at DP startup, see [`QUARK.md`](QUARK.md).
 **Part 4: gRPC and Lifecycle**
 
 17. [gRPC Service (DataplaneService)](#17-grpc-service-dataplaneservice)
-18. [Authentication and TLS](#18-authentication-and-tls)
+18. [Local control access](#18-local-control-access)
 19. [Drain and Shutdown Protocol](#19-drain-and-shutdown-protocol)
 
 **Part 5: Cross-Cutting**
@@ -256,16 +256,16 @@ admits installed providers, and materializes a generation before publishing
 
 | # | Step | Notes |
 |---|------|-------|
-| 1 | Parse provider-neutral CLI and establish control-signal authority | Accept `--bundle`, `--listen`, TLS, shared logging options, and help. Block SIGINT/SIGTERM/SIGUSR1 before any thread starts, then create the sole nonblocking `signalfd`. |
+| 1 | Parse provider-neutral CLI and establish control-signal authority | Accept `--bundle`, local `--listen`, shared logging options, and help. Block SIGINT/SIGTERM/SIGUSR1, create the nonblocking `signalfd`, then admit and lock the private socket directory before provider or NIC effects. |
 | 2 | Verify the runtime bundle | `verify_runtime_bundle()` requires the manifest and canonical plan/snapshot/module paths, verifies every file identity, canonical plan hash, exact snapshot, and provider-topology semantics, and returns the sole compiled topology. |
 | 3 | Strict Quark runtime compat gate | `probe_host()` then `validate_runtime_compat(compiled_topology, host)` verifies exact compiled CPU, service, NUMA, and host-memory facts without a second plan walk, filtering, repair, or provider inference. |
-| 4 | Admit cold diagnostics and the gRPC endpoint | Admit the role files, bind the logging writer to the compiled coordinator CPU, and install native gRPC capture. Validate TLS material and register only the requested listen endpoint; no server thread starts yet. |
+| 4 | Admit cold diagnostics | Admit the role files, bind the logging writer to the compiled coordinator CPU, and install native gRPC capture. |
 | 5 | Preallocate coordinator command authority | Independently validate the coordinator's plan-authored power-of-two capacity in `2..64`, require zero on every lifecycle executor, and allocate the complete MPMC queue plus nonblocking `eventfd` before provider components load. |
 | 6 | Admit exact provider installation | Derive `<root>/bin/kinetum_dp` from `/proc/self/exe`, authenticate the fixed signed inventory with the production anchor, load only the compiled required component set, run exact COMPONENT-phase proofs, and seal the catalog. A post-load failure emits a bounded diagnostic and fails stop. |
 | 7 | Build the complete generation input | Move the canonical plan, sole compiled topology, unbound command mailbox, admitted catalog, exact verified module-image set, and nonzero generation identity into one move-only input. |
 | 8 | Materialize transactionally | Freeze the exact coordinator participants, construct its empty state, and allocate the stable RUN/TRANSITION/STOP worker-command publication; admit module images/contexts and pre-create lifecycle executors; materialize facilities, storage, I/O, execution, and transitions; then construct exact-NUMA DATA rings, source role pairs, boundary future holds, pre-resolved kernels, worker state, and lifecycle services. The launcher binds the calling thread to the planned coordinator CPU; the mailbox then binds that same thread as sole consumer. Recoverable failure unwinds in reverse order; an unprovable foreign-runtime rollback fails stop. |
 | 9 | Publish `CONTROL_READY` | Publish one immutable runtime graph and status record while packet workers remain behind the closed bootstrap gate. |
-| 10 | Start the control service | Build the TLS or insecure gRPC server around the complete runtime. Control readiness is not packet permission. |
+| 10 | Start the control service | Bind the private listener around the complete runtime, verify its socket inode and mode, then admit RPCs. Health reports `STARTING` during listener publication. |
 | 11 | Restore exact bootstrap | A gRPC producer validates CP's durable canonical request, publishes one fixed mailbox record, and waits unconditionally. The main/coordinator thread orchestrates lifecycle-executor preparation for every context, launches workers behind the activation gate, owner-activates every view, commits the complete snapshot plus allocator watermarks, and waits for every worker to publish `RUNNING` while packet bodies remain closed. |
 | 12 | Activate packet I/O and publish `PACKET_READY` | Invoke the mandatory whole-driver activation callbacks in canonical order, publish one coherent runtime-status snapshot, and only then release every worker into its exact active-epoch packet loop. |
 | 13 | Serve and supervise | The main/coordinator thread blocks in `poll()` over `signalfd`, command and lifecycle `eventfd`s, and the earliest monotonic telemetry or transition deadline. It gives termination first priority and due deadlines priority over ordinary work, executes at most one command per command turn, drains lifecycle result rings independently of wake counts, alternates simultaneously ready command/lifecycle sources, and probes committed certificate progress at the existing bounded cadence. |
@@ -281,21 +281,11 @@ module, provider, or child-process retirement.
 | Flag                              | Default            | Purpose                                                       |
 | --------------------------------- | ------------------ | ------------------------------------------------------------- |
 | `--bundle <dir>`                  | (required)         | Complete verified runtime bundle root.                        |
-| `--listen <addr:port>`            | `0.0.0.0:50052`    | gRPC listen address for the DataplaneService.                 |
-| `--tls-cert <path>`               | (insecure)         | Server TLS cert chain PEM.                                    |
-| `--tls-key <path>`                | (insecure)         | Server TLS private key PEM.                                   |
-| `--tls-ca <path>`                 | (insecure)         | Client CA PEM (for mTLS).                                     |
-| `--tls-require-client-auth`       | false              | Enforce mTLS.                                                 |
+| `--listen <unix:/path>` | `unix:/run/kinetum/dp/service.sock` | Private pathname socket for the DataplaneService. |
 | `--log-dir <absolute-dir>`       | `/var/log/kinetum` | Select protected process log storage. |
 
 The shared level, component override, byte/count retention, and console options
 are specified in [Logging](LOGGING.md). They do not change plan wiring.
-
-TLS for the DP is set via the four kebab-case TLS flags above. If any are
-set, `tls_enabled=true` and `make_server_credentials(tls_cfg)` is used.
-TLS credential construction is fail-closed: missing, partial, or
-unreadable TLS material makes `dp_main` abort before the gRPC server is
-started.
 
 ### 4. Threading Model
 
@@ -457,7 +447,7 @@ This matters because:
   gRPC pool may exist, and each packet worker is either not launched or blocked
   behind the activation gate. No worker executes RX or packet callbacks before
   the complete bootstrap commit; owner-worker ACTIVATE is part of that commit.
-- All packet hot-path work happens on a runtime worker. TLS and packet-runtime
+- All packet hot-path work happens on a runtime worker. Packet-runtime
   telemetry/lifecycle RPC handlers run on the applicable gRPC pool thread.
   Explicit cold lifecycle callbacks run on their planned lifecycle executor,
   never on a packet worker or gRPC handler thread.
@@ -1927,9 +1917,9 @@ native pool sampling and device-readiness checks.
 ### 17. gRPC Service (DataplaneService)
 
 `kinetum.dataplane.v1.DataplaneService` listens at `--listen` (default
-`0.0.0.0:50052`). Its mutation surface is the **internal CP-to-DP backchannel**;
-operators use `kinetum.control.v1.ControlService`. The read-only `Health` RPC is
-also available through `kinetumctl health --service dp`. See
+`unix:/run/kinetum/dp/service.sock`). Its mutation surface is the **internal CP-to-DP backchannel**;
+operators use `kinetum.control.v1.ControlService`. Direct DP health requires an
+explicit socket endpoint, as shown in [Section 18](#18-local-control-access). See
 [`GRPC_API.md`](GRPC_API.md) for the wire contract.
 
 Production registers one `dataplane_control_service` that borrows the complete
@@ -1952,7 +1942,9 @@ held Activate before retiring the runtime and waiting for handler exit. Only
 that coordinator thread may call `shutdown()`; a foreign-thread
 teardown attempt is terminate-class.
 
-**RPCs and implementation status:**
+Before socket verification and service publication, a valid `Health` request
+reports `STATE_STARTING`. The other ten RPCs return transport `UNAVAILABLE`.
+After publication the handlers serve the following requests.
 
 | RPC | Production behavior |
 | --- | --- |
@@ -1973,35 +1965,24 @@ while application status is carried in the response. A null request or response
 in a direct invocation is transport `INVALID_ARGUMENT`; supported dispatch with
 an unavailable capability is transport `OK` plus explicit application status.
 
-### 18. Authentication and TLS
+### 18. Local control access
 
-The DP exposes four TLS flags via `dp_main.cpp`:
+DP binds one Unix pathname socket, including on direct launch. The directory
+must belong to the service UID with mode `0700`. The published socket has that
+UID and mode `0600`. Its directory lock is acquired before provider admission,
+huge-page use or NIC configuration and held until the server retires.
+After materialization, a bind failure shuts down the runtime.
 
-| Flag                          | Meaning                                                                  |
-| ----------------------------- | ------------------------------------------------------------------------ |
-| `--tls-cert <pem>`            | Server certificate chain (PEM).                                          |
-| `--tls-key <pem>`             | Server private key (PEM).                                                |
-| `--tls-ca <pem>`              | Client CA certificate (PEM). Used for mTLS verification.                 |
-| `--tls-require-client-auth`   | Enforce mTLS: reject clients that do not present a verified certificate. |
+Photon checks the peer PID on the same connected descriptor it uses for
+readiness. CP connects locally for bootstrap and later RPCs. A privileged
+operator can inspect DP even when CP is down:
 
-If any of the four flags is set, `tls_enabled = true` and the gRPC
-listening port is built with
-`make_server_credentials(tls_cfg)`. If none of the flags is set, the
-listening port is built with `grpc::InsecureServerCredentials()`.
+```sh
+sudo kinetumctl --endpoint unix:/run/kinetum/dp/service.sock health --service dp
+```
 
-TLS credential construction is fail-closed. If any DP TLS flag is
-provided, the certificate and key must be readable and nonempty; if
-`--tls-require-client-auth` is provided, `--tls-ca` must also be
-readable and nonempty. `make_server_credentials()` returns `nullptr` on invalid TLS
-configuration, certificate validity or key-strength failure, or a self-signed
-leaf certificate, and `dp_main` exits before binding the gRPC service. Root CA
-material may be self-signed; gRPC owns peer-hostname verification. For
-DP process flags, this section is the authority; [`GRPC_API.md`](GRPC_API.md)
-documents the wire-level RPC contract.
-
-For the DP, mTLS configuration on the server side requires all of
-`--tls-cert`, `--tls-key`, `--tls-ca`, and `--tls-require-client-auth`.
-Without `--tls-ca`, client certificates cannot be verified.
+Directory permissions admit the whole service. Remote operators reach CP
+through its mutual-TLS listener. See [Photon](PHOTON.md#7-process-layout-command-construction-and-ipc).
 
 ### 19. Drain and Shutdown Protocol
 
@@ -2221,7 +2202,7 @@ the certified old-work and reader-grace boundary.
 | Module SDK contract (exact descriptor, lifecycle shell, live context, batch layout) | SDK (see [`MODULE_SDK.md`](MODULE_SDK.md))         |
 | Provider artifact provenance and exact ABI admission                     | Signed installed inventory + shared held-descriptor admission |
 | Requested implementation availability                                   | Sealed runtime provider catalog containing exactly the compiled required contract set |
-| TLS configuration                                                   | Each binary owns its own flags (CP, DP, kinetumctl)    |
+| Local DP access | DP owns its socket. Photon and CP consume it. |
 
 ### 23. Where to Go Next
 

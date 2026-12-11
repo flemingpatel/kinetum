@@ -37,6 +37,7 @@
 
 #include "src/common/status.hpp"
 #include "src/common/log_options.hpp"
+#include "src/common/control_endpoint.hpp"
 #include "src/common/status_or.hpp"
 #include "src/photon/process.hpp"
 #include "src/photon/readiness.hpp"
@@ -60,22 +61,23 @@ enum class restart_policy : uint8_t {
  * resolved before the transaction. `bundle_root`, `bootstrap_snapshot_path`,
  * and `plan_content_hash` come from one admitted runtime bundle. DP re-admits
  * that complete root independently; CP receives the exact bootstrap artifact
- * and plan identity. The pair owner retains this complete value unchanged for
- * any policy-authorized replacement.
+ * and plan identity. Both readiness gates use the spawned DP's PID on its private
+ * socket. Only CP receives the optional network listener and TLS paths. The
+ * pair owner retains this complete value for any policy-authorized replacement.
  */
 struct supervised_startup_spec {
 	std::string dp_executable;					///< Canonical absolute DP process image.
 	std::string cp_executable;					///< Canonical absolute CP process image.
 	std::string bundle_root;					///< Canonical verified runtime-bundle root.
-	std::string dp_endpoint;					///< Shared DP listen/CP client endpoint.
-	std::string cp_listen;						///< CP listen endpoint.
+	std::string dp_endpoint;					///< Private socket used by DP, CP and Photon.
+	kinetum::common::control_listeners cp_listeners;		///< Local and optional network CP listeners.
 	std::string config_store_dir;					///< Absolute CP durable-state directory.
 	std::string bootstrap_snapshot_path;				///< Canonical verified ConfigSnapshot path.
 	std::string plan_content_hash;					///< Exact lowercase DeploymentPlan SHA-256.
 	readiness_wait_policy control_wait{CONTROL_READY_WAIT_POLICY};	///< First exact readiness gate.
 	readiness_wait_policy packet_wait{PACKET_READY_WAIT_POLICY};	///< Second exact readiness gate.
 	int termination_timeout_ms{STARTUP_TERMINATE_TIMEOUT_MS};	///< Rollback SIGTERM grace interval.
-	kinetum::common::log_options logging;  ///< Exact immutable settings forwarded to both children.
+	kinetum::common::log_options logging;				///< Log settings forwarded to both children.
 };
 
 /**
@@ -152,9 +154,9 @@ using startup_shutdown_check = std::function<bool()>;
  * @brief Validate all startup authority and timing before child construction.
  *
  * @param spec Candidate startup transaction input.
- * @return OK when every required string/path/hash is present, both readiness
- *         policies are coherent, and the termination timeout is positive;
- *         INVALID_ARGUMENT otherwise.
+ * @return OK for valid paths, listener settings, plan hash and wait policies.
+ *         A network listener on a TLS-disabled build returns FAILED_PRECONDITION.
+ *         Invalid arguments return their admission error.
  *
  * @par Side Effects
  * None. This function does not inspect filesystem contents or create children.

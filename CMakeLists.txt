@@ -539,6 +539,8 @@ add_library(kinetum_common STATIC
   src/common/plan_buffer_budget.cpp
   src/common/transition_topology.cpp
   src/common/tls.cpp
+  src/common/control_endpoint.cpp
+  src/common/control_socket.cpp
   src/common/time.cpp
   src/common/log.cpp
   src/common/log_record.cpp
@@ -1605,6 +1607,7 @@ if(KINETUM_ENABLE_TESTS)
     tests/test_numa_lifecycle_memory_provider.cpp
     tests/test_sha256.cpp
     tests/test_tls.cpp
+    tests/test_control_access.cpp
     tests/test_photon_process.cpp
     tests/test_signal_control.cpp
     tests/test_photon_startup.cpp

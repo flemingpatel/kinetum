@@ -32,6 +32,10 @@ namespace kinetum::dp
 namespace
 {
 
+// =============================================================================
+// RPC admission and status responses
+// =============================================================================
+
 /** @brief Application diagnostic for unavailable runtime lifecycle operations. */
 constexpr char RUNTIME_LIFECYCLE_UNAVAILABLE[] = "Data Plane runtime lifecycle operation is unavailable";
 
@@ -91,6 +95,23 @@ grpc::Status null_request_or_response()
 }
 
 /**
+ * @brief Admit a DP call only after the listener and its request and response are available.
+ * @param published Listener publication word.
+ * @param complete Whether both RPC message pointers are present.
+ * @return Transport admission, checked before any runtime access.
+ */
+grpc::Status admit_call(const std::atomic<bool> &published, bool complete)
+{
+	if (!published.load(std::memory_order_acquire)) {
+		return grpc::Status(grpc::StatusCode::UNAVAILABLE, "starting");
+	}
+	if (!complete) {
+		return null_request_or_response();
+	}
+	return grpc::Status::OK;
+}
+
+/**
  * @brief Preserve transport ambiguity when a response cannot be represented.
  * @param operation Calling handler or adapter whose response could not be constructed.
  * @return gRPC UNAVAILABLE without an authoritative partial response.
@@ -102,6 +123,10 @@ grpc::Status response_construction_unavailable(std::string_view operation) noexc
 	// The log carries the diagnostic; allocation failure must not allocate another message.
 	return grpc::Status(grpc::StatusCode::UNAVAILABLE, {});
 }
+
+// =============================================================================
+// Epoch-transition results and observations
+// =============================================================================
 
 /**
  * @brief Borrow exact bounded diagnostic bytes from one internal observation.
@@ -383,15 +408,18 @@ void log_transition_result(std::string_view operation, uint64_t mutation_sequenc
  *
  * @tparam request_type Generated request type.
  * @tparam response_type Generated response type with mutable_status().
+ * @param published Service publication word set after socket verification.
  * @param request Caller request.
  * @param response Caller response.
- * @return Transport OK with application UNAVAILABLE, or INVALID_ARGUMENT.
+ * @return Transport UNAVAILABLE before publication or if the response cannot be represented,
+ *         INVALID_ARGUMENT for null inputs after publication, otherwise OK with application UNAVAILABLE.
  */
 template <typename request_type, typename response_type>
-grpc::Status reject_runtime_lifecycle(const request_type *request, response_type *response)
+grpc::Status reject_runtime_lifecycle(const std::atomic<bool> &published, const request_type *request,
+				      response_type *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	set_application_unavailable(response->mutable_status(), RUNTIME_LIFECYCLE_UNAVAILABLE);
@@ -406,6 +434,10 @@ try {
 
 }  // namespace
 
+// =============================================================================
+// Bootstrap and epoch-transition RPCs
+// =============================================================================
+
 dataplane_control_service::dataplane_control_service(partitioned_runtime &runtime) noexcept
 	: runtime_(runtime)
 {
@@ -415,8 +447,8 @@ grpc::Status dataplane_control_service::BootstrapConfigSnapshot(
 	grpc::ServerContext *, const kinetum::dataplane::v1::BootstrapConfigSnapshotRequest *request,
 	kinetum::dataplane::v1::BootstrapConfigSnapshotResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 
@@ -456,8 +488,8 @@ dataplane_control_service::PrepareConfigSnapshot(grpc::ServerContext *,
 						 const kinetum::dataplane::v1::PrepareConfigSnapshotRequest *request,
 						 kinetum::dataplane::v1::PrepareConfigSnapshotResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	KINETUM_LOG_INFO("dp", "dp.prepare.requested", "snapshot={} revision={} mutation_sequence={} target_epoch={}",
@@ -495,8 +527,8 @@ dataplane_control_service::ActivateConfigSnapshot(grpc::ServerContext *,
 						  const kinetum::dataplane::v1::ActivateConfigSnapshotRequest *request,
 						  kinetum::dataplane::v1::ActivateConfigSnapshotResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	KINETUM_LOG_INFO("dp", "dp.activate.requested", "mutation_sequence={} target_epoch={}",
@@ -533,8 +565,8 @@ grpc::Status dataplane_control_service::AbortPreparedConfigSnapshot(
 	grpc::ServerContext *, const kinetum::dataplane::v1::AbortPreparedConfigSnapshotRequest *request,
 	kinetum::dataplane::v1::AbortPreparedConfigSnapshotResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	KINETUM_LOG_INFO("dp", "dp.abort.requested", "mutation_sequence={} target_epoch={}",
@@ -558,8 +590,8 @@ grpc::Status dataplane_control_service::GetEpochTransitionStatus(
 	grpc::ServerContext *, const kinetum::dataplane::v1::GetEpochTransitionStatusRequest *request,
 	kinetum::dataplane::v1::GetEpochTransitionStatusResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	const auto result = runtime_.query_epoch_transition(*request);
@@ -597,12 +629,16 @@ try {
 	std::terminate();
 }
 
+// =============================================================================
+// Statistics and readiness
+// =============================================================================
+
 grpc::Status dataplane_control_service::GetStats(grpc::ServerContext *,
 						 const kinetum::dataplane::v1::StatsRequest *request,
 						 kinetum::dataplane::v1::StatsResponse *response)
 try {
-	if (request == nullptr || response == nullptr) {
-		return null_request_or_response();
+	if (auto admission = admit_call(published_, request && response); !admission.ok()) {
+		return admission;
 	}
 	response->Clear();
 	const auto selection_status = common::validate_dataplane_stats_request(*request);
@@ -665,6 +701,11 @@ try {
 		return grpc::Status::OK;
 	}
 
+	if (!published_.load(std::memory_order_acquire)) {
+		response->set_state(kinetum::dataplane::v1::HealthResponse::STATE_STARTING);
+		set_application_success(response->mutable_status());
+		return grpc::Status::OK;
+	}
 	runtime_status_snapshot observed{};
 	const auto read = runtime_.status_publication().try_read(observed);
 	if (read != publication_read_result::AVAILABLE) {
@@ -695,32 +736,36 @@ try {
 	std::terminate();
 }
 
+// =============================================================================
+// Runtime lifecycle RPCs
+// =============================================================================
+
 grpc::Status dataplane_control_service::Drain(grpc::ServerContext *,
 					      const kinetum::dataplane::v1::DrainRequest *request,
 					      kinetum::dataplane::v1::DrainResponse *response)
 {
-	return reject_runtime_lifecycle(request, response);
+	return reject_runtime_lifecycle(published_, request, response);
 }
 
 grpc::Status dataplane_control_service::DrainStatus(grpc::ServerContext *,
 						    const kinetum::dataplane::v1::DrainStatusRequest *request,
 						    kinetum::dataplane::v1::DrainStatusResponse *response)
 {
-	return reject_runtime_lifecycle(request, response);
+	return reject_runtime_lifecycle(published_, request, response);
 }
 
 grpc::Status dataplane_control_service::Shutdown(grpc::ServerContext *,
 						 const kinetum::dataplane::v1::ShutdownRequest *request,
 						 kinetum::dataplane::v1::ShutdownResponse *response)
 {
-	return reject_runtime_lifecycle(request, response);
+	return reject_runtime_lifecycle(published_, request, response);
 }
 
 grpc::Status dataplane_control_service::DumpState(grpc::ServerContext *,
 						  const kinetum::dataplane::v1::DumpStateRequest *request,
 						  kinetum::dataplane::v1::DumpStateResponse *response)
 {
-	return reject_runtime_lifecycle(request, response);
+	return reject_runtime_lifecycle(published_, request, response);
 }
 
 }  // namespace kinetum::dp

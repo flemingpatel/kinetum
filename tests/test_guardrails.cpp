@@ -2419,7 +2419,8 @@ TEST(guardrails_runner_real, unconfigured_to_enabled_transition_drives_exact_att
 	// Start runner with no policy published.
 	guardrails_runner gr(store.get(), dp.stub, loop);
 	ASSERT_TRUE(gr.start().is_ok());
-	control_service_impl api(store.get(), dp.stub, loop, &gr);
+	control_service_impl api;
+	api.publish(*store, dp.stub, loop, &gr);
 	const auto read_evaluation = [&api]() {
 		grpc::ServerContext context;
 		kinetum::control::v1::GetGuardrailsRequest request;
@@ -2713,7 +2714,8 @@ TEST(control_service_set_config, reject_confirm_timeout_over_uint32)
 	control_loop loop(store.get(), dp.stub);
 	ASSERT_TRUE(loop.start().is_ok());
 
-	control_service_impl service(store.get(), dp.stub, loop, nullptr);
+	control_service_impl service;
+	service.publish(*store, dp.stub, loop, nullptr);
 	kinetum::control::v1::SetConfigSnapshotRequest req;
 	*req.mutable_snapshot() = make_cp_test_snapshot("snap_oversized_timeout", 1);
 	req.set_confirm_timeout_ms(static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1U);
@@ -2743,7 +2745,8 @@ TEST(control_service_set_config, oversized_snapshot_is_resource_exhausted_before
 	dp.start();
 	control_loop loop(store.get(), dp.stub);
 	ASSERT_TRUE(loop.start().is_ok());
-	control_service_impl service(store.get(), dp.stub, loop, nullptr);
+	control_service_impl service;
+	service.publish(*store, dp.stub, loop, nullptr);
 
 	kinetum::control::v1::SetConfigSnapshotRequest request;
 	*request.mutable_snapshot() = make_cp_test_snapshot("oversized", 1);
@@ -2784,7 +2787,8 @@ TEST(control_service_readiness, stopped_mutation_authority_rejects_before_all_si
 	control_loop loop(store.get(), dp.stub);
 	ASSERT_FALSE(loop.is_running());
 	const uint64_t initial_guardrails_generation = loop.guardrails_state().policy.version();
-	control_service_impl service(store.get(), dp.stub, loop, nullptr);
+	control_service_impl service;
+	service.publish(*store, dp.stub, loop, nullptr);
 
 	grpc::ServerContext set_context;
 	kinetum::control::v1::SetConfigSnapshotRequest set_request;
@@ -2865,7 +2869,8 @@ TEST(control_service_guardrails, configure_and_get_use_one_durable_retry_identit
 	ASSERT_TRUE(reconcile_cp_test_bootstrap(*store, make_cp_test_snapshot("guardrails-wire", 1)).is_ok());
 	control_loop loop(store.get(), nullptr);
 	ASSERT_TRUE(loop.start().is_ok());
-	control_service_impl service(store.get(), nullptr, loop, nullptr);
+	control_service_impl service;
+	service.publish(*store, nullptr, loop, nullptr);
 
 	grpc::ServerContext empty_context;
 	kinetum::control::v1::GetGuardrailsRequest empty_request;
@@ -2960,7 +2965,8 @@ TEST(control_service_confirm, exact_identity_and_key_retry_map_one_terminal_resu
 	ASSERT_TRUE(store->complete_epoch_transition(transition_or->identity, kinetum::common::unix_time_ms()).is_ok());
 	control_loop loop(store.get(), nullptr);
 	ASSERT_TRUE(loop.start().is_ok());
-	control_service_impl service(store.get(), nullptr, loop, nullptr);
+	control_service_impl service;
+	service.publish(*store, nullptr, loop, nullptr);
 
 	kinetum::control::v1::ConfirmConfigRequest request;
 	request.set_snapshot_id("confirm-wire-target");
