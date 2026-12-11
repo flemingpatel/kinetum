@@ -1209,8 +1209,7 @@ kinetum_pack \
 
 kinetum_bundle_verify --bundle artifacts/config_rollout_v2
 
-kinetumctl --endpoint "${CP_ENDPOINT}" \
-  set-config artifacts/config_rollout_v2/configs/config_snapshot.pbtxt \
+sudo kinetumctl set-config artifacts/config_rollout_v2/configs/config_snapshot.pbtxt \
   --confirm-timeout 300000
 ```
 
@@ -1363,9 +1362,9 @@ The bundle format has no provision for encrypted content, no key
 derivation, no secret-store integration. Secrets that the pipeline
 or modules need at runtime should be supplied **outside** the bundle:
 
-- TLS keys and certificates: read from the local filesystem with
-  paths supplied via runtime flags (e.g., `kinetumctl --tls-cert
-  /etc/kinetum/client.pem`). See [`KINETUMCTL.md`](KINETUMCTL.md).
+- For network administration, Photon passes CP the paths to the server
+  certificate, private key and trusted operator CA. The remote CLI uses its
+  own identity and trusted server CA. See [kinetumctl](KINETUMCTL.md#5-endpoint-and-tls).
 - API tokens, credentials, and license keys: supply them through the
   separately owned secret-management path of the component that consumes
   them.

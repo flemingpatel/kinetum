@@ -40,7 +40,7 @@
 #include <vector>
 
 #include <grpc/support/time.h>
-#include <grpcpp/create_channel.h>
+#include <grpcpp/create_channel_posix.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/support/client_interceptor.h>
 #include <google/protobuf/unknown_field_set.h>
@@ -303,10 +303,7 @@ class CpStatsForwardingTest : public ::testing::Test {
 	/** @brief Stop every fixture owner and remove its durable test root. */
 	void TearDown() override
 	{
-		if (cp_server_) {
-			cp_server_->Shutdown();
-			cp_server_->Wait();
-		}
+		cp_server_.stop();
 		if (loop_) {
 			loop_->stop();
 		}
@@ -366,24 +363,20 @@ class CpStatsForwardingTest : public ::testing::Test {
 		if (observe) {
 			std::vector<std::unique_ptr<grpc::experimental::ClientInterceptorFactoryInterface>> observers;
 			observers.push_back(std::make_unique<stats_call_observer>(std::move(observe)));
+			auto fd = common::connect_control_descriptor(dp_.transport.path(), common::control_role::DP);
+			ASSERT_TRUE(fd.is_ok()) << fd.error().message();
 			dp_.stub = kinetum::dataplane::v1::DataplaneService::NewStub(
-				grpc::experimental::CreateCustomChannelWithInterceptors(
-					"localhost:" + std::to_string(dp_.port), grpc::InsecureChannelCredentials(),
-					grpc::ChannelArguments{}, std::move(observers)));
+				grpc::experimental::CreateCustomInsecureChannelWithInterceptorsFromFd(
+					"localhost", fd->release(), grpc::ChannelArguments{}, std::move(observers)));
 		}
 		loop_ = std::make_unique<control_loop>(store_.get(), dp_.stub);
 		ASSERT_TRUE(loop_->start().is_ok());
-		cp_service_ = std::make_unique<control_service_impl>(store_.get(), dp_.stub, *loop_, nullptr);
+		cp_service_ = std::make_unique<control_service_impl>();
+		cp_service_->publish(*store_, dp_.stub, *loop_, nullptr);
 		forwarder_ = std::make_unique<stats_forwarding_service>(*cp_service_);
-		grpc::ServerBuilder builder;
-		int port = 0;
-		builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-		builder.RegisterService(forwarder_.get());
-		cp_server_ = builder.BuildAndStart();
-		ASSERT_NE(cp_server_, nullptr);
-		ASSERT_GT(port, 0);
-		cp_stub_ = kinetum::control::v1::ControlService::NewStub(
-			grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+		const auto started = cp_server_.start(*forwarder_);
+		ASSERT_TRUE(started.is_ok()) << started.message();
+		cp_stub_ = kinetum::control::v1::ControlService::NewStub(cp_server_.channel());
 	}
 
 	std::filesystem::path dir_;			       ///< Fixture-owned durable configuration directory.
@@ -392,7 +385,7 @@ class CpStatsForwardingTest : public ::testing::Test {
 	std::unique_ptr<control_loop> loop_;		       ///< Production control loop forwarding the observation.
 	std::unique_ptr<control_service_impl> cp_service_;     ///< Public Control Plane RPC surface under test.
 	std::unique_ptr<stats_forwarding_service> forwarder_;  ///< Admission hook around the production service.
-	std::unique_ptr<grpc::Server> cp_server_;	       ///< Server that owns genuine incoming call contexts.
+	test::control_socket_fixture cp_server_;	       ///< Server that owns genuine incoming call contexts.
 	std::unique_ptr<kinetum::control::v1::ControlService::Stub> cp_stub_;  ///< Native operator-side client.
 };
 
@@ -832,8 +825,7 @@ TEST_F(CpStatsForwardingTest, expired_incoming_deadline_short_circuits_before_da
 	caller_completed.set_value();
 	const auto completion = result.wait_for(std::chrono::seconds(2));
 	// Join every callback before inspecting the final evidence, including failure paths.
-	cp_server_->Shutdown();
-	cp_server_->Wait();
+	cp_server_.stop();
 	EXPECT_EQ(transport.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
 	ASSERT_EQ(completion, std::future_status::ready);
 	const auto observed = result.get();
@@ -935,8 +927,7 @@ TEST_F(CpStatsForwardingTest, incoming_cancellation_reaches_the_native_child_con
 	const auto admitted = admission.wait_for(std::chrono::seconds(2));
 	context.TryCancel();
 	const auto transport = call.get();
-	cp_server_->Shutdown();
-	cp_server_->Wait();
+	cp_server_.stop();
 	dp_.shutdown();
 	EXPECT_EQ(admitted, std::future_status::ready);
 	EXPECT_EQ(transport.error_code(), grpc::StatusCode::CANCELLED);

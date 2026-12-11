@@ -18,6 +18,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include "src/common/control_socket.hpp"
 #include "src/common/dataplane_health_contract.hpp"
 #include "src/common/status.hpp"
 
@@ -160,27 +161,30 @@ classify_readiness_state(readiness_gate gate, kinetum::dataplane::v1::HealthResp
 grpc_dp_health_observer::grpc_dp_health_observer(std::string endpoint)
 	: endpoint_(std::move(endpoint))
 {
-	auto channel = grpc::CreateChannel(endpoint_, grpc::InsecureChannelCredentials());
-	stub_ = kinetum::dataplane::v1::DataplaneService::NewStub(channel);
 }
 
-kinetum::common::status_or<health_response> grpc_dp_health_observer::observe(std::chrono::milliseconds rpc_timeout)
+kinetum::common::status_or<health_response> grpc_dp_health_observer::observe(int child_pid,
+									     std::chrono::milliseconds rpc_timeout)
 {
-	if (endpoint_.empty() || !stub_) {
-		return status::invalid_argument("DP Health observer requires a nonempty endpoint and stub");
+	if (child_pid <= 0 || rpc_timeout.count() <= 0) {
+		return status::invalid_argument("DP Health requires a live child and positive deadline");
 	}
-	if (rpc_timeout.count() <= 0) {
-		return status::invalid_argument("DP Health RPC timeout must be positive");
+	const auto deadline = std::chrono::system_clock::now() + rpc_timeout;
+	auto path = kinetum::common::control_socket_path(endpoint_);
+	if (!path.is_ok()) {
+		return path.error();
 	}
-
+	auto channel = kinetum::common::connect_control_socket(*path, kinetum::common::control_role::DP, child_pid);
+	if (!channel.is_ok()) {
+		return channel.error();
+	}
+	auto stub = kinetum::dataplane::v1::DataplaneService::NewStub(*channel);
 	grpc::ClientContext context;
-	context.set_deadline(std::chrono::system_clock::now() + rpc_timeout);
-	// Keep the call's poller attached while the new child opens its listener.
-	// Fail-fast calls can leave reconnection to gRPC's slower backup poller.
+	context.set_deadline(deadline);
 	context.set_wait_for_ready(true);
 	health_response response;
 	kinetum::dataplane::v1::HealthRequest request;
-	const auto wire = stub_->Health(&context, request, &response);
+	const auto wire = stub->Health(&context, request, &response);
 	if (!wire.ok()) {
 		return map_grpc_failure(wire, endpoint_);
 	}
@@ -188,8 +192,9 @@ kinetum::common::status_or<health_response> grpc_dp_health_observer::observe(std
 }
 
 kinetum::common::status_or<kinetum::common::dataplane_health_identity>
-wait_for_exact_readiness(dp_health_observer &observer, readiness_gate gate, const readiness_wait_policy &policy,
-			 readiness_clock &clock, const readiness_progress_check &progress_check)
+wait_for_exact_readiness(dp_health_observer &observer, int child_pid, readiness_gate gate,
+			 const readiness_wait_policy &policy, readiness_clock &clock,
+			 const readiness_progress_check &progress_check)
 {
 	const auto policy_status = validate_readiness_wait_policy(policy);
 	if (!policy_status.is_ok()) {
@@ -217,7 +222,7 @@ wait_for_exact_readiness(dp_health_observer &observer, readiness_gate gate, cons
 		}
 		const auto rpc_timeout = std::min(policy.rpc_timeout, remaining);
 
-		auto observed_or = observer.observe(rpc_timeout);
+		auto observed_or = observer.observe(child_pid, rpc_timeout);
 		// The per-RPC deadline bounds the transport, while this steady-clock
 		// check remains the authority for the complete gate. A late target
 		// response is not readiness evidence.

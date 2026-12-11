@@ -30,6 +30,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "src/common/unique_fd.hpp"
+
 namespace kinetum::common
 {
 namespace
@@ -37,73 +39,6 @@ namespace
 
 /** @brief Reserved namespace for same-directory publication temporaries. */
 constexpr std::string_view PRIVATE_TEMPORARY_PREFIX = ".kinetum.tmp.";
-
-/** @brief Unique local descriptor owner used by one operation. */
-class unique_fd {
-    public:
-	/**
-	 * @brief Adopt one descriptor.
-	 * @param descriptor Sole descriptor transferred to this guard, or -1 for an empty guard.
-	 */
-	explicit unique_fd(int descriptor = -1) noexcept
-		: descriptor_(descriptor)
-	{
-	}
-
-	/** @brief Close the descriptor. */
-	~unique_fd()
-	{
-		if (descriptor_ >= 0) {
-			(void)::close(descriptor_);
-		}
-	}
-
-	/** @brief Disable descriptor aliasing. */
-	unique_fd(const unique_fd &) = delete;
-
-	/** @brief Disable descriptor aliasing by assignment. */
-	unique_fd &operator=(const unique_fd &) = delete;
-
-	/**
-	 * @brief Transfer one descriptor.
-	 * @param other Source guard, left empty after transfer.
-	 */
-	unique_fd(unique_fd &&other) noexcept
-		: descriptor_(std::exchange(other.descriptor_, -1))
-	{
-	}
-
-	/**
-	 * @brief Close this guard's descriptor and transfer another; self-assignment preserves ownership.
-	 * @param other Source guard, left empty after a distinct-owner transfer.
-	 * @return This guard after transfer.
-	 */
-	unique_fd &operator=(unique_fd &&other) noexcept
-	{
-		if (this != &other) {
-			if (descriptor_ >= 0) {
-				(void)::close(descriptor_);
-			}
-			descriptor_ = std::exchange(other.descriptor_, -1);
-		}
-		return *this;
-	}
-
-	/** @return Borrowed descriptor, or -1 for an empty guard. */
-	[[nodiscard]] int get() const noexcept
-	{
-		return descriptor_;
-	}
-
-	/** @return Descriptor transferred to the caller without closing; this guard becomes empty. */
-	[[nodiscard]] int release() noexcept
-	{
-		return std::exchange(descriptor_, -1);
-	}
-
-    private:
-	int descriptor_{-1};  ///< Unique descriptor.
-};
 
 /** @brief Directory-stream owner that closes its duplicated descriptor. */
 class unique_directory_stream {
@@ -354,6 +289,10 @@ bool stable_file_metadata(const struct stat &before, const struct stat &after) n
 	       before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
 }
 
+// =============================================================================
+// Durable writes and recovery of abandoned publications
+// =============================================================================
+
 /**
  * @brief Flush one descriptor, retrying interrupted calls.
  *
@@ -599,6 +538,10 @@ status discard_abandoned_publications(int directory_descriptor, const std::files
 
 }  // namespace
 
+// =============================================================================
+// Directory ownership and bounded reads
+// =============================================================================
+
 durable_directory::durable_directory(int descriptor, std::filesystem::path path) noexcept
 	: descriptor_(descriptor)
 	, path_(std::move(path))
@@ -832,6 +775,10 @@ status_or<std::string> durable_directory::read_file(std::string_view leaf, uint6
 		return status::resource_exhausted("durable store read exhausted memory");
 	}
 }
+
+// =============================================================================
+// Publication, replacement and removal
+// =============================================================================
 
 status durable_directory::publish_new_file(std::string_view leaf, std::string_view bytes)
 {

@@ -221,13 +221,15 @@ producer; all content and structural checks remain mandatory. Updating a pin
 does not complete the native reproducibility, closure, or release gates.
 
 Running a typed UDP I/O + host-storage + CPU plan does not require DPDK devices,
-hugepages, or root privileges. A DPDK deployment instead names the exact DPDK
-facility, driver attachments, storage domain, queues, and execution binding.
-Neither path uses a second global selector or inferred default. OpenSSL
-development headers remain required even when
-`KINETUM_ENABLE_TLS=OFF`; that option disables TLS transport helpers, not the
-platform's SHA-256 identity primitive. libelf development headers are also
-mandatory: provider-component admission inspects the exact held artifact with
+hugepages, or root privileges. For a non-root launch, supply socket paths in two
+private directories and writable log and store paths. See
+[Photon](PHOTON.md#7-process-layout-command-construction-and-ipc).
+A DPDK deployment names the exact DPDK facility, driver attachments, storage
+domain, queues, and execution binding.
+Neither path uses a second global selector or inferred default. A build with
+`KINETUM_ENABLE_TLS=OFF` serves local control sockets only. Every build requires
+OpenSSL development headers for the platform's SHA-256 identity primitive.
+Provider-component admission requires libelf development headers to inspect the exact held artifact with
 libelf/GElf before any dynamic load. libnuma development headers are mandatory
 because Quark intersects machine NUMA facts with the current process's allowed
 memory-node mask before accepting host-backed storage.
@@ -554,9 +556,11 @@ Once the bundle is verified, continue with Section 6 below.
 
 ## 6. Start the Supervisor (Photon)
 
-Photon may be invoked from any working directory. It starts the dataplane,
-starts the control plane, and exposes the control plane on
-`127.0.0.1:50051`.
+Photon may be invoked from any working directory. It starts DP and waits for
+`CONTROL_READY` before starting CP. It then waits for DP to report
+`PACKET_READY`. CP serves local commands on `unix:/run/kinetum/cp/operator.sock`.
+Use `sudo` for the default root-only socket. For operator group access or
+remote access through mutual TLS, see [Photon](PHOTON.md#7-process-layout-command-construction-and-ipc).
 
 ```bash
 sudo /opt/kinetum/bin/kinetum_photon \
@@ -564,8 +568,9 @@ sudo /opt/kinetum/bin/kinetum_photon \
 ```
 
 The services write `/var/log/kinetum/kinetum_{photon,cp,dp}.log` with bounded
-rotation. Use an explicit absolute `--log-dir` for another instance or an
-unprivileged service run, and add `--log-console` for an interactive mirror.
+rotation. Use an absolute `--log-dir` for a different log directory and
+`--log-console` for an interactive mirror. Concurrent pairs require their own
+control socket directories and durable stores as well.
 See [Logging](LOGGING.md) for ownership, retention, reopen, and typed health.
 
 A plan that requires DPDK PCI access normally requires root or equivalent
@@ -586,14 +591,15 @@ before `CONTROL_READY`; see [`PHOTON.md`](PHOTON.md).
 
 ## 7. Apply a Live Snapshot
 
-The bundle snapshot is already active when Photon reports readiness. A later
-configuration snapshot uses the same exact module set and deployment
-topology, but receives a new CP-allocated epoch. `kinetumctl` generates one
+With a fresh store, the bundle snapshot is active when Photon reports packet
+readiness. On restart CP bootstraps DP from the last durable active snapshot
+for the same plan. A later configuration snapshot uses the same module set and
+deployment topology and receives a new CP-allocated epoch. `kinetumctl` generates one
 random durable key before its first attempt and retains it across transport
 retries:
 
 ```bash
-/opt/kinetum/bin/kinetumctl --endpoint 127.0.0.1:50051 \
+sudo /opt/kinetum/bin/kinetumctl \
   set-config "$PWD/examples/fan_in_edge_gateway/config_snapshot_v2.pbtxt"
 ```
 
@@ -615,18 +621,18 @@ return exit status 1 with no partial stdout payload.
 
 ```bash
 # Mandatory runtime, worker counters, engine, transition, and fault summaries
-/opt/kinetum/bin/kinetumctl stats
+sudo /opt/kinetum/bin/kinetumctl stats
 
 # Logical stages plus registered module metrics and typed health
-/opt/kinetum/bin/kinetumctl stats \
+sudo /opt/kinetum/bin/kinetumctl stats \
   --stage-stats --module-metrics --module-health
 
 # Exact worker, region, and ordered-boundary progress
-/opt/kinetum/bin/kinetumctl stats \
+sudo /opt/kinetum/bin/kinetumctl stats \
   --worker-epoch-stats --region-epoch-stats --boundary-epoch-stats
 
 # Typed provider observations and admitted steering/module-context topology
-/opt/kinetum/bin/kinetumctl stats \
+sudo /opt/kinetum/bin/kinetumctl stats \
   --stream-stats --storage-domain-stats --port-stats --topology-stats
 ```
 

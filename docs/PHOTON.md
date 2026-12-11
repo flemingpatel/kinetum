@@ -104,44 +104,55 @@ Photon never processes packets.
     Photon->Photon: verify symlink-free bundle tree,\nmanifest, plan identity, snapshot identity
     Photon->Photon: select canonical configs/plan.pbtxt
     Photon->Photon: retain exact plan/snapshot/hash authority;\nbuild and validate child startup specification
-    Photon->DP: posix_spawn exact DP image\nsanitized environment\n~--bundle VERIFIED_ROOT ~--listen DP_ENDPOINT\nexplicit shared logging settings
-    note right of DP: DP independently re-admits the bundle,\nconsumes its sole compiled topology,\nproves that artifact through Quark,\nauthenticates required components,\nmaterializes one complete generation,\nthen publishes CONTROL_READY
+    Photon->DP: posix_spawn exact DP image\nsanitized environment\n~--bundle VERIFIED_ROOT\n~--listen DP_ENDPOINT\nexplicit shared logging settings
+    note right of DP: DP locks its socket directory, re-admits the bundle,\nchecks its compiled topology with Quark,\nauthenticates providers and materializes the runtime.\nIt binds and verifies the socket before serving CONTROL_READY.
     loop bounded CONTROL_READY gate
-        Photon->DP: Health() with per-RPC deadline
+        Photon->DP: verify peer PID, then Health() on the same socket\nwith per-RPC deadline
         DP-->Photon: transport unavailable, STARTING,\nor exact CONTROL_READY
     end
-    Photon->CP: posix_spawn exact CP image\n~--listen-addr CP_LISTEN\n~--dp-addr DP_ENDPOINT\n~--config-store-dir STORE_DIR\n~--bootstrap-snapshot VERIFIED_SNAPSHOT\n~--bootstrap-plan-content-hash VERIFIED_PLAN_SHA256\nexplicit shared logging settings
-    CP->CP: Admit durable store and establish exact restoration authority
-    CP->DP: Health(), then Bootstrap against this CONTROL_READY generation
-    note over CP,DP: DP prepares and activates every worker behind the body gate,\nactivates provider I/O, publishes PACKET_READY, then releases workers\nCP reconciles retained mutation state before publishing its service
-    loop bounded PACKET_READY gate
-        Photon->DP: Health() with per-RPC deadline
-        DP-->Photon: CONTROL_READY or exact PACKET_READY
+    opt exact CONTROL_READY and DP still running
+        Photon->CP: posix_spawn exact CP image\n~--listen-addr CP_SOCKET\n~--dp-addr DP_ENDPOINT\n~--config-store-dir STORE_DIR\n~--bootstrap-snapshot VERIFIED_SNAPSHOT\n~--bootstrap-plan-content-hash VERIFIED_PLAN_SHA256\n[~--listen-addr TCP_ADDR\n ~--tls-cert CERT\n ~--tls-key KEY\n ~--tls-ca CA]\nexplicit shared logging settings
+        par CP bootstraps DP
+            CP<-CP: admit bootstrap files and bind listeners\nbefore opening the durable store
+            CP->DP: Health(), then Bootstrap against this CONTROL_READY generation
+            note over CP,DP: DP activates workers behind the body gate, activates I/O,\npublishes PACKET_READY, then releases workers.
+            DP-->CP: Bootstrap complete
+            CP<-CP: reconcile, start the mutation worker and guardrails,\nthen publish the operator service
+        else Photon checks DP
+            loop bounded PACKET_READY gate
+                Photon->DP: verify peer PID, then Health() on the same socket\nwith per-RPC deadline
+                DP-->Photon: CONTROL_READY or exact PACKET_READY
+            end
+            opt exact PACKET_READY
+                Photon->Photon: recheck both children and match runtime generation\nand expected worker count before entering supervision
+            end
+        end
     end
-    alt either startup gate fails or a child exits
+    alt startup fails or a child exits during startup
         Photon->CP: terminate and reap if started
-        Photon->DP: terminate and reap
+        Photon->DP: terminate and reap if started
         Photon->Photon: retire native emitters;\ndrain and join its logging writer
         Photon-->User: exit 1
     else shutdown is requested during startup
         Photon->CP: terminate and reap if started
-        Photon->DP: terminate and reap
+        Photon->DP: terminate and reap if started
         Photon->Photon: retire native emitters;\ndrain and join its logging writer
         Photon-->User: exit 0
     else both readiness gates succeed
-        Photon->Photon: enter supervision loop
-        loop every 1 second (SUPERVISION_POLL_INTERVAL)
+        loop check children, then wait up to one second for a signal
             Photon->DP: check_process()
             Photon->CP: check_process()
-            opt a child exits or waitpid observation fails
-                alt nonzero exit and ~--restart-on-failure
+            alt a child exits
+                alt ~--restart-on-failure, nonzero exit, counter permits restart
                     Photon->Photon: stop and reap the complete pair;\nrepeat DP -> CONTROL_READY -> CP -> PACKET_READY
-                else replacement is not authorized or fails
+                else replacement is not authorized
                     Photon->Photon: stop and reap the complete pair;\nrecord supervision failure
                 end
+            else waitpid observation fails
+                Photon->Photon: record supervision failure
             end
         end
-        note over Photon: SIGTERM/SIGINT requests clean shutdown;\nunrecovered child loss is failure
+        note over Photon: SIGTERM/SIGINT requests clean shutdown.\nA failed replacement ends supervision.
         Photon->CP: terminate and reap
         Photon->DP: terminate and reap
         Photon->Photon: retire native emitters;\ndrain and join its logging writer
@@ -151,7 +162,9 @@ Photon never processes packets.
 ```
 
 `main()` in `src/photon/photon_main.cpp` establishes logging and blocked signals,
-admits the bundle, then constructs children. Every startup follows this order.
+admits the bundle, then constructs children. Photon can enter supervision
+while CP is still reconciling. With the default CP socket, `sudo kinetumctl health`
+reports `STATUS_SERVING` once CP accepts operator calls.
 
 Readiness is state-based, not elapsed-time-based. The control gate retries only
 transport `UNAVAILABLE`/`DEADLINE_EXCEEDED` and application `STATE_STARTING`;
@@ -160,13 +173,13 @@ transport failures and exact `STATE_CONTROL_READY`; it accepts only exact
 `STATE_PACKET_READY`. Unknown enum values, skipped phases, regressions,
 application errors, child exits, and cancellation are terminal. Each RPC and
 each complete gate has a named bounded deadline in `readiness.hpp`.
-Health calls wait for the connection within their per-RPC deadline, keeping
-transport progress active while DP constructs its runtime and opens the listener.
+While the socket is absent, the gate retries under its monotonic deadline.
+Each Health call uses a descriptor whose peer PID matches the spawned DP.
 Connection readiness alone cannot satisfy either application gate.
 
-The supervision loop checks child liveness every 1 second
-(`SUPERVISION_POLL_INTERVAL` in `src/photon/photon_main.cpp`). The main thread
-consumes blocked signals with `sigtimedwait`; startup and replacement waits poll
+The supervision loop checks child liveness and waits up to one second for
+a signal (`SUPERVISION_POLL_INTERVAL` in `src/photon/photon_main.cpp`).
+The main thread consumes blocked signals with `sigtimedwait`. Startup and replacement waits poll
 the same owner. No asynchronous handler invokes logging or C++ code.
 
 ### 4. Production Runtime Requirements
@@ -293,7 +306,7 @@ the validated startup specification:
 | Argument        | Source                                                    |
 | --------------- | --------------------------------------------------------- |
 | `--bundle`      | Canonical absolute root returned by runtime-bundle admission. DP independently re-admits the complete root. |
-| `--listen`      | Photon's `--dp-endpoint` flag (default `127.0.0.1:50052`).|
+| `--listen`      | Photon's `--dp-endpoint` flag (default `unix:/run/kinetum/dp/service.sock`).|
 | `<LOGGING_ARGS>` | Explicit directory, default/component levels, file size/count, and optional console mirror from the admitted shared settings. |
 
 Photon launches DP with `spawn_process_argv()` from
@@ -318,20 +331,23 @@ Composed inside `start_supervised_children()` from the same retained
 specification after DP reaches exact control readiness:
 
 ```
-<canonical-image-directory>/kinetum_cp --listen-addr <CP_LISTEN> --dp-addr <DP_ENDPOINT> \
+<canonical-image-directory>/kinetum_cp --listen-addr <CP_SOCKET> --dp-addr <DP_ENDPOINT> \
   --config-store-dir <STORE_DIR> \
   --bootstrap-snapshot <VERIFIED_SNAPSHOT> \
-  --bootstrap-plan-content-hash <VERIFIED_PLAN_SHA256> <LOGGING_ARGS>
+  --bootstrap-plan-content-hash <VERIFIED_PLAN_SHA256> [<NETWORK_ARGS>] <LOGGING_ARGS>
 ```
 
 | Argument             | Source                                                       |
 | -------------------- | ------------------------------------------------------------ |
-| `--listen-addr`      | Photon's `--cp-listen` flag (default `127.0.0.1:50051`).      |
-| `--dp-addr`          | Photon's `--dp-endpoint` flag (default `127.0.0.1:50052`).    |
+| `--listen-addr`      | Photon's `--cp-listen` flag (default `unix:/run/kinetum/cp/operator.sock`).      |
+| `--dp-addr`          | Photon's `--dp-endpoint` flag (default `unix:/run/kinetum/dp/service.sock`).    |
 | `--config-store-dir` | Photon's absolute `--config-store-dir` flag (default `/var/lib/kinetum/config`). CP stores snapshots there. |
 | `--bootstrap-snapshot` | Canonical absolute snapshot path returned by the shared runtime-bundle verifier. |
 | `--bootstrap-plan-content-hash` | Exact lowercase `DeploymentPlan.content_hash` independently verified during bundle admission. |
 | `<LOGGING_ARGS>` | The same explicit logging settings supplied to DP. |
+
+For network access, `<NETWORK_ARGS>` supplies a second `--listen-addr` and the three TLS paths.
+CP reads those files at startup.
 
 Photon launches CP through the same exact-image `posix_spawn()` path, so
 endpoint and config-store path arguments are not shell-expanded. Photon rejects
@@ -365,17 +381,46 @@ Control RPCs use these endpoints:
 
 | Channel                  | Endpoint                          | Direction       |
 | ------------------------ | --------------------------------- | --------------- |
-| External -> CP           | `127.0.0.1:50051` (default)       | `kinetumctl` and explicit external clients call CP |
-| CP -> DP                 | `127.0.0.1:50052` (default)       | CP applies snapshots, DP exposes stats             |
-| Photon -> DP             | `127.0.0.1:50052` (default)       | Health observations for the two startup gates      |
+| Local client -> CP | `unix:/run/kinetum/cp/operator.sock` (default) | Operator calls under Linux permissions |
+| Remote client -> CP | Explicit network address | Operator calls with mutual TLS |
+| CP -> DP                 | `unix:/run/kinetum/dp/service.sock` (default)       | CP applies snapshots, DP exposes stats             |
+| Photon -> DP             | `unix:/run/kinetum/dp/service.sock` (default)       | Health observations for the two startup gates      |
 
-Override defaults with `--cp-listen` and `--dp-endpoint`.
+Each receiver creates or verifies its dedicated role directory before binding.
+The installed local sockets are root-owned, with directory mode `0700` and
+socket mode `0600` under `/run/kinetum` (mode `0755`). Run `sudo kinetumctl stats`
+on the node, including after SSH login. To delegate full CP access, provision
+`/run/kinetum/cp` as `root:<operator-group>` with mode `2750` before startup.
+CP publishes its socket with the inherited group and mode `0660`. Reapply this
+host policy at boot. DP always requires the private layout.
 
-Photon does not expose or forward child TLS flags. Its supervised DP/CP pair
-therefore uses plaintext on the configured endpoints and is intended for a
-host-local or otherwise isolated control network. The DP, CP, and `kinetumctl`
-binaries have direct-invocation TLS surfaces, but using them requires an
-external process owner rather than this Photon child-command path.
+Use `--cp-listen unix:/absolute/path` or `--dp-endpoint unix:/absolute/path`
+for preprovisioned, separate role directories. The receiver verifies its bound
+socket inode at the configured pathname before admitting calls. A non-root
+service may use its own `0700` directory. Clients accept root or their effective
+UID as the directory owner. Role directories must be symlink-free and have no
+named or default ACLs. Each service holds its directory lock through teardown.
+Concurrent pairs need separate role directories, durable stores and log directories.
+
+After changing CP directory permissions or its delegated group, an old socket
+that no longer matches is left in place. Confirm the old listener has stopped
+before removing that socket and starting CP.
+
+For direct remote administration, add an explicit IPv4 or bracketed IPv6
+address and the paths to CP's chain, private key and dedicated operator CA:
+
+```sh
+sudo /opt/kinetum/bin/kinetum_photon --bundle "$bundle" \
+  --cp-listen 192.0.2.10:50051 \
+  --tls-cert /etc/kinetum/tls/cp.pem --tls-key /etc/kinetum/tls/cp.key \
+  --tls-ca /etc/kinetum/tls/operator-ca.pem
+```
+
+The Unix endpoint remains available while CP is serving. One gRPC server
+serves both addresses. All requested binds and credential checks precede
+store open and DP bootstrap. A failed network bind aborts the launch.
+Every authenticated operator has access to the full CP API. Client flags
+and migration examples are in [kinetumctl](KINETUMCTL.md#5-endpoint-and-tls).
 
 ### 8. Process Supervision
 
@@ -412,6 +457,15 @@ The scope-bound pair owner holds the sole policy; child records contain no
 policy copy. There is no per-child restart: Photon never retries CP alone
 against an already `PACKET_READY` DP, and a replacement pair becomes
 supervisable only after both readiness gates close.
+
+With a network listener enabled, each replacement CP rereads its server chain,
+key and trusted operator CA.
+An expired operator certificate affects that identity. Local access to a running
+CP also survives expiry of its server certificate. If CP's own
+material is invalid, the requested replacement fails and Photon reaps the
+pair. Correct the files and relaunch. For planned rotation or a listener
+change, stop Photon, stage the complete inputs, and relaunch. Forwarding
+pauses during pair replacement. Fresh connections use the new trust.
 
 `--restart-on-failure` performs immediate whole-pair replacement after an
 eligible exit. Photon supplies neither exponential backoff nor an
@@ -556,9 +610,10 @@ kinetum_photon --bundle <bundle_dir> [options]
 | ------------------------------------- | ------------------------ | ----------------------------------------------------------------- |
 | `--bundle <dir>`                      | -                        | Complete runtime bundle. **Required.**                             |
 | `--config-store-dir <dir>`            | `/var/lib/kinetum/config` | Absolute directory for CP's durable config store.                  |
-| `--cp-listen <addr>`                  | `127.0.0.1:50051`        | CP gRPC listen address.                                            |
-| `--dp-endpoint <addr>`                | `127.0.0.1:50052`        | DP gRPC listen address.                                            |
-| `--restart-on-failure`                | off                      | Restart children on non-zero exit.                                 |
+| `--cp-listen <address>` | `unix:/run/kinetum/cp/operator.sock` | Override the local socket, add one network listener, or supply one of each. |
+| `--tls-cert`, `--tls-key`, `--tls-ca` | absent | Supply all three absolute PEM paths for a network listener. |
+| `--dp-endpoint <addr>`                | `unix:/run/kinetum/dp/service.sock`        | DP gRPC listen address.                                            |
+| `--restart-on-failure` | off | Replace the supervised pair after an observed nonzero child exit. |
 | `--log-dir <absolute-dir>`            | `/var/log/kinetum`        | Shared parent directory for the three independently owned role files. |
 | `--log-level <level>`                 | `info`                   | Ordinary severity threshold; [Logging](LOGGING.md#3-settings) defines native gRPC defaults and component overrides. |
 | `--log-component-level <name>=<level>` | none                     | Override one known component; duplicate components reject. |
@@ -592,7 +647,7 @@ library contract, not an installed public SDK ABI.
 | `request_process_log_reopen(child_proc)` -> `status` | Send `SIGUSR1` only through a retained child identity; never changes restart policy. |
 | `validate_readiness_wait_policy(policy)` -> `status` | Validate positive, relationally coherent RPC/poll/overall bounds. |
 | `classify_readiness_state(gate, state)` -> `status_or<readiness_progress>` | Accept only a gate's exact target or sole declared pre-state. |
-| `wait_for_exact_readiness(observer, gate, policy, clock, progress)` -> `status_or<dataplane_health_identity>` | Run one bounded, cancellation- and liveness-aware readiness gate and return the exact target identity. |
+| `wait_for_exact_readiness(observer, child_pid, gate, policy, clock, progress)` -> `status_or<dataplane_health_identity>` | Run one bounded, cancellation- and liveness-aware readiness gate and return the exact target identity. |
 | `start_supervised_children(spec, observer, processes, clock, shutdown)` -> `status_or<supervised_children>` | Execute transactional DP-then-CP startup and transfer both child authorities only after exact packet readiness. |
 | `supervised_pair_owner`                              | Hold the packet-ready pair, exact startup specification, and sole restart policy; resolve an observed exit, or perform final ordered cleanup without relinquishing unproven child authority. |
 | `supervised_pair_owner::resolve_observed_exit(observer, clock, shutdown)` -> `status` | Clean the observed pair and return OK only after an authorized replacement completes both readiness gates. |
@@ -799,8 +854,8 @@ sudo /opt/kinetum/bin/kinetum_photon \
   --config-store-dir /tmp/kinetum_dev_config
 ```
 
-Use a separate absolute `--log-dir` for another instance. Add `--log-console`
-when an interactive run should also show ordinary records in the terminal.
+Use `--log-dir` to select another absolute log directory and `--log-console`
+to see ordinary records in the terminal. For concurrent pairs, see [Section 7.3](#73-ipc).
 
 What does not change:
 

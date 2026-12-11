@@ -50,6 +50,7 @@
 #include "src/common/bootstrap_config_snapshot.hpp"
 #include "src/common/status.hpp"
 #include "src/common/version.hpp"
+#include "tests/control_socket_fixture.hpp"
 
 namespace kinetum::test
 {
@@ -1020,9 +1021,8 @@ class fake_dp_service : public kinetum::dataplane::v1::DataplaneService::Service
 /** @brief RAII in-process server owning one fake service and client stub. */
 struct fake_dp_server {
 	fake_dp_service service;					       ///< Built-in service used by `start()`.
-	std::unique_ptr<grpc::Server> server;				       ///< Running server owner.
+	control_socket_fixture transport{common::control_role::DP};	       ///< Admitted DP listener.
 	std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> stub;  ///< Connected client stub.
-	int port{0};							       ///< Kernel-selected loopback port.
 
 	/**
 	 * @brief Start the server with the built-in neutral service.
@@ -1039,14 +1039,9 @@ struct fake_dp_server {
 	 */
 	void start_with_service(kinetum::dataplane::v1::DataplaneService::Service *svc)
 	{
-		grpc::ServerBuilder builder;
-		builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
-		builder.RegisterService(svc);
-		server = builder.BuildAndStart();
-		ASSERT_NE(server, nullptr) << "Failed to start fake DP gRPC server";
-
-		auto channel =
-			grpc::CreateChannel("localhost:" + std::to_string(port), grpc::InsecureChannelCredentials());
+		const auto started = transport.start(*svc);
+		ASSERT_TRUE(started.is_ok()) << started.message();
+		auto channel = transport.channel();
 		stub = kinetum::dataplane::v1::DataplaneService::NewStub(channel);
 	}
 
@@ -1055,10 +1050,7 @@ struct fake_dp_server {
 	 */
 	void shutdown()
 	{
-		if (server) {
-			server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(5));
-			server.reset();
-		}
+		transport.stop();
 	}
 
 	/**

@@ -6,56 +6,22 @@
  * @brief Control plane entry point.
  * @author Fleming Patel
  *
- * This is the main entry point for the Kinetum Control Plane server. It:
- * 1. Parses command-line arguments for configuration
- * 2. Blocks SIGINT/SIGTERM and creates their sole signalfd before effects
- * 3. Admits an optional exact bootstrap snapshot/plan identity pair
- * 4. Initializes the config_store for snapshot persistence
- * 5. Establishes gRPC connection to the Data Plane
- * 6. Bootstraps CONTROL_READY or content-fences and reconciles PACKET_READY
- * 7. Starts packet-configuration mutation only after exact PACKET_READY
- * 8. Starts the read/control gRPC service
- * 9. Consumes termination and orders shutdown on the main thread
+ * CP serves snapshot publication, listing and rollback, guardrails policy,
+ * health and statistics. Photon supervises CP and DP as one process pair.
  *
- * A stopped control_loop remains the control-only capability boundary.
- * Packet-ready startup starts the commit-confirmed and telemetry guardrails
- * owner after durable transition and safety-intent reconciliation.
+ * @par Startup and publication
+ * Establish signal and log ownership before gRPC starts threads. Bind the operator
+ * socket and any mutual-TLS listener before opening the persistent configuration
+ * store or contacting DP. Restore a CONTROL_READY DP or reconcile the durable
+ * snapshot and transition state with a surviving PACKET_READY DP. Until the
+ * reconciled owners are published, all nine operator RPCs return UNAVAILABLE.
+ * Control-only startup keeps the configuration writer stopped.
  *
- * Architecture:
- * -------------
- * The complete Control Plane architecture provides:
- * - Configuration publication, listing, inspection, and rollback
- * - Epoch-consistent updates to the Data Plane
- * - Automatic rollback via guardrails monitoring
- * - Health and statistics aggregation
- *
- * Process readiness is narrower than API availability. The gRPC read/control
- * surface may serve while packet-configuration mutation remains unavailable.
- *
- * TLS Configuration:
- * ------------------
- * The CP supports flexible TLS configurations:
- * - Server TLS: Secure the CP gRPC endpoint (--tls-cert, --tls-key, --tls-ca)
- * - Client TLS: Secure connection to DP (--client-tls-*)
- * - mTLS: Require client certificates (--tls-require-client-auth)
- * - Plaintext: Run without TLS on an explicitly isolated development or
- *   validation network (omit all TLS flags)
- *
- * Guardrails:
- * -----------
- * The runner owns commit-confirmed deadlines and enabled telemetry policy after
- * packet readiness. An explicit --guardrails artifact is fully admitted before
- * store or Data Plane effects, then persisted only after startup reconciliation.
- *
- * Production Deployment:
- * ----------------------
- * Recommended flags for production:
- * - Use TLS for both server and client (mTLS strongly recommended)
- * - Author every guardrails threshold, cadence, history, and attribution value explicitly
- * - Use persistent storage directory for --config-store-dir
- * - Run with process supervision (systemd, k8s, etc.)
- * - Monitor logs for automatic rollback events
- *
+ * @par Guardrails and shutdown
+ * Admit an explicit --guardrails policy before store or DP effects and persist it
+ * after reconciliation. The packet-ready runner owns commit-confirmed deadlines
+ * and evaluates the configured rollback policy. On termination, drain gRPC before
+ * retiring the store, control loop and evaluator borrowed by its handlers.
  */
 
 #include <chrono>
@@ -66,6 +32,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -77,7 +44,7 @@
 #include "src/common/log.hpp"
 #include "src/common/log_service.hpp"
 #include "src/common/pbtxt.hpp"
-#include "src/common/tls.hpp"
+#include "src/common/control_socket.hpp"
 #include "src/common/version.hpp"
 #include "src/cp/bootstrap_startup.hpp"
 #include "src/cp/config_store.hpp"
@@ -105,40 +72,18 @@ namespace fs = std::filesystem;
 		  << "============================================\n\n"
 		  << "Usage: " << argv0 << " [options]\n\n"
 		  << "Core Options:\n"
-		  << "  --listen-addr <addr>       CP listen address (default: 0.0.0.0:50051)\n"
-		  << "  --dp-addr <addr>           Data Plane address (default: 127.0.0.1:50052)\n"
+		  << "  --listen-addr <address>    CP listener (once per kind: Unix path and numeric mTLS address)\n"
+		  << "                             Local default: " << kinetum::common::CP_SOCKET_ENDPOINT << "\n"
+		  << "  --dp-addr <unix:/path>     DP socket (default: " << kinetum::common::DP_SOCKET_ENDPOINT << ")\n"
 		  << "  --config-store-dir <dir>   Snapshot storage directory (default: /tmp/kinetum_cp_store)\n"
 		  << "  --bootstrap-snapshot <path> Canonical bootstrap ConfigSnapshot path\n"
 		  << "  --bootstrap-plan-content-hash <hex>  Exact bootstrap DeploymentPlan SHA-256\n"
 		  << "  --guardrails <pbtxt>       Explicit GuardrailsPolicy pbtxt file\n"
 		  << "\n"
-		  << "Server TLS Options:\n"
+		  << "Network CP listener (all three absolute paths required):\n"
 		  << "  --tls-cert <pem>           Server certificate chain (PEM format)\n"
 		  << "  --tls-key <pem>            Server private key (PEM format)\n"
-		  << "  --tls-ca <pem>             Client CA certificate (for client auth)\n"
-		  << "  --tls-require-client-auth  Require client certificate (mTLS)\n"
-		  << "\n"
-		  << "Client TLS Options (for DP connection):\n"
-		  << "  --client-tls-ca <pem>      Root CA certificate for DP\n"
-		  << "  --client-tls-cert <pem>    Client certificate for DP\n"
-		  << "  --client-tls-key <pem>     Client private key for DP\n"
-		  << "\n"
-		  << "Examples:\n"
-		  << "  # Plaintext on an isolated development or validation network:\n"
-		  << "  " << argv0 << " --listen-addr 0.0.0.0:50051 --dp-addr localhost:50052\n"
-		  << "\n"
-		  << "  # Production with mTLS:\n"
-		  << "  " << argv0 << " \\\n"
-		  << "    --listen-addr 0.0.0.0:50051 \\\n"
-		  << "    --tls-cert /etc/kinetum/cp_cert.pem \\\n"
-		  << "    --tls-key /etc/kinetum/cp_key.pem \\\n"
-		  << "    --tls-ca /etc/kinetum/ca.pem \\\n"
-		  << "    --tls-require-client-auth \\\n"
-		  << "    --dp-addr dp.kinetum.internal:50052 \\\n"
-		  << "    --client-tls-ca /etc/kinetum/ca.pem \\\n"
-		  << "    --client-tls-cert /etc/kinetum/cp_cert.pem \\\n"
-		  << "    --client-tls-key /etc/kinetum/cp_key.pem \\\n"
-		  << "    --guardrails /etc/kinetum/guardrails.pbtxt\n";
+		  << "  --tls-ca <pem>             Dedicated issuer bundle for operator certificates\n";
 	std::cerr << kinetum::common::log_option_help();
 	std::exit(exit_code);
 }
@@ -154,33 +99,20 @@ namespace fs = std::filesystem;
  * @return Zero after clean service shutdown; nonzero on admission/startup failure.
  */
 int main(int argc, char **argv)
-{
+try {
 	kinetum::common::set_command_log_identity("kinetum_cp");
+
+	// Configuration defaults
 	kinetum::common::log_options logging_options;
 	kinetum::common::log_option_parser logging_parser(logging_options);
-	// ---------------------------------------------------------------------------
-	// Configuration Defaults
-	// ---------------------------------------------------------------------------
-	std::string listen_addr = "0.0.0.0:50051";
-	std::string dp_addr = "127.0.0.1:50052";
+	kinetum::common::control_access_arguments access;
 	std::string config_store_dir = "/tmp/kinetum_cp_store";
 	std::string bootstrap_snapshot_path;
 	std::string bootstrap_plan_content_hash;
 	std::string guardrails_path;
 
-	// Server TLS configuration (for CP gRPC endpoint)
-	kinetum::common::tls_server_config tls_server_cfg;
-	bool tls_server_enabled = false;
-	bool tls_require_client_auth = false;
-
-	// Client TLS configuration (for connecting to DP)
-	kinetum::common::tls_client_config tls_client_cfg;
-	bool tls_client_enabled = false;
-
-	// ---------------------------------------------------------------------------
-	// Argument Parsing
-	// ---------------------------------------------------------------------------
-	int i = 1;  // Declare before lambda so it can be captured by reference
+	// Argument parsing
+	int i = 1;
 
 	auto require_value = [&](const char *flag) -> std::string {
 		if (i + 1 >= argc) {
@@ -201,12 +133,15 @@ int main(int argc, char **argv)
 		}
 		const std::string arg = argv[i];
 
-		// Core options
-		if (arg == "--listen-addr") {
-			listen_addr = require_value("--listen-addr");
-		} else if (arg == "--dp-addr") {
-			dp_addr = require_value("--dp-addr");
-		} else if (arg == "--config-store-dir") {
+		auto consumed = access.consume(i, argc, argv, "--listen-addr", "--dp-addr");
+		if (!consumed.is_ok()) {
+			std::cerr << consumed.error().message() << '\n';
+			return 2;
+		}
+		if (*consumed) {
+			continue;
+		}
+		if (arg == "--config-store-dir") {
 			config_store_dir = require_value("--config-store-dir");
 		} else if (arg == "--bootstrap-snapshot") {
 			bootstrap_snapshot_path = require_value("--bootstrap-snapshot");
@@ -214,44 +149,24 @@ int main(int argc, char **argv)
 			bootstrap_plan_content_hash = require_value("--bootstrap-plan-content-hash");
 		} else if (arg == "--guardrails") {
 			guardrails_path = require_value("--guardrails");
-
-			// Server TLS options
-		} else if (arg == "--tls-cert") {
-			tls_server_cfg.cert_pem_path = require_value("--tls-cert");
-			tls_server_enabled = true;
-		} else if (arg == "--tls-key") {
-			tls_server_cfg.key_pem_path = require_value("--tls-key");
-			tls_server_enabled = true;
-		} else if (arg == "--tls-ca") {
-			tls_server_cfg.ca_pem_path = require_value("--tls-ca");
-			tls_server_enabled = true;
-		} else if (arg == "--tls-require-client-auth") {
-			tls_require_client_auth = true;
-			tls_server_enabled = true;
-
-			// Client TLS options
-		} else if (arg == "--client-tls-ca") {
-			tls_client_cfg.ca_pem_path = require_value("--client-tls-ca");
-			tls_client_enabled = true;
-		} else if (arg == "--client-tls-cert") {
-			tls_client_cfg.cert_pem_path = require_value("--client-tls-cert");
-			tls_client_enabled = true;
-		} else if (arg == "--client-tls-key") {
-			tls_client_cfg.key_pem_path = require_value("--client-tls-key");
-			tls_client_enabled = true;
-
-			// Help
 		} else if (arg == "--help" || arg == "-h") {
 			usage(argv[0], 0);
-
-			// Unknown argument
 		} else {
 			std::cerr << "ERROR: Unknown argument: " << arg << "\n\n";
 			usage(argv[0], 2);
 		}
 	}
 
-	tls_server_cfg.require_client_auth = tls_require_client_auth;
+	auto listeners = access.listeners();
+	if (!listeners.is_ok()) {
+		std::cerr << listeners.error().message() << '\n';
+		return 2;
+	}
+	const auto dp_path = kinetum::common::control_socket_path(access.dp_endpoint());
+	if (!dp_path.is_ok()) {
+		std::cerr << dp_path.error().message() << '\n';
+		return 2;
+	}
 	const auto logging_status = kinetum::common::validate_log_options(logging_options);
 	if (!logging_status.is_ok()) {
 		std::cerr << logging_status.message() << '\n';
@@ -280,9 +195,7 @@ int main(int argc, char **argv)
 	}
 	auto grpc_logging = std::move(grpc_logging_or).value();
 
-	// ---------------------------------------------------------------------------
-	// Admit Bootstrap Process-Boundary Authority Before Store Side Effects
-	// ---------------------------------------------------------------------------
+	// Admit the bootstrap snapshot and plan identity before opening the store.
 	auto bootstrap_authority_or =
 		kinetum::cp::admit_bootstrap_startup_authority(bootstrap_snapshot_path, bootstrap_plan_content_hash);
 	if (!bootstrap_authority_or.is_ok()) {
@@ -300,9 +213,7 @@ int main(int argc, char **argv)
 		KINETUM_LOG_INFO("cp", "cp.control_only", "Control-only startup: no bootstrap authority supplied");
 	}
 
-	// ---------------------------------------------------------------------------
-	// Admit Optional Startup Guardrails Policy Before Persistent/Remote Effects
-	// ---------------------------------------------------------------------------
+	// Validate the optional guardrails policy before store or DP effects.
 	std::optional<kinetum::control::v1::GuardrailsPolicy> startup_guardrails_policy;
 	if (!guardrails_path.empty()) {
 		KINETUM_LOG_INFO("cp", "cp.guardrails.loading", "Loading guardrails policy: {}", guardrails_path);
@@ -324,9 +235,27 @@ int main(int argc, char **argv)
 		startup_guardrails_policy = std::move(guardrails_policy);
 	}
 
-	// ---------------------------------------------------------------------------
-	// Initialize Configuration Store
-	// ---------------------------------------------------------------------------
+	// Declare the dependencies before the server so an early return drains gRPC while they are still alive.
+	std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub> dp_stub;
+	std::unique_ptr<kinetum::cp::config_store> store;
+	std::optional<kinetum::cp::control_loop> loop_owner;
+	std::unique_ptr<kinetum::cp::guardrails_runner> guardrails;
+	kinetum::cp::control_service_impl control_service;
+	auto socket = kinetum::common::control_socket::acquire(listeners->local, kinetum::common::control_role::CP);
+	if (!socket.is_ok()) {
+		KINETUM_LOG_ERROR("cp", "cp.socket.failed", "{}{}{}", socket.error().message(),
+				  socket.error().details().empty() ? "" : ": ", socket.error().details());
+		return 1;
+	}
+	auto bound = std::move(*socket).start(control_service, listeners->network);
+	if (!bound.is_ok()) {
+		KINETUM_LOG_ERROR("cp", "cp.server.failed", "{}{}{}", bound.error().message(),
+				  bound.error().details().empty() ? "" : ": ", bound.error().details());
+		return 1;
+	}
+	auto server = std::move(*bound);
+
+	// A failed bind must leave the durable store untouched.
 	KINETUM_LOG_INFO("cp", "cp.store.opening", "Initializing config store: {}", config_store_dir);
 	auto store_or = kinetum::cp::config_store::open(fs::path(config_store_dir));
 	if (!store_or.is_ok()) {
@@ -334,40 +263,25 @@ int main(int argc, char **argv)
 				  store_or.error().message());
 		return 1;
 	}
-	auto store = std::move(store_or).value();
+	store = std::move(store_or).value();
 
-	// ---------------------------------------------------------------------------
-	// Create Data Plane Client
-	// ---------------------------------------------------------------------------
-	KINETUM_LOG_INFO("cp", "cp.dataplane.connecting", "Connecting to Data Plane: {} ({})", dp_addr,
-			 tls_client_enabled ? "TLS" : "insecure");
-
-	std::shared_ptr<grpc::ChannelCredentials> dp_creds;
-	if (tls_client_enabled) {
-		dp_creds = kinetum::common::make_channel_credentials(tls_client_cfg);
-		if (!dp_creds) {
-			KINETUM_LOG_ERROR("cp", "cp.dataplane.tls_failed",
-					  "Failed to configure client TLS credentials for DP connection");
-			return 1;
-		}
-	} else {
-		dp_creds = grpc::InsecureChannelCredentials();
+	// Connect to the private DP socket under the startup deadline.
+	const auto startup_reconciliation_deadline =
+		std::chrono::steady_clock::now() + kinetum::cp::DATAPLANE_STARTUP_RECONCILIATION_TIMEOUT;
+	auto channel = kinetum::common::wait_for_control_socket(*dp_path, kinetum::common::control_role::DP,
+								startup_reconciliation_deadline);
+	if (!channel.is_ok()) {
+		KINETUM_LOG_ERROR("cp", "cp.dataplane.connect_failed", "{}", channel.error().message());
+		return 1;
 	}
-	auto dp_channel = grpc::CreateChannel(dp_addr, dp_creds);
-
-	// Shared DP read-backchannel stub for the control service.
-	auto dp_stub = std::shared_ptr<kinetum::dataplane::v1::DataplaneService::Stub>(
-		kinetum::dataplane::v1::DataplaneService::NewStub(dp_channel));
+	// Bootstrap, the control loop, guardrails and statistics share this DP connection.
+	dp_stub = kinetum::dataplane::v1::DataplaneService::NewStub(*channel);
 	if (!dp_stub) {
 		KINETUM_LOG_ERROR("cp", "cp.dataplane.client_failed", "Failed to construct Data Plane client");
 		return 1;
 	}
 
-	// ---------------------------------------------------------------------------
-	// Restore Exact Fixed-Epoch Data Plane Authority Before CP Publication
-	// ---------------------------------------------------------------------------
-	const auto startup_reconciliation_deadline =
-		std::chrono::steady_clock::now() + kinetum::cp::DATAPLANE_STARTUP_RECONCILIATION_TIMEOUT;
+	// Restore the fixed epoch or rejoin a packet-ready DP before publishing CP.
 	auto restored_or = kinetum::cp::bootstrap_dataplane_from_store(
 		*store, *dp_stub, bootstrap_authority.has_value() ? &*bootstrap_authority : nullptr,
 		startup_reconciliation_deadline);
@@ -386,10 +300,8 @@ int main(int argc, char **argv)
 				 "Control-only startup: durable store has no active bootstrap");
 	}
 
-	// ---------------------------------------------------------------------------
-	// Create and Reconcile the Single Shared Control-Loop Authority
-	// ---------------------------------------------------------------------------
-	kinetum::cp::control_loop loop(store.get(), dp_stub);
+	// Reconcile the sole control loop before starting any mutation writer.
+	auto &loop = loop_owner.emplace(store.get(), dp_stub);
 	if (!loop.initialization_status().is_ok()) {
 		KINETUM_LOG_ERROR("cp", "cp.control.initialization_failed",
 				  "Failed to initialize control-loop state: {}",
@@ -431,14 +343,12 @@ int main(int argc, char **argv)
 				 "Packet-configuration mutation authority unavailable in control-only mode");
 	}
 
-	std::unique_ptr<kinetum::cp::guardrails_runner> guardrails;
 	if (packet_configuration_available) {
 		try {
 			guardrails = std::make_unique<kinetum::cp::guardrails_runner>(store.get(), dp_stub, loop);
 		} catch (const std::bad_alloc &) {
 			KINETUM_LOG_ERROR("cp", "cp.guardrails.allocation_failed",
 					  "Failed to allocate the guardrails owner");
-			loop.stop();
 			return 1;
 		}
 		const auto guardrails_status = guardrails->start();
@@ -446,53 +356,20 @@ int main(int argc, char **argv)
 			KINETUM_LOG_ERROR("cp", "cp.guardrails.start_failed",
 					  "Failed to start guardrails and commit-confirmed owner: {}",
 					  guardrails_status.message());
-			loop.stop();
 			return 1;
 		}
 	}
 
-	// ---------------------------------------------------------------------------
-	// Create Control Plane Service (shared loop reference)
-	// ---------------------------------------------------------------------------
-	kinetum::cp::control_service_impl control_service(store.get(), dp_stub, loop, guardrails.get());
-
-	// ---------------------------------------------------------------------------
-	// Start Control Plane gRPC Server
-	// ---------------------------------------------------------------------------
-	KINETUM_LOG_INFO("cp", "cp.server.starting", "Starting Control Plane server: {} ({}{})", listen_addr,
-			 tls_server_enabled ? "TLS" : "insecure", tls_require_client_auth ? " + mTLS" : "");
-
-	grpc::ServerBuilder builder;
-	std::shared_ptr<grpc::ServerCredentials> server_creds;
-	if (tls_server_enabled) {
-		server_creds = kinetum::common::make_server_credentials(tls_server_cfg);
-		if (!server_creds) {
-			KINETUM_LOG_ERROR(
-				"cp", "cp.server.tls_failed",
-				"Failed to configure CP server TLS credentials; check cert/key paths, CA material, and permissions");
-			return 1;
-		}
-	} else {
-		server_creds = grpc::InsecureServerCredentials();
-	}
-
-	builder.AddListeningPort(listen_addr, server_creds);
-	builder.RegisterService(&control_service);
-
-	std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
-	if (!server) {
-		KINETUM_LOG_ERROR("cp", "cp.server.start_failed", "Failed to start Control Plane gRPC server");
-		return 1;
-	}
-
+	// Publish the reconciled state to admit operator RPCs.
+	control_service.publish(*store, dp_stub, loop, guardrails.get());
 	logging->startup_complete();
-	KINETUM_LOG_INFO("cp", "cp.server.ready", "Control Plane ready and listening on {} (packet_configuration={})",
-			 listen_addr, packet_configuration_available ? "available" : "unavailable");
+	KINETUM_LOG_INFO("cp", "cp.server.ready", "Control Plane ready on {}{}{} (packet_configuration={})",
+			 listeners->local, listeners->network ? " and " : "",
+			 listeners->network ? listeners->network->address : "",
+			 packet_configuration_available ? "available" : "unavailable");
 	KINETUM_LOG_INFO("cp", "cp.shutdown.instructions", "Press Ctrl+C to shutdown");
 
-	// ---------------------------------------------------------------------------
 	// Consume termination on the main thread, then close gRPC admission there.
-	// ---------------------------------------------------------------------------
 	int termination_signal = 0;
 	kinetum::common::status signal_status;
 	for (;;) {
@@ -511,9 +388,7 @@ int main(int argc, char **argv)
 	server->Shutdown();
 	server->Wait();
 
-	// ---------------------------------------------------------------------------
-	// Graceful Shutdown Sequence
-	// ---------------------------------------------------------------------------
+	// Stop guardrails before stopping the control loop it uses.
 	if (guardrails != nullptr) {
 		guardrails->stop();
 	}
@@ -528,4 +403,10 @@ int main(int argc, char **argv)
 				  signal_status.message());
 	}
 	return signal_status.is_ok() ? 0 : 1;
+} catch (const std::bad_alloc &) {
+	std::fputs("Control Plane exhausted memory during startup or shutdown\n", stderr);
+	return 1;
+} catch (const std::length_error &) {
+	std::fputs("Control Plane exceeded a size limit during startup or shutdown\n", stderr);
+	return 1;
 }

@@ -6,11 +6,12 @@
  * @brief Data Plane host entry point for one verified runtime bundle.
  * @author Fleming Patel
  *
- * Startup admits one complete bundle, compiles no second topology, proves the
- * exact host, authenticates the installed provider closure, and transfers all
- * resulting authorities into one materialized runtime generation. The gRPC
- * service is exposed only after that runtime has published CONTROL_READY.
- * Exact Bootstrap later activates the fixed epoch and publishes PACKET_READY.
+ * Startup locks the private control socket directory before admitting the bundle
+ * or materializing providers. DP consumes the bundle's compiled topology, proves
+ * host compatibility and authenticates the installed providers for one runtime
+ * generation. It binds the listener after materialization. Health can report
+ * CONTROL_READY once DP verifies its socket and publishes the service. Exact
+ * Bootstrap later activates the fixed epoch and publishes PACKET_READY.
  *
  * SIGINT, SIGTERM, and SIGUSR1 are blocked before any runtime, provider, or gRPC thread
  * exists. The main thread polls blocked signals, the bounded command and
@@ -43,7 +44,7 @@
 #include "src/common/log_service.hpp"
 #include "src/common/status.hpp"
 #include "src/common/status_or.hpp"
-#include "src/common/tls.hpp"
+#include "src/common/control_socket.hpp"
 #include "src/dp/dataplane_control_service.hpp"
 #include "src/dp/dp_control_event_loop.hpp"
 #include "src/dp/epoch/epoch_transition_command_mailbox.hpp"
@@ -63,14 +64,16 @@ namespace
 using kinetum::common::status;
 using kinetum::common::status_or;
 
+// =============================================================================
+// Startup arguments and process signals
+// =============================================================================
+
 /** @brief Complete provider-neutral DP command-line authority. */
 struct args {
-	std::string bundle_root;		   ///< Exact runtime-bundle root to re-admit.
-	std::string listen_addr{"0.0.0.0:50052"};  ///< gRPC listen endpoint.
-	bool tls_enabled{false};		   ///< Whether any TLS option was supplied.
-	kinetum::common::tls_server_config tls;	   ///< Exact TLS file authority.
-	bool help_requested{false};		   ///< Whether usage was requested.
-	kinetum::common::log_options logging;	   ///< Immutable cold logging settings.
+	std::string bundle_root;		 ///< Exact runtime-bundle root to re-admit.
+	std::optional<std::string> listen_addr;	 ///< Explicit local socket override.
+	bool help_requested{false};		 ///< Whether usage was requested.
+	kinetum::common::log_options logging;	 ///< Immutable cold logging settings.
 };
 
 /**
@@ -82,12 +85,8 @@ void usage(const char *program)
 	std::cerr << "Usage: " << program << " --bundle <dir> [options]\n\n";
 	std::cerr << "Options:\n";
 	std::cerr << "  --bundle <dir>                 Complete verified runtime bundle (required)\n";
-	std::cerr << "  --listen <addr:port>           Dataplane gRPC listen address (default 0.0.0.0:50052)\n";
-	std::cerr << "\nTLS options (gRPC):\n";
-	std::cerr << "  --tls-cert <path>               TLS server certificate chain PEM\n";
-	std::cerr << "  --tls-key <path>                TLS server private key PEM\n";
-	std::cerr << "  --tls-ca <path>                 TLS client CA PEM (optional)\n";
-	std::cerr << "  --tls-require-client-auth       Require mTLS client certificates\n";
+	std::cerr << "  --listen <unix:/path>           Private control socket (default: "
+		  << kinetum::common::DP_SOCKET_ENDPOINT << ")\n";
 	std::cerr << kinetum::common::log_option_help();
 }
 
@@ -128,34 +127,12 @@ bool parse_args(int argc, char **argv, args &parsed)
 			parsed.bundle_root = path;
 		} else if (value == "--listen") {
 			const char *endpoint = need("--listen");
-			if (endpoint == nullptr) {
+			if (endpoint == nullptr || parsed.listen_addr ||
+			    !kinetum::common::control_socket_path(endpoint).is_ok()) {
+				std::cerr << "DP requires one exact local socket endpoint\n";
 				return false;
 			}
 			parsed.listen_addr = endpoint;
-		} else if (value == "--tls-cert") {
-			const char *path = need("--tls-cert");
-			if (path == nullptr) {
-				return false;
-			}
-			parsed.tls.cert_pem_path = path;
-			parsed.tls_enabled = true;
-		} else if (value == "--tls-key") {
-			const char *path = need("--tls-key");
-			if (path == nullptr) {
-				return false;
-			}
-			parsed.tls.key_pem_path = path;
-			parsed.tls_enabled = true;
-		} else if (value == "--tls-ca") {
-			const char *path = need("--tls-ca");
-			if (path == nullptr) {
-				return false;
-			}
-			parsed.tls.ca_pem_path = path;
-			parsed.tls_enabled = true;
-		} else if (value == "--tls-require-client-auth") {
-			parsed.tls.require_client_auth = true;
-			parsed.tls_enabled = true;
 		} else if (value == "--help" || value == "-h") {
 			parsed.help_requested = true;
 			return true;
@@ -228,6 +205,10 @@ void log_startup_failure(const char *subject, const status &failure)
 
 }  // namespace
 
+// =============================================================================
+// Runtime construction, control service and shutdown
+// =============================================================================
+
 /**
  * @brief Run the Data Plane process from exact command-line authority.
  * @param argc Number of command-line arguments.
@@ -235,7 +216,7 @@ void log_startup_failure(const char *subject, const status &failure)
  * @return Zero on clean shutdown; nonzero on admission, startup, or teardown failure.
  */
 int main(int argc, char **argv)
-{
+try {
 	kinetum::common::set_command_log_identity("kinetum_dp");
 	args parsed;
 	if (!parse_args(argc, argv, parsed)) {
@@ -259,6 +240,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	auto control_events = std::move(control_events_or).value();
+
+	const auto listen_addr = parsed.listen_addr.value_or(kinetum::common::DP_SOCKET_ENDPOINT);
+	auto socket = kinetum::common::control_socket::acquire(listen_addr, kinetum::common::control_role::DP);
+	if (!socket.is_ok()) {
+		log_startup_failure("control socket admission failed", socket.error());
+		return 1;
+	}
 
 	auto bundle_or = kinetum::pack::verify_runtime_bundle(parsed.bundle_root);
 	if (!bundle_or.is_ok()) {
@@ -298,19 +286,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	auto grpc_logging = std::move(grpc_logging_or).value();
-
-	std::shared_ptr<grpc::ServerCredentials> server_credentials;
-	if (parsed.tls_enabled) {
-		server_credentials = kinetum::common::make_server_credentials(parsed.tls);
-		if (!server_credentials) {
-			KINETUM_LOG_ERROR("dp", "dp.tls.failed", "failed to configure DP server TLS credentials");
-			return 1;
-		}
-	} else {
-		server_credentials = grpc::InsecureServerCredentials();
-	}
-	grpc::ServerBuilder server_builder;
-	server_builder.AddListeningPort(parsed.listen_addr, server_credentials);
 
 	auto module_images_or = make_module_image_specs(bundle.module_images);
 	if (!module_images_or.is_ok()) {
@@ -353,19 +328,20 @@ int main(int argc, char **argv)
 	auto runtime = std::move(runtime_or).value();
 
 	kinetum::dp::dataplane_control_service service(*runtime);
-	server_builder.RegisterService(&service);
-	std::unique_ptr<grpc::Server> server(server_builder.BuildAndStart());
-	if (!server) {
+	auto bound = std::move(*socket).start(service);
+	if (!bound.is_ok()) {
 		runtime->shutdown();
-		KINETUM_LOG_ERROR("dp", "dp.server.failed", "failed to start DP gRPC server");
+		log_startup_failure("control listener failed", bound.error());
 		return 1;
 	}
+	auto server = std::move(*bound);
+	service.publish();
 
 	logging->startup_complete();
 	KINETUM_LOG_INFO(
 		"dp", "dp.control.ready",
 		"dataplane server listening on {} (readiness=CONTROL_READY, bootstrap=awaiting exact CP authority)",
-		parsed.listen_addr);
+		listen_addr);
 	int received_signal = 0;
 	status control_result = status::ok();
 	try {
@@ -431,4 +407,10 @@ int main(int argc, char **argv)
 				 "dataplane shutdown complete after control-loop failure");
 	}
 	return control_result.is_ok() ? 0 : 1;
+} catch (const std::bad_alloc &) {
+	std::fputs("Data Plane exhausted memory during startup or shutdown\n", stderr);
+	return 1;
+} catch (const std::length_error &) {
+	std::fputs("Data Plane exceeded a size limit during startup or shutdown\n", stderr);
+	return 1;
 }

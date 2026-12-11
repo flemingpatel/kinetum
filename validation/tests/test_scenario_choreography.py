@@ -583,7 +583,9 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             binary.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
             binary.chmod(0o700)
             orchestrator = ValidationOrchestrator(config)
-            orchestrator._kinetumctl = KinetumCtl(config.process.runtime_root)  # pylint: disable=protected-access
+            orchestrator._kinetumctl = KinetumCtl(  # pylint: disable=protected-access
+                config.process.runtime_root, config.process.cp_endpoint,
+            )
             context = orchestrator.scenario_context()
             with patch(
                 "kinetum_validation.process.kinetumctl.asyncio.create_subprocess_exec",

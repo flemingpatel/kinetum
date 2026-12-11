@@ -143,7 +143,7 @@ Vocabulary you'll see throughout this doc:
 `cp_main` runs through these steps in order:
 
 1. **Parse CLI** - including the optional exact bootstrap snapshot/plan-hash
-   pair, TLS material, guardrails-policy path, and shared logging options.
+   pair, listener addresses, TLS file paths, guardrails-policy path, and shared logging options.
 2. **Establish termination authority before effects or threads** - the main
    process owner blocks `SIGINT`, `SIGTERM`, and `SIGUSR1`, retains its prior mask, and
    creates one close-on-exec nonblocking `signalfd`. Failure restores the prior
@@ -151,12 +151,11 @@ Vocabulary you'll see throughout this doc:
    blocked set; no asynchronous handler, foreign call, log, allocation, or
    atomic operation executes in signal context. It then admits the logger and
    native gRPC capture before other service threads or RPC objects exist.
-3. **Admit all startup files before config-store or remote effects** - both
-   bootstrap values absent selects the explicit control-only posture. Otherwise
-   both must be present. CP opens the exact absolute, lexically normalized
-   snapshot path without following symbolic links, requires a regular
-   single-linked file without group/world write permission, and retains that
-   descriptor. Owner enforcement is deliberately absent for this imported
+3. **Admit bootstrap and guardrails inputs.** The two bootstrap values must
+   be supplied together or omitted together. When supplied, CP opens the exact
+   absolute, lexically normalized snapshot path without following symbolic links.
+   It requires a regular, single-linked file without group/world write permission
+   and retains that descriptor. Owner enforcement is deliberately absent for this imported
    deployment artifact; every provider/release artifact keeps its stricter
    owner policy. Descriptor metadata rejects a source above 64 MiB before its
    initial SHA-256. CP then rereads and rehashes the held descriptor, strictly
@@ -168,24 +167,32 @@ Vocabulary you'll see throughout this doc:
    also strictly parsed, recursively rejects unknown fields/enums, and passes
    the complete no-default policy validator. No epoch or policy generation is
    allocated yet.
-4. **Open config_store without manufacturing restart history** -
+4. **Bind the control service and open the store.** CP locks its local socket
+   directory, admits any requested network credentials and binds all final
+   addresses on one server. The nine RPCs return transport `UNAVAILABLE`
+   until the host publishes their shared owners. A refused listener leaves
+   durable state untouched and sends zero Bootstrap calls.
+
    `config_store::open()` admits or creates one exact absolute durable root and
    fully re-admits every existing record. A fresh root remains without active
    authority until DP Health proves `CONTROL_READY`; the already-admitted
    source is retained in memory but is not yet imported. Existing durable state
    remains sole active truth.
-5. **Connect to dataplane** - build a gRPC channel and stub for
-   `DataplaneService`. Uses TLS if `--client-tls-*` flags are set.
+5. **Connect to dataplane** over its private Unix socket. CP verifies the socket
+   and connected peer owner and uses that descriptor for its `DataplaneService` stub.
+   When running the services directly, restart CP after replacing DP so it
+   connects to the new process. Photon performs this replacement as a pair.
 6. **Observe DP Health before choosing startup behavior.** Read-only transient
    Health failures retry under one 30-second overall bound. `CONTROL_READY`
    first calls `reconcile_bootstrap()`: a fresh source becomes one atomic
    transition-authority envelope with epoch/allocation/mutation identities all
    equal to one. An existing authority requires the same plan and, while still
    pristine, the same snapshot; later history retains its durable active content.
-   Only after reconciliation may CP send the retained Bootstrap request;
-   every echo is checked. `PACKET_READY` requires active
-   authority that existed before this first DP observation and never imports a
-   fresh source. CP refreshes Health immediately before each mandatory
+   Only after reconciliation may CP send the retained Bootstrap request.
+   Every echo is checked. If both the input and the durable bootstrap are
+   absent, CP stays control-only on this `CONTROL_READY` DP. `PACKET_READY`
+   requires active authority that existed before this first DP observation and
+   never imports a fresh source. CP refreshes Health immediately before each mandatory
    telemetry attempt. A transition completing between those two coherent reads
    makes active-epoch skew `UNAVAILABLE` and retries from a new Health sample;
    runtime-generation or worker-membership disagreement is `DATA_LOSS`. A
@@ -209,7 +216,7 @@ Vocabulary you'll see throughout this doc:
    Terminal intent failure remains durable.
 8. **Construct and admit control_loop** - CP requires the loop's immutable
    constructor-time storage status and exact DP transition client construction
-   to succeed before exposing any service. The loop remains stopped while all
+   to succeed before publishing the service state. The loop remains stopped while all
    optional startup input is admitted.
 9. **Reconcile retained transition and safety intent.** On surviving
    PACKET_READY, terminal records are re-proven through typed Status and any
@@ -228,15 +235,14 @@ Vocabulary you'll see throughout this doc:
 11. **Start packet-ready authorities** - start the control-loop worker, then
     the guardrails/commit-confirmed runner. A control-only outcome leaves both
     stopped and constructs no runner.
-12. **Construct gRPC service** - `control_service_impl service(&store, dp_stub, loop)`.
-13. **Build and start the gRPC server** - `ServerBuilder` registers the
-    control service and the listen address.
-14. **Wait for control signals on the main thread.** `SIGUSR1` requests checked
+12. **Publish the service state.** Every configured listener now serves calls
+    against the same store, DP stub, loop and optional guardrails runner.
+13. **Wait for control signals on the main thread.** `SIGUSR1` requests checked
     log reopen and leaves termination authority live. `SIGINT` or `SIGTERM`
     ends the wait. Short records and invalid descriptor states fail closed.
     The main thread then calls `server->Shutdown()` and `server->Wait()` from
     ordinary execution context.
-15. **Graceful shutdown** stops and joins the guardrails runner, then drains,
+14. **Graceful shutdown** stops and joins the guardrails runner, then drains,
     stops, and joins the mutation worker. Native emitters retire before the
     logging writer's bounded final drain and join. The signal owner retires
     pending control records and restores the main thread's prior mask only
@@ -247,18 +253,19 @@ when supervising):
 
 | Flag                  | Default                         |
 | --------------------- | ------------------------------- |
-| `--listen-addr`       | `0.0.0.0:50051`                 |
-| `--dp-addr`           | `127.0.0.1:50052`               |
+| `--listen-addr`       | `unix:/run/kinetum/cp/operator.sock`                 |
+| `--dp-addr`           | `unix:/run/kinetum/dp/service.sock`               |
 | `--config-store-dir`  | `/tmp/kinetum_cp_store`         |
-| `--bootstrap-snapshot` | absent (control-only posture)   |
-| `--bootstrap-plan-content-hash` | absent (control-only posture) |
+| `--bootstrap-snapshot` | absent |
+| `--bootstrap-plan-content-hash` | absent |
 | `--guardrails`        | absent (retain durable policy or remain unconfigured) |
 | `--log-dir`           | `/var/log/kinetum` |
 
 The shared level, component override, file-size/count, and console options are
 specified in [Logging](LOGGING.md). Photon forwards the complete admitted
-settings. An unprivileged standalone CP can select its own protected absolute
-log directory instead of the production default.
+settings. For an unprivileged standalone launch, set `--listen-addr` and
+`--dp-addr` to sockets in separate private directories owned by the service UID.
+Select writable log and store paths.
 
 When [`PHOTON.md`](PHOTON.md) launches CP, it also supplies the canonical
 runtime-bundle snapshot path and exact verified plan hash as one inseparable
@@ -829,16 +836,11 @@ a downstream observation and never overrides the durable active row.
 ### 9. gRPC Service
 
 `control_service_impl` in `src/cp/cp_grpc.hpp` extends the generated
-`ControlService::Service`. It borrows the store and control loop, which must
-outlive the service, and shares ownership of the DP stub:
-
-```cpp
-config_store *store_;
-std::shared_ptr<DataplaneService::Stub> dp_;
-control_loop &loop_;        // single shared mutation authority
-```
-
-Plus a `start_time_` for uptime reporting in `HealthCheck`.
+`ControlService::Service`. Every handler first checks the state installed by
+`publish()`. Until then it returns transport `UNAVAILABLE` before reading
+the request or writing a response. The published state borrows the store,
+the control loop and any guardrails runner, and shares ownership of the DP
+statistics stub. CP drains the server before releasing those dependencies.
 
 #### 9.1 Handler patterns
 
@@ -853,7 +855,7 @@ Handlers fall into two patterns:
 2. Construct a `mutation` from the request. Its concrete payload alternative
    is the operation identity; the same object owns the idempotency key and
    optional expected revision.
-3. Call `loop_.submit(std::move(m))`.
+3. Submit the mutation to the published control loop.
 4. Map `mutation_result.status` -> canonical response status (numeric code,
    exact semantic error classification, message, and details).
 5. Copy operation-specific success fields into the response.
@@ -869,10 +871,10 @@ Handlers fall into two patterns:
 
 | RPC | Read path |
 | --- | --------- |
-| `ListSnapshots` | `store_->list_snapshot_page(page_size, page_token)` |
-| `GetActiveSnapshot` | `store_->active_snapshot()` |
-| `GetGuardrails` | `store_->guardrails_policy()` |
-| `HealthCheck` | `SERVING`, version, uptime, and independent logging observation. |
+| `ListSnapshots` | `config_store::list_snapshot_page()` with the requested page size and token. |
+| `GetActiveSnapshot` | `config_store::active_snapshot()`. |
+| `GetGuardrails` | `config_store::guardrails_policy()` and matching evidence from the evaluator when available. |
+| `HealthCheck` | `SERVING`, version, uptime from the service start time, and the process logging observation. |
 | `GetStats` | Clear output; require DP transport and application success; then aggregate coherent CP state plus the complete DP observation. |
 
 All nine handlers share one representation boundary. Allocation or size
@@ -880,8 +882,9 @@ failure while constructing the final response returns transport
 `UNAVAILABLE`; a partially populated response is not authoritative and a
 mutation caller retries with the same retained idempotency identity. An
 unexpected exception at this process boundary terminates rather than escaping
-through gRPC or being mislabeled as an application result. A null direct
-invocation is transport `INVALID_ARGUMENT`.
+through gRPC or being mislabeled as an application result. After publication,
+a null request or response gives transport `INVALID_ARGUMENT`. `GetStats`
+also requires a caller context.
 
 `GetStats` has an intentionally strict all-or-nothing boundary. A missing DP
 stub, transport failure, exception, explicit DP application failure, or
@@ -937,46 +940,22 @@ parsing protobuf JSON without Boolean or integer coercion.
 
 ### 10. Authentication and TLS
 
-All TLS is at the transport layer; the proto contract has no auth
-fields. `cp_main` exposes flags grouped two ways.
+CP always binds a permission-protected local socket. An optional network
+listener on the same service requires mutual TLS, including on loopback.
+Pass `--listen-addr` once per address kind on a direct launch. Photon
+supplies those addresses and the configured server credential paths.
 
-#### 10.1 Server TLS (CP listening)
+| Network option | Meaning |
+|---|---|
+| `--tls-cert` | CP leaf followed by its intermediates. |
+| `--tls-key` | Owner-private key matching that leaf. |
+| `--tls-ca` | Dedicated CA bundle for operator certificates. |
 
-| Flag                          | Effect                                                               |
-| ----------------------------- | -------------------------------------------------------------------- |
-| `--tls-cert <pem>`            | Server certificate chain.                                            |
-| `--tls-key <pem>`             | Server private key.                                                  |
-| `--tls-ca <pem>`              | CA cert for verifying client certs (mTLS).                           |
-| `--tls-require-client-auth`   | Enforce mTLS - reject clients without a verified cert.               |
-
-If none of the TLS flags are passed, CP listens with
-`InsecureServerCredentials`. If any server TLS flag is supplied, CP
-requires a readable, nonempty certificate and key; mTLS additionally requires
-a readable, nonempty CA file. `make_server_credentials()` returns `nullptr` on
-missing, partial, empty, or unreadable TLS material, and `cp_main` aborts
-startup. Supplied certificates also pass the fixed validity-window and key-
-strength checks before credential construction; leaf certificates cannot be
-self-signed, while root CA material may be. Photon does not forward these
-flags, so its supervised child path is
-plaintext. A TLS deployment must launch CP and DP through an external process
-owner with the complete matching binary flags.
-
-#### 10.2 Client TLS (CP -> DP)
-
-| Flag                       | Effect                                                              |
-| -------------------------- | ------------------------------------------------------------------- |
-| `--client-tls-ca <pem>`    | Root CA for verifying DP's certificate.                             |
-| `--client-tls-cert <pem>`  | Client cert presented to DP (for DP-side mTLS).                     |
-| `--client-tls-key <pem>`   | Client private key.                                                 |
-
-If all client TLS fields are unset, the channel uses
-`InsecureChannelCredentials`. If any client TLS field is supplied,
-`make_channel_credentials()` requires a complete readable TLS
-configuration for the requested mode. A supplied CA path that cannot be read,
-an incomplete client cert/key pair, or an empty supplied TLS file aborts CP
-startup before it connects to DP. Certificate prevalidation uses the same fixed strict
-policy, and gRPC owns peer-hostname verification. DP must be launched with matching server-side
-TLS flags for the secure path to work.
+All three paths are required for a network listener. Each accepted client
+identity can administer the whole CP service. Local clients use Linux
+permissions independently of certificate expiry. CP reaches DP through its
+private socket. [Photon](PHOTON.md#7-process-layout-command-construction-and-ipc)
+documents directory delegation and certificate replacement.
 
 ### 11. Validation Constants and Limits
 
@@ -1817,7 +1796,7 @@ the installed module SDK.
 | `control_loop.hpp`        | `mutation`, `mutation_payload`, `mutation_result`, `*_payload` | Construction-fixed mutation taxonomy.                                  |
 | `control_loop.hpp`        | `published_state()`                                                | Coherent active revision and snapshot identity from one RCU borrow.  |
 | `control_loop.hpp`        | `guardrails_state()`                                           | Const reference to the guardrails RCU buffer wrapper. Used by the runner; usable by other readers if you embed CP without guardrails. |
-| `cp_grpc.hpp`             | `control_service_impl(store, dp_stub, loop)`                   | gRPC service implementation. Register with `ServerBuilder`.            |
+| `cp_grpc.hpp`             | `control_service_impl::publish()` | Admits calls to the registered service after startup reconciliation.            |
 
 Error categories returned by control-loop admission or
 `mutation_result.status`:
@@ -1889,7 +1868,7 @@ boundaries.
 | Boundary ACK timeout decision                                 | Guardrails evaluator over exact generation-local phase/CUT/collection time |
 | Plan-vs-host CPU compatibility check                          | Quark, invoked by DP at startup (see [`QUARK.md`](QUARK.md)) |
 | Verified runtime-bundle plan identity before child spawn      | Photon, through the shared bundle verifier (see [`PHOTON.md`](PHOTON.md)) |
-| TLS / mTLS configuration                                      | Binaries (`cp_main` flags, similar in DP and `kinetumctl`) |
+| TLS / mTLS configuration                                      | CP and `kinetumctl`, with server paths passed by Photon |
 
 ### 25. Where to Go Next
 

@@ -175,42 +175,42 @@ class dp_health_observer {
 	/**
 	 * @brief Observe one DP Health response.
 	 *
+	 * @param child_pid Exact supervised DP process.
 	 * @param rpc_timeout Positive per-call deadline.
-	 * @return Complete Health response, or a transport-derived status.
+	 * @return Complete Health response, or a socket, peer-identity or transport error.
 	 */
 	[[nodiscard]] virtual kinetum::common::status_or<kinetum::dataplane::v1::HealthResponse>
-	observe(std::chrono::milliseconds rpc_timeout) = 0;
+	observe(int child_pid, std::chrono::milliseconds rpc_timeout) = 0;
 };
 
 /**
  * @brief Production unary-gRPC DP Health observer.
  *
- * One startup thread owns the generated stub. Each call creates a fresh
- * ClientContext because gRPC contexts are single-use. Connection readiness
- * waits inside the same per-call deadline; only a validated Health response
- * can satisfy the application readiness gate.
+ * Each observation connects to the private socket and checks its peer PID
+ * against the supervised child. The same connected descriptor backs the
+ * generated stub for the bounded call.
  */
 class grpc_dp_health_observer final : public dp_health_observer {
     public:
 	/**
-	 * @brief Construct an insecure local-process Health client.
+	 * @brief Construct a local-process Health observer for the configured DP socket.
 	 *
-	 * @param endpoint Nonempty DP endpoint used by Photon and CP.
+	 * @param endpoint Private DP Unix endpoint shared with CP.
 	 */
 	explicit grpc_dp_health_observer(std::string endpoint);
 
 	/**
 	 * @brief Perform one bounded unary Health RPC.
 	 *
+	 * @param child_pid Exact supervised DP process.
 	 * @param rpc_timeout Positive per-call deadline.
-	 * @return Complete response on wire success, or a mapped transport status.
+	 * @return Complete response on wire success, or the local admission or RPC error.
 	 */
 	[[nodiscard]] kinetum::common::status_or<kinetum::dataplane::v1::HealthResponse>
-	observe(std::chrono::milliseconds rpc_timeout) override;
+	observe(int child_pid, std::chrono::milliseconds rpc_timeout) override;
 
     private:
-	std::string endpoint_;	///< Stable endpoint retained for diagnostics.
-	std::unique_ptr<kinetum::dataplane::v1::DataplaneService::Stub> stub_;	///< Single-owner generated client.
+	std::string endpoint_;	///< DP socket used for each child-PID check and Health call.
 };
 
 /**
@@ -231,6 +231,7 @@ using readiness_progress_check = std::function<kinetum::common::status()>;
  * and retry waits; each gRPC attempt is capped to the remaining budget.
  *
  * @param observer Single-owner Health observation source.
+ * @param child_pid Expected identity on the connected local socket.
  * @param gate Exact ordered gate to satisfy.
  * @param policy Coherent per-RPC, polling, and overall timing policy.
  * @param clock Monotonic timing dependency retained through the complete wait.
@@ -248,7 +249,8 @@ using readiness_progress_check = std::function<kinetum::common::status()>;
  * operations and must never execute on a packet worker.
  */
 [[nodiscard]] kinetum::common::status_or<kinetum::common::dataplane_health_identity>
-wait_for_exact_readiness(dp_health_observer &observer, readiness_gate gate, const readiness_wait_policy &policy,
-			 readiness_clock &clock, const readiness_progress_check &progress_check = {});
+wait_for_exact_readiness(dp_health_observer &observer, int child_pid, readiness_gate gate,
+			 const readiness_wait_policy &policy, readiness_clock &clock,
+			 const readiness_progress_check &progress_check = {});
 
 }  // namespace kinetum::photon

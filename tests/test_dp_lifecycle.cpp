@@ -200,6 +200,7 @@ TEST_F(DpLifecycleTest, wire_states_remain_complete_without_a_lifecycle_owner)
 TEST_F(DpLifecycleTest, unavailable_handlers_never_publish_a_lifecycle_state)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext drain_context;
 	kinetum::dataplane::v1::DrainRequest drain_request;
 	kinetum::dataplane::v1::DrainResponse drain_response;
@@ -217,6 +218,7 @@ TEST_F(DpLifecycleTest, unavailable_handlers_never_publish_a_lifecycle_state)
 TEST_F(DpLifecycleTest, drain_clears_every_synthetic_result_field)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::DrainRequest request;
 	request.set_drain_id("maintenance");
@@ -232,6 +234,7 @@ TEST_F(DpLifecycleTest, drain_clears_every_synthetic_result_field)
 TEST_F(DpLifecycleTest, drain_status_clears_every_synthetic_result_field)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::DrainStatusRequest request;
 	request.set_drain_id("maintenance");
@@ -245,6 +248,7 @@ TEST_F(DpLifecycleTest, drain_status_clears_every_synthetic_result_field)
 TEST_F(DpLifecycleTest, drain_request_cannot_start_a_runtime_transition)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::DrainRequest request;
 	request.set_drain_id("first");
@@ -258,6 +262,7 @@ TEST_F(DpLifecycleTest, drain_request_cannot_start_a_runtime_transition)
 TEST_F(DpLifecycleTest, repeated_drain_ids_never_create_idempotency_state)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	for (const char *drain_id : {"same", "same", "different"}) {
 		grpc::ServerContext context;
 		kinetum::dataplane::v1::DrainRequest request;
@@ -272,6 +277,7 @@ TEST_F(DpLifecycleTest, repeated_drain_ids_never_create_idempotency_state)
 TEST_F(DpLifecycleTest, drain_status_identity_never_selects_an_operation)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	for (const char *drain_id : {"", "maintenance"}) {
 		grpc::ServerContext context;
 		kinetum::dataplane::v1::DrainStatusRequest request;
@@ -286,6 +292,7 @@ TEST_F(DpLifecycleTest, drain_status_identity_never_selects_an_operation)
 TEST_F(DpLifecycleTest, shutdown_force_flag_cannot_bypass_unavailable)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	for (const bool force : {false, true}) {
 		grpc::ServerContext context;
 		kinetum::dataplane::v1::ShutdownRequest request;
@@ -300,6 +307,7 @@ TEST_F(DpLifecycleTest, shutdown_force_flag_cannot_bypass_unavailable)
 TEST_F(DpLifecycleTest, shutdown_reason_cannot_create_process_state)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	for (const char *reason : {"", "operator-maintenance"}) {
 		grpc::ServerContext context;
 		kinetum::dataplane::v1::ShutdownRequest request;
@@ -314,6 +322,7 @@ TEST_F(DpLifecycleTest, shutdown_reason_cannot_create_process_state)
 TEST_F(DpLifecycleTest, dump_state_flags_cannot_expose_partial_runtime_state)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext context;
 	kinetum::dataplane::v1::DumpStateRequest request;
 	request.set_include_nat_table(true);
@@ -332,6 +341,7 @@ TEST_F(DpLifecycleTest, dump_state_flags_cannot_expose_partial_runtime_state)
 TEST_F(DpLifecycleTest, deadline_values_cannot_create_drain_timing)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	for (const int64_t deadline : {INT64_C(0), INT64_C(1775174400000), INT64_C(-1)}) {
 		grpc::ServerContext context;
 		kinetum::dataplane::v1::DrainRequest request;
@@ -348,6 +358,7 @@ TEST_F(DpLifecycleTest, lifecycle_surface_remains_unavailable_after_bootstrap)
 	auto bootstrap_or = bootstrap();
 	ASSERT_TRUE(bootstrap_or.is_ok()) << bootstrap_or.error().message();
 	dataplane_control_service service(runtime());
+	service.publish();
 
 	grpc::ServerContext drain_context;
 	kinetum::dataplane::v1::DrainRequest drain_request;
@@ -366,6 +377,7 @@ TEST_F(DpLifecycleTest, lifecycle_surface_remains_unavailable_after_bootstrap)
 TEST_F(DpLifecycleTest, lifecycle_refusal_is_transport_ok_and_application_unavailable)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	grpc::ServerContext drain_context;
 	kinetum::dataplane::v1::DrainRequest drain_request;
 	kinetum::dataplane::v1::DrainResponse drain_response;
@@ -395,6 +407,7 @@ TEST_F(DpLifecycleTest, lifecycle_refusal_is_transport_ok_and_application_unavai
 TEST_F(DpLifecycleTest, lifecycle_methods_reject_null_requests)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	kinetum::dataplane::v1::DrainResponse drain_response;
 	kinetum::dataplane::v1::DrainStatusResponse status_response;
 	kinetum::dataplane::v1::ShutdownResponse shutdown_response;
@@ -409,6 +422,7 @@ TEST_F(DpLifecycleTest, lifecycle_methods_reject_null_requests)
 TEST_F(DpLifecycleTest, lifecycle_methods_reject_null_responses)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	kinetum::dataplane::v1::DrainRequest drain_request;
 	kinetum::dataplane::v1::DrainStatusRequest status_request;
 	kinetum::dataplane::v1::ShutdownRequest shutdown_request;
@@ -423,6 +437,7 @@ TEST_F(DpLifecycleTest, lifecycle_methods_reject_null_responses)
 TEST_F(DpLifecycleTest, concurrent_lifecycle_calls_remain_status_only)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	std::atomic<uint32_t> exact_refusals{0};
 	std::array<std::thread, 4> callers{
 		std::thread([&] {
@@ -476,6 +491,7 @@ TEST_F(DpLifecycleTest, concurrent_lifecycle_calls_remain_status_only)
 TEST_F(DpLifecycleTest, lifecycle_attempts_do_not_change_runtime_readiness)
 {
 	dataplane_control_service service(runtime());
+	service.publish();
 	expect_control_ready(service);
 
 	grpc::ServerContext drain_context;

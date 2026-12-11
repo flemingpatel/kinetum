@@ -350,8 +350,8 @@ short option is accepted.
 | `--dst-ip` | `192.168.1.1` | Destination IP. |
 | `--runtime-root` | required | Explicit finalized installed runtime root. It and every consumed `bin/` or `lib/` path component must be absolute and symlink-free. Exact regular runtime executables and, for module deployments, `lib/modules/` are required. |
 | `--validation-root` | installed package's `data/` directory | Validation resources containing `VERSION`, `bin/`, `examples/` and `fixtures/`. An explicit selection must be absolute, symlink-free, and disjoint from the runtime root in both containment directions. |
-| `--dp-endpoint` | `127.0.0.1:50052` | DP gRPC listen address. |
-| `--cp-endpoint` | `127.0.0.1:50051` | CP gRPC listen address. |
+| `--dp-endpoint` | `unix:/run/kinetum_validation/dp/service.sock` | Private DP pathname socket. |
+| `--cp-endpoint` | `unix:/run/kinetum_validation/cp/operator.sock` | Local CP pathname socket. |
 | `--epoch-duration` | `30.0` | Requested epoch traffic window in seconds, including load qualification but excluding setup, drain and analysis. |
 | `--epoch-pps` | `1000` | Aggregate PPS across ingress ports for epoch, commit-confirmed and rollback traffic, in `1..1000000000`. Each TRex epoch population uses this rate, so overlap doubles it. Epoch rate times duration must schedule at least one packet and fit uint32. |
 | `--epoch-initial-duration` | `5.0` | Initial-generation interval before requesting the next traffic population. Apply follows qualified load. |
@@ -434,7 +434,7 @@ final-observation path.
         Orc-->CLI: bundle + metadata; no runtime/traffic start
     else live selected scenario
         Orc->Sup: start_runtime(bundle_root)
-        Sup->PH: spawn ~--bundle
+        Sup->PH: spawn ~--bundle bundle_root
         PH-->Sup: pair reaches PACKET_READY
         Orc->Bck: setup() (wait for neb_rx/neb_tx)
         Bck->Bck: verify link UP, disable kernel forwarding
@@ -2295,24 +2295,28 @@ one combined ownership-tree log, and one shutdown handle.
 
 `start_runtime(bundle_root, debug_logging=...)` follows this pattern:
 
-1. Reject a second ownership tree, an indirect/non-executable installed Photon,
+1. Reject a second ownership tree, an indirect, nonregular or non-executable Photon image,
    a nonexact bundle, or a non-owned output root.
-2. Create `<output-dir>/cp_store` and `<output-dir>/logs` exactly once with mode
+2. Under the run lock, create or verify a private role directory under
+   `/run/kinetum_validation/` for each selected default socket.
+   Explicit socket overrides require preprovisioned, distinct role directories.
+   Create `<output-dir>/cp_store` and `<output-dir>/logs` exactly once with mode
    `0700`; retain them as run evidence.
-3. Spawn the exact regular installed Photon image with `--bundle`,
+3. Create `photon.log` before spawning the exact installed Photon image with `--bundle`,
    `--cp-listen`, `--dp-endpoint`, `--config-store-dir`, `--log-dir`, and
    `--log-console`, plus the selected `--log-level`. No plan, module,
    provider, root, key, or child-image override is present. Its stdin is `/dev/null`
    and it starts in a separate session so terminal signals cannot bypass the
    harness's shutdown ordering. Cancellation during spawn waits for process and
    pipe ownership before entering cleanup.
-4. Create `photon.log` before spawn, then pipe stdout and stderr into one
-   `_stream_output` task. Flush each nonempty line to the file and pass it to
-   the configured callback or stderr, with no duplicate in-memory history.
+4. Pipe stdout and stderr into one `_stream_output` task. Flush each nonempty
+   line to `photon.log` and pass it to the configured callback or stderr, with
+   no duplicate in-memory history.
 5. Wait at most `PROCESS_READY_TIMEOUT_S` (30 seconds) for both installed child
-   roles and typed CP/DP health. Health command children have bounded ownership
-   and are retired on cancellation. Child exit, malformed successful evidence,
-   output-service failure, or timeout is a hard setup failure.
+   roles, CP `STATUS_SERVING` and DP `STATE_PACKET_READY`. Health commands
+   have bounded subprocess lifetimes and are retired on cancellation. Child
+   exit, malformed successful evidence, output-service failure, or timeout
+   is a hard setup failure.
 
 ### 20.2 Stop
 

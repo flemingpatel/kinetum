@@ -6,10 +6,9 @@
  * @brief Exact Control Plane descriptor-owned signal tests.
  * @author Fleming Patel
  *
- * Signals are directed to the calling test thread after the production owner
- * blocks them. The signalfd consumes that thread-pending record, so these tests
- * neither install a process handler nor depend on signal delivery to another
- * gTest or gRPC thread.
+ * The descriptor tests direct signals to the calling thread after the owner
+ * blocks them. The process tests launch the CP image to check listener refusal
+ * during startup and SIGTERM after the service accepts calls.
  */
 
 #include <gtest/gtest.h>
@@ -26,17 +25,17 @@
 #include <thread>
 #include <vector>
 
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <pthread.h>
-#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "gen/kinetum/control/v1/control.grpc.pb.h"
+#include "src/common/file_io.hpp"
 #include "src/common/status.hpp"
 #include "src/cp/cp_termination_signal.hpp"
 #include "src/photon/process.hpp"
+#include "tests/log_test_support.hpp"
 #include "tests/test_grpc_helpers.hpp"
 
 #ifndef KINETUM_PRODUCTION_CP_PATH
@@ -65,7 +64,11 @@ class cp_signal_test_directory final {
 		}
 		std::string pattern = (temporary_root / "kinetum_cp_signal.XXXXXX").string();
 		if (char *created = ::mkdtemp(pattern.data()); created != nullptr) {
-			root_ = created;
+			if (::chmod(created, 0700) == 0) {
+				root_ = created;
+			} else {
+				(void)::rmdir(created);
+			}
 		}
 	}
 
@@ -87,34 +90,6 @@ class cp_signal_test_directory final {
     private:
 	fs::path root_;	 ///< Exact test-owned parent directory.
 };
-
-/**
- * @brief Reserve and release one kernel-selected loopback TCP port.
- * @return Host-order port, or zero on socket admission failure.
- */
-[[nodiscard]] uint16_t select_loopback_port() noexcept
-{
-	const int descriptor = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (descriptor < 0) {
-		return 0;
-	}
-	sockaddr_in address{};
-	address.sin_family = AF_INET;
-	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	address.sin_port = 0;
-	if (::bind(descriptor, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
-		(void)::close(descriptor);
-		return 0;
-	}
-	socklen_t length = sizeof(address);
-	if (::getsockname(descriptor, reinterpret_cast<sockaddr *>(&address), &length) != 0 ||
-	    length != sizeof(address)) {
-		(void)::close(descriptor);
-		return 0;
-	}
-	const uint16_t port = ntohs(address.sin_port);
-	return ::close(descriptor) == 0 ? port : 0;
-}
 
 /** @brief Ensure one production child is reaped on every assertion path. */
 class cp_child_cleanup final {
@@ -285,6 +260,52 @@ TEST(cp_termination_signal, foreign_thread_destruction_fails_stop)
 		"owner destroyed outside its creating thread");
 }
 
+/** @brief A refused CP directory leaves the store absent and sends no DP Health or Bootstrap call. */
+TEST(cp_termination_signal, rejected_listener_precedes_store_and_dp_access)
+{
+	kinetum::test::fake_dp_server dataplane;
+	dataplane.start();
+	cp_signal_test_directory directory;
+	ASSERT_FALSE(directory.root().empty());
+	const auto logs = directory.root() / "logs";
+	ASSERT_TRUE(fs::create_directory(logs));
+	ASSERT_EQ(::chmod(logs.c_str(), 0700), 0);
+	kinetum::test::control_socket_fixture cp_socket;
+	ASSERT_EQ(::chmod(cp_socket.path().parent_path().c_str(), 0750), 0);
+	const auto store = directory.root() / "store";
+	const auto log = logs / "kinetum_cp.log";
+	ASSERT_TRUE(kinetum::common::publish_new_string_file(log, {}).is_ok());
+	const std::vector<std::string> arguments{KINETUM_PRODUCTION_CP_PATH,
+						 "--listen-addr",
+						 cp_socket.endpoint(),
+						 "--dp-addr",
+						 dataplane.transport.endpoint(),
+						 "--config-store-dir",
+						 store.string(),
+						 "--log-dir",
+						 logs.string()};
+	auto spawned = kinetum::photon::spawn_process_argv("cp-access-test", arguments);
+	ASSERT_TRUE(spawned.is_ok()) << spawned.error().message();
+	auto child = std::move(*spawned);
+	cp_child_cleanup cleanup(&child);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (child.is_running() && std::chrono::steady_clock::now() < deadline) {
+		auto alive = kinetum::photon::check_process(child);
+		ASSERT_TRUE(alive.is_ok()) << alive.error().message();
+		if (!*alive)
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	ASSERT_FALSE(child.is_running());
+	EXPECT_EQ(child.exit_code, 1);
+	const auto diagnostic = kinetum::test_support::read_log_file(log);
+	EXPECT_NE(diagnostic.find("cp.socket.failed"), std::string::npos) << diagnostic;
+	EXPECT_FALSE(fs::exists(store));
+	EXPECT_FALSE(fs::exists(cp_socket.path()));
+	EXPECT_EQ(dataplane.service.health_calls.load(), 0);
+	EXPECT_EQ(dataplane.service.bootstrap_calls.load(), 0);
+}
+
 /** @brief Prove Photon's production SIGTERM path cleanly retires the CP image. */
 TEST(cp_termination_signal, photon_spawn_and_sigterm_retires_production_cp_cleanly)
 {
@@ -294,28 +315,29 @@ TEST(cp_termination_signal, photon_spawn_and_sigterm_retires_production_cp_clean
 
 	cp_signal_test_directory directory;
 	ASSERT_FALSE(directory.root().empty());
-	const uint16_t cp_port = select_loopback_port();
-	ASSERT_NE(cp_port, 0u);
-	const std::string cp_endpoint = "127.0.0.1:" + std::to_string(cp_port);
-	const std::string dp_endpoint = "127.0.0.1:" + std::to_string(dataplane.port);
+	const auto logs = directory.root() / "logs";
+	ASSERT_TRUE(fs::create_directory(logs));
+	ASSERT_EQ(::chmod(logs.c_str(), 0700), 0);
+	kinetum::test::control_socket_fixture cp_socket;
+	const auto store = directory.root() / "store";
+	ASSERT_TRUE(fs::create_directory(store));
+	ASSERT_EQ(::chmod(store.c_str(), 0700), 0);
+	const auto cp_endpoint = cp_socket.endpoint();
+	const auto dp_endpoint = dataplane.transport.endpoint();
 	const std::vector<std::string> arguments{
-		KINETUM_PRODUCTION_CP_PATH,
-		"--listen-addr",
-		cp_endpoint,
-		"--dp-addr",
-		dp_endpoint,
-		"--config-store-dir",
-		(directory.root() / "store").string(),
-		"--log-dir",
-		(directory.root() / "logs").string(),
+		KINETUM_PRODUCTION_CP_PATH, "--listen-addr", cp_endpoint, "--dp-addr",	 dp_endpoint,
+		"--config-store-dir",	    store.string(),  "--log-dir", logs.string(),
 	};
 	auto child_or = kinetum::photon::spawn_process_argv("cp-signal-test", arguments);
 	ASSERT_TRUE(child_or.is_ok()) << child_or.error().message();
 	auto child = std::move(child_or).value();
 	cp_child_cleanup cleanup(&child);
 
-	auto channel = grpc::CreateChannel(cp_endpoint, grpc::InsecureChannelCredentials());
-	auto control = kinetum::control::v1::ControlService::NewStub(channel);
+	auto channel =
+		kinetum::common::wait_for_control_socket(cp_socket.path(), kinetum::common::control_role::CP,
+							 std::chrono::steady_clock::now() + std::chrono::seconds(10));
+	ASSERT_TRUE(channel.is_ok()) << channel.error().message();
+	auto control = kinetum::control::v1::ControlService::NewStub(*channel);
 	ASSERT_NE(control, nullptr);
 	bool serving = false;
 	const auto readiness_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);

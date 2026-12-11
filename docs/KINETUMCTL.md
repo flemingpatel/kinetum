@@ -120,15 +120,13 @@ These terms recur throughout the CLI and this document.
 
 ### 3. Connection Model
 
-Every `kinetumctl` invocation:
+`kinetumctl` follows these steps for commands that call a service.
 
 1. Parses global options (`--endpoint`, TLS flags, retry flags) until
    it hits the command name.
-2. Opens a gRPC channel via `grpc::CreateChannel(endpoint, creds)`.
-   With no TLS flags, `creds` is `grpc::InsecureChannelCredentials()`.
-   With any TLS flag, `creds` is built by
-   `kinetum::common::make_channel_credentials` in `src/common/tls.cpp`
-   from a `tls_client_config` populated from the kebab-case TLS flags.
+2. Admits the endpoint and its credentials. A local call verifies the role
+   directory, socket and connected peer before handing that descriptor to
+   gRPC. A network CP call uses the admitted mutual-TLS identity.
 3. Constructs a `ControlService::Stub`, or a `DataplaneService::Stub` for DP health.
 4. Executes the command's RPC sequence, including pagination or policy-generation
    reads when required.
@@ -151,18 +149,17 @@ mechanism; it is a point-in-time coherent observation.
 The current runtime starts from exactly one snapshot in a verified bundle.
 Photon supervises the CP/DP pair, CP durably reconciles that snapshot, and DP
 activates it as the fixed bootstrap epoch before Photon publishes pair-wide
-readiness. With `kinetum_cp` reachable on `127.0.0.1:50051`, the current CLI
-inspection sequence is:
+readiness. On the node, use the following commands as root or a member of the configured operator group:
 
 ```sh
 # 1. See the bundle's active bootstrap snapshot and any retained history.
-kinetumctl --endpoint 127.0.0.1:50051 list-snapshots
+kinetumctl list-snapshots
 
 # 2. Read the complete active snapshot.
-kinetumctl --endpoint 127.0.0.1:50051 get-active
+kinetumctl get-active
 
 # 3. Read the mandatory runtime, worker counters, engine, transition, and fault summaries.
-kinetumctl --endpoint 127.0.0.1:50051 stats
+kinetumctl stats
 ```
 
 Later packet-configuration changes use the commands in Sections 8, 11, and 12
@@ -176,50 +173,46 @@ a new verified bundle and supervised pair.
 
 ### 5. Endpoint and TLS
 
-#### `--endpoint <host:port>`
+#### `--endpoint <address>`
 
-Default: `127.0.0.1:50051`. Standard gRPC `host:port` format. IPv6
-addresses must be bracketed (`[::1]:50051`).
+Ordinary commands default to `unix:/run/kinetum/cp/operator.sock`. Connect from
+a local shell or an SSH login using an account admitted by the CP directory.
+The default is root-only. Drop the old explicit plaintext loopback address
+from local scripts. A network address always requires all three TLS paths.
 
-`health --service dp` requires an explicit `--endpoint`; it never guesses a
-DP address from the CP default.
+Direct DP health requires an explicit Unix endpoint and the service owner's
+privileges, including when CP is down:
 
-#### TLS flags
+```sh
+sudo kinetumctl --endpoint unix:/run/kinetum/dp/service.sock health --service dp
+```
 
-Three flags configure the channel's TLS:
+#### Network credentials
 
-| Flag | Field on `tls_client_config` | Purpose |
-|---|---|---|
-| `--tls-ca <ca.pem>` | `ca_pem_path` | Trusted CA certificate(s). |
-| `--tls-cert <cert.pem>` | `cert_pem_path` | Client certificate chain (mTLS). |
-| `--tls-key <key.pem>` | `key_pem_path` | Client private key (mTLS). |
+| Global option | Meaning |
+|---|---|
+| `--endpoint host:port` | CP's DNS name or IP, with bracketed IPv6. The server certificate must match. |
+| `--tls-ca <pem>` | Issuers trusted for CP's identity. |
+| `--tls-cert <pem>` | Operator leaf certificate and any intermediates. |
+| `--tls-key <pem>` | Owner-private key matching that leaf. |
 
-If all three are empty, the channel uses
-`grpc::InsecureChannelCredentials()` (plaintext). If any are set, the
-client reads them from disk and constructs SSL credentials. TLS
-credential construction is fail-closed: unreadable or empty files, a cert
-without a key, or a key without a cert exits before any RPC is sent. Every
-supplied certificate is prevalidated for its validity window and minimum key
-strength; leaf certificates must not be self-signed, while root CA material may
-be. Hostname verification remains part of the gRPC handshake. A
-pinned-CA mTLS deployment normally supplies all three: CA material for
-server trust, plus client certificate and key for client
-authentication.
+Put connection options before the command. Local calls reject TLS arguments.
+Use absolute, symlink-free paths to regular PEM files owned by root or the effective UID.
+Keys must be owner-readable and private. Use an unencrypted key matching the leaf.
+CP and the CLI check every certificate's validity and TLS purpose and reject
+self-signed leaves. Accepted keys are RSA of at least 2,048 bits, EC of at least
+256 bits, Ed25519 or Ed448. During the handshake, the CLI verifies CP's chain
+and DNS name or IP. CP verifies the client's chain against its dedicated operator CA. A client admitted by that issuer has full
+CP administrative access. No client key is sent to Photon or CP.
 
 #### `--help`
 
 `--help` prints the usage text and exits 0 before opening a gRPC
 channel.
 
-#### Plaintext default
-
-No TLS flags means plaintext. This is intended for localhost smoke
-tests and controlled dev harnesses. Production deployments should pass
-TLS material and run CP with matching server-side TLS configuration.
-
 #### Channel reuse
 
-Each invocation creates its own channel; scripts pay setup cost per command.
+Each invocation opens its channel on the first RPC. A transient local transport failure retires that connection. The next attempt verifies the socket and peer again within the command's existing retry budget.
 
 ### 6. Retry and Timeout Behavior
 
@@ -297,16 +290,16 @@ messages are suppressed.
 
 #### gRPC error messages
 
-When a ControlService RPC fails, `format_error_message` composes context and
-hints keyed on the gRPC status code. Statistics emit one sanitized finite
-diagnostic; other commands use the logger's escaped record. The "How to fix" hints are taken
-verbatim from `src/ctl/kinetumctl_main.cpp`:
+When a ControlService RPC fails, `format_error_message` in
+`src/ctl/kinetumctl_main.cpp` adds context for the gRPC status code.
+`stats` writes one bounded, sanitized diagnostic. Other commands use the
+logger's escaped record.
 
 | Status | Diagnostic theme |
 |---|---|
-| `UNAVAILABLE` | "Control plane unavailable". Preserves the bounded server/transport detail and suggests checking service reachability or response-construction failure. |
+| `UNAVAILABLE` | Reports the endpoint and the transport's reason, including a failed TLS handshake. With an empty diagnostic, check the selected socket or network endpoint. |
 | `DEADLINE_EXCEEDED` | "Request timed out". Suggests checking service health, network latency, and service load. |
-| `PERMISSION_DENIED` | "Permission denied". Suggests verifying TLS certs and access permissions. |
+| `PERMISSION_DENIED` | Reports the reason and points to local socket permissions or network credentials for the selected endpoint. |
 | `UNAUTHENTICATED` | "Authentication failed". Suggests providing valid TLS certs. |
 | `NOT_FOUND` | "Not found". Suggests checking the resource ID and using `list-snapshots`. |
 | `INVALID_ARGUMENT` | "Invalid argument". Echoes the server's `error_message` and points at `--help`. |
@@ -1370,7 +1363,7 @@ service uptime, and complete logging observations:
 
 ```sh
 kinetumctl health [--service cp] [--format text|json]
-kinetumctl --endpoint 127.0.0.1:50052 health --service dp --format json
+sudo kinetumctl --endpoint unix:/run/kinetum/dp/service.sock health --service dp --format json
 ```
 
 ```text

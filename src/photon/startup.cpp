@@ -41,6 +41,10 @@ static_assert(std::is_nothrow_move_constructible_v<supervised_children>,
 static_assert(std::is_nothrow_move_assignable_v<supervised_children>,
 	      "pair replacement requires non-throwing child-authority transfer");
 
+// =============================================================================
+// Child arguments and exit policy
+// =============================================================================
+
 /**
  * @brief Build DP argv after the complete startup spec has been admitted.
  *
@@ -69,7 +73,7 @@ std::vector<std::string> make_cp_argv(const supervised_startup_spec &spec)
 	std::vector<std::string> result{
 		spec.cp_executable,
 		"--listen-addr",
-		spec.cp_listen,
+		spec.cp_listeners.local,
 		"--dp-addr",
 		spec.dp_endpoint,
 		"--config-store-dir",
@@ -79,6 +83,11 @@ std::vector<std::string> make_cp_argv(const supervised_startup_spec &spec)
 		"--bootstrap-plan-content-hash",
 		spec.plan_content_hash,
 	};
+	if (const auto &remote = spec.cp_listeners.network) {
+		result.insert(result.end(),
+			      {"--listen-addr", remote->address, "--tls-cert", remote->identity.cert_pem_path,
+			       "--tls-key", remote->identity.key_pem_path, "--tls-ca", remote->identity.ca_pem_path});
+	}
 	const auto logging = kinetum::common::log_arguments(spec.logging);
 	result.insert(result.end(), logging.begin(), logging.end());
 	return result;
@@ -143,6 +152,10 @@ kinetum::common::status_or<bool> classify_pair_restart(restart_policy policy, bo
 	std::terminate();
 }
 
+// =============================================================================
+// Startup rollback and child liveness
+// =============================================================================
+
 /**
  * @brief Own incomplete children and guarantee dependency-ordered rollback.
  *
@@ -178,7 +191,7 @@ class startup_transaction {
 			return;
 		}
 		try {
-			if (!cleanup().is_ok()) {
+			if (!cleanup_().is_ok()) {
 				fail_stop_unreaped_child_authority();
 			}
 		} catch (...) {
@@ -241,7 +254,7 @@ class startup_transaction {
 	 */
 	[[nodiscard]] status rollback(status failure)
 	{
-		const auto cleanup_status = cleanup();
+		const auto cleanup_status = cleanup_();
 		if (cleanup_status.is_ok()) {
 			armed_ = false;
 		} else {
@@ -284,7 +297,7 @@ class startup_transaction {
 	 * @return OK after complete cleanup, or INTERNAL_ERROR whose details contain
 	 *         every failed child termination.
 	 */
-	[[nodiscard]] status cleanup()
+	[[nodiscard]] status cleanup_()
 	{
 		std::string errors;
 		auto terminate_one = [&](std::optional<child_proc> &child) {
@@ -358,6 +371,10 @@ readiness_progress_check make_progress_check(startup_transaction &transaction, s
 
 }  // namespace
 
+// =============================================================================
+// Process control and ordered startup
+// =============================================================================
+
 kinetum::common::status_or<child_proc>
 posix_startup_process_controller::spawn_argv(const std::string &name, const std::vector<std::string> &argv)
 {
@@ -381,8 +398,13 @@ status validate_supervised_startup_spec(const supervised_startup_spec &spec)
 		return logging_status;
 	}
 	const std::array<std::string_view, 7> textual_inputs{
-		spec.dp_executable,    spec.cp_executable,	     spec.bundle_root, spec.dp_endpoint, spec.cp_listen,
-		spec.config_store_dir, spec.bootstrap_snapshot_path,
+		spec.dp_executable,
+		spec.cp_executable,
+		spec.bundle_root,
+		spec.dp_endpoint,
+		spec.cp_listeners.local,
+		spec.config_store_dir,
+		spec.bootstrap_snapshot_path,
 	};
 	if (std::ranges::any_of(textual_inputs,
 				[](std::string_view value) { return value.find('\0') != std::string_view::npos; })) {
@@ -409,8 +431,12 @@ status validate_supervised_startup_spec(const supervised_startup_spec &spec)
 	    fs::path(spec.bootstrap_snapshot_path) != fs::path(spec.bootstrap_snapshot_path).lexically_normal()) {
 		return status::invalid_argument("startup bundle and artifact paths must be lexically normalized");
 	}
-	if (spec.dp_endpoint.empty() || spec.cp_listen.empty() || spec.config_store_dir.empty()) {
+	if (spec.dp_endpoint.empty() || spec.cp_listeners.local.empty() || spec.config_store_dir.empty()) {
 		return status::invalid_argument("startup endpoints and config-store path must be nonempty");
+	}
+	auto access = kinetum::common::validate_control_listeners(spec.cp_listeners, spec.dp_endpoint);
+	if (!access.is_ok()) {
+		return access;
 	}
 	const fs::path config_store_dir(spec.config_store_dir);
 	if (!config_store_dir.is_absolute() || config_store_dir != config_store_dir.lexically_normal()) {
@@ -455,7 +481,7 @@ start_supervised_children(const supervised_startup_spec &spec, dp_health_observe
 	transaction.set_dp(std::move(dp_or).value());
 
 	const auto control_status = wait_for_exact_readiness(
-		observer, readiness_gate::CONTROL, spec.control_wait, clock,
+		observer, transaction.dp().pid, readiness_gate::CONTROL, spec.control_wait, clock,
 		make_progress_check(transaction, processes, false, "CONTROL_READY", shutdown_requested));
 	if (!control_status.is_ok()) {
 		return transaction.rollback(control_status.error());
@@ -467,9 +493,9 @@ start_supervised_children(const supervised_startup_spec &spec, dp_health_observe
 	}
 	transaction.set_cp(std::move(cp_or).value());
 
-	const auto packet_status = wait_for_exact_readiness(observer, readiness_gate::PACKET, spec.packet_wait, clock,
-							    make_progress_check(transaction, processes, true,
-										"PACKET_READY", shutdown_requested));
+	const auto packet_status = wait_for_exact_readiness(
+		observer, transaction.dp().pid, readiness_gate::PACKET, spec.packet_wait, clock,
+		make_progress_check(transaction, processes, true, "PACKET_READY", shutdown_requested));
 	if (!packet_status.is_ok()) {
 		return transaction.rollback(packet_status.error());
 	}
@@ -481,6 +507,10 @@ start_supervised_children(const supervised_startup_spec &spec, dp_health_observe
 
 	return transaction.commit();
 }
+
+// =============================================================================
+// Pair shutdown and replacement
+// =============================================================================
 
 namespace
 {

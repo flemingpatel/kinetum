@@ -38,6 +38,8 @@
 #error "Kinetum file I/O requires O_DIRECTORY"
 #endif
 
+#include "src/common/unique_fd.hpp"
+
 namespace kinetum::common
 {
 namespace
@@ -132,60 +134,6 @@ status errno_status(int error, std::string message, std::string detail)
 	return status(code_from_errno(error), std::move(message), std::move(detail) + ": " + std::strerror(error));
 }
 
-/** @brief Unique local descriptor owner used by one operation. */
-class unique_fd {
-    public:
-	/**
-	 * @brief Adopt one descriptor, or remain empty for a negative value.
-	 * @param descriptor Descriptor ownership, or a negative empty value.
-	 */
-	explicit unique_fd(int descriptor = -1) noexcept
-		: descriptor_(descriptor)
-	{
-	}
-
-	/** @brief Close an owned descriptor without allowing ownership to escape. */
-	~unique_fd()
-	{
-		if (descriptor_ >= 0) {
-			(void)::close(descriptor_);
-		}
-	}
-
-	/** @brief Disable descriptor aliasing. */
-	unique_fd(const unique_fd &) = delete;
-
-	/** @brief Disable descriptor aliasing by assignment. */
-	unique_fd &operator=(const unique_fd &) = delete;
-
-	/**
-	 * @brief Transfer one descriptor without closing it.
-	 * @param other Descriptor owner made empty by the transfer.
-	 */
-	unique_fd(unique_fd &&other) noexcept
-		: descriptor_(std::exchange(other.descriptor_, -1))
-	{
-	}
-
-	/** @brief Descriptor ownership is fixed after construction. */
-	unique_fd &operator=(unique_fd &&) = delete;
-
-	/** @return Borrowed descriptor, or -1 when empty. */
-	[[nodiscard]] int get() const noexcept
-	{
-		return descriptor_;
-	}
-
-	/** @return Owned descriptor while making this object empty. */
-	[[nodiscard]] int release() noexcept
-	{
-		return std::exchange(descriptor_, -1);
-	}
-
-    private:
-	int descriptor_{-1};  ///< Unique descriptor.
-};
-
 /**
  * @brief Synchronize one open descriptor, retrying interruption.
  * @param descriptor Borrowed open descriptor.
@@ -221,6 +169,10 @@ void fsync_published_directory_or_terminate(int directory_descriptor) noexcept
 		}
 	}
 }
+
+// =============================================================================
+// Temporary-file ownership and durable publication
+// =============================================================================
 
 /**
  * @brief Own one unpublished temporary descriptor and directory entry.
@@ -559,6 +511,10 @@ status publish_string_file(const std::filesystem::path &path, std::string_view d
 }
 
 }  // namespace
+
+// =============================================================================
+// Bounded reads and atomic writes
+// =============================================================================
 
 status_or<std::string> read_file_to_string(const std::string &path, std::size_t max_size)
 {

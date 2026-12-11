@@ -218,12 +218,13 @@ if (application.value() != kinetum::common::status_code::OK) {
 generated wire method. Other clients must enforce the same code/error-class,
 unknown-field, success-diagnostic, and operation-field rules in their language.
 
-When wire status is non-OK, the response body may not be populated at all.
-Every non-null ControlService handler clears its response first. A wire-OK
-application failure therefore carries status only; success fields are absent or
-default and are not observations. Clients must also reject unknown fields,
-undeclared enum values, noncanonical status, and success diagnostics before
-interpreting operation-specific payload.
+When wire status is non-OK, clients must ignore the response body. Before
+publication, all nine CP handlers return transport `UNAVAILABLE` without
+writing a response. After admission, handlers clear the response before
+populating it. On a wire-OK CP application failure, success fields must be
+absent or default. Only the status carries an outcome. Clients must also
+reject unknown fields, undeclared enum values, noncanonical status, and
+success diagnostics before interpreting operation-specific payload.
 
 CP and DP treat allocation or representation-size failure while constructing a
 final response as transport `UNAVAILABLE`; any partially built response body is
@@ -272,7 +273,7 @@ See [Logging](LOGGING.md) for file, rotation, and loss semantics.
 
 `ControlService` (declared in `control.proto`) is implemented by the CP
 process (`src/cp/cp_grpc.cpp`). It listens on the address configured
-by Photon's `--cp-listen` flag (default `127.0.0.1:50051`).
+by Photon's `--cp-listen` flag (local default `unix:/run/kinetum/cp/operator.sock`). A network address adds a mutual-TLS listener to the same service.
 
 The nine RPCs group into five purposes:
 
@@ -475,12 +476,15 @@ See [Logging](LOGGING.md#6-failure-and-health) for the complete field meanings.
 > **Internal CP-to-DP backchannel.** `src/dp/dataplane_control_service.cpp`
 > implements `DataplaneService`, registered only after complete runtime
 > materialization. Mutation remains internal to CP. Operators use `ControlService`;
-> the read-only `Health` RPC is also exposed by `kinetumctl health --service dp`
-> at an explicitly supplied DP endpoint.
+> the read-only `Health` RPC is also exposed by
+> `kinetumctl --endpoint <dp-socket> health --service dp`.
 
 `DataplaneService` listens on the address configured by Photon's
-`--dp-endpoint` flag (default `127.0.0.1:50052`). Its 11 RPCs group into
-transition lifecycle, telemetry, process lifecycle, and diagnostics.
+`--dp-endpoint` flag (default `unix:/run/kinetum/dp/service.sock`). Its 11
+RPCs cover configuration transitions, telemetry, process lifecycle and
+diagnostics. Until DP verifies its socket and publishes the service, a valid
+`Health` request reports `STATE_STARTING` and every other RPC returns transport
+`UNAVAILABLE`. The per-method results below apply after publication.
 
 #### 5.1 Exact configuration-transition lifecycle
 
@@ -681,19 +685,15 @@ lifecycle state:
 | `STATE_STOPPED`       | Shutdown is complete.                                         |
 | `STATE_ERROR`         | Fatal/error posture, including inability to report valid packet-runtime health. |
 
-`STATE_CONTROL_READY` is not packet readiness. Supervisors and packet-test
-entry points must wait for `STATE_PACKET_READY` before admitting traffic.
-The current service emits `STATE_CONTROL_READY`, `STATE_PACKET_READY`, or
-`STATE_ERROR`. The other declared lifecycle states do not become synthetic
-observations while coordinated drain and RPC-driven shutdown are unavailable.
-
-The one merged service implements `Health` from the runtime's immutable
-single-writer status publication. It reports application success with exact
-`STATE_CONTROL_READY` before bootstrap or `STATE_PACKET_READY` after the
-complete fixed-epoch commit. If a coherent read is temporarily unavailable, it
-reports `STATE_ERROR` plus application `UNAVAILABLE`; it never repairs a
-partial observation from mutable worker or store state.
-Coherent invalid contents instead report `STATE_ERROR` plus `DATA_LOSS`.
+Before service publication, a valid `Health` request returns `STATE_STARTING`
+with zero generation, epoch and worker counts. After publication, the runtime's
+immutable status is the sole source of readiness. The handler never reads
+mutable worker or store state to complete an observation. Supervisors and
+packet tests wait for `STATE_PACKET_READY` before admitting traffic. If a
+coherent read is temporarily unavailable, `Health` reports `STATE_ERROR`
+with application `UNAVAILABLE`.
+Invalid published contents give `STATE_ERROR` with `DATA_LOSS`. Drain and
+shutdown states have no producer in the current service.
 
 `HealthResponse` contains state, application status, `active_epoch`,
 active/expected workers, product version, `runtime_generation`, and required
@@ -1436,35 +1436,19 @@ The behavioral mechanism and runtime ownership boundary are in
 
 ### 10. Authentication and TLS
 
-CP, DP, and kinetumctl configure **transport-level** authentication through gRPC,
-outside the protobuf contract.
+Control transport access applies before application RPC admission.
 
-CP supports three inbound server configurations via `cp_main.cpp` flags:
+| Client and service | Access |
+|---|---|
+| Local operator to CP | Protected Unix socket. A delegated CP group may use the same API as root. |
+| Remote operator to CP | Optional network listener with a verified client certificate and a CP certificate valid for the requested DNS name or IP. |
+| CP, Photon or a privileged health client to DP | Private Unix socket. Photon additionally verifies its own DP child PID. |
 
-| Configuration       | Flags                                                                                   |
-| ------------------- | --------------------------------------------------------------------------------------- |
-| Plaintext           | Omit all TLS flags. This is the fixed Photon-supervised child shape.                    |
-| Server TLS          | `--tls-cert`, `--tls-key`. Optional `--tls-ca` for client-CA pinning.                   |
-| mTLS                | `--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-require-client-auth`.                     |
-
-If TLS flags are provided, credential construction is fail-closed:
-missing, partial, or unreadable TLS material aborts process startup
-before the service binds its port.
-
-CP's connection to DP also supports TLS via `--client-tls-ca`,
-`--client-tls-cert`, `--client-tls-key`; DP must be launched with
-matching server-side TLS flags. See
-[`CONTROL_PLANE_AND_GUARDRAILS_AND_ROLLBACK.md`](CONTROL_PLANE_AND_GUARDRAILS_AND_ROLLBACK.md)
-for production deployment guidance and Photon's role in launching CP
-and DP. Photon itself exposes no child TLS passthrough; the TLS flags apply to
-direct process orchestration under another process owner.
-
-`kinetumctl` exposes mirrored client-side flags
-(`--tls-ca`, `--tls-cert`, `--tls-key`) for connecting to a
-TLS-enabled CP. See [`KINETUMCTL.md`](KINETUMCTL.md).
-
-There is no auth token, API key, or session concept in the proto. All
-authentication is at the TLS / mTLS layer.
+CP binds its requested addresses before store open and DP bootstrap. Its
+handlers return transport `UNAVAILABLE` until the service state is published.
+RPC messages carry no operator authorization fields. For the server and client
+credential arguments see [Photon](PHOTON.md#7-process-layout-command-construction-and-ipc)
+and [kinetumctl](KINETUMCTL.md#5-endpoint-and-tls).
 
 ### 11. Source-Tree Client Generation
 
@@ -1473,20 +1457,28 @@ packages do not install the proto tree or generated client libraries. A source
 consumer may generate a `ControlService` client for any language with a gRPC
 implementation. The in-tree reference client is C++ via `grpcpp`.
 
-#### 11.1 C++ client (source-tree plaintext loopback example)
+#### 11.1 C++ client (source-tree local socket example)
 
 ```cpp
 #include <chrono>
 #include <grpcpp/grpcpp.h>
 #include "gen/kinetum/control/v1/control.grpc.pb.h"
 #include "src/common/control_response_contract.hpp"
+#include "src/common/control_socket.hpp"
 #include "src/common/transition_idempotency_key.hpp"
 
 int main()
 {
-	auto channel = grpc::CreateChannel("127.0.0.1:50051",
-					   grpc::InsecureChannelCredentials());
-	auto stub = kinetum::control::v1::ControlService::NewStub(channel);
+	auto target = kinetum::common::select_control_target(kinetum::common::CP_SOCKET_ENDPOINT,
+						      kinetum::common::control_role::CP, {});
+	if (!target.is_ok()) {
+		return 1;
+	}
+	auto channel = kinetum::common::connect_control_target(*target, kinetum::common::control_role::CP);
+	if (!channel.is_ok()) {
+		return 1;
+	}
+	auto stub = kinetum::control::v1::ControlService::NewStub(*channel);
 
 	kinetum::control::v1::SetConfigSnapshotRequest req;
 	req.mutable_snapshot()->set_snapshot_id("my_snapshot");
@@ -1581,7 +1573,7 @@ second operator endpoint.
 | CAS revision tracking                                              | CP                             |
 | Guardrails policy storage and runner thread                        | CP (see [`CONTROL_PLANE_AND_GUARDRAILS_AND_ROLLBACK.md`](CONTROL_PLANE_AND_GUARDRAILS_AND_ROLLBACK.md)) |
 | Module config opaque routing                                       | Fixed bootstrap and live Prepare pass each verified `config_blob` through exact PREPARE, owner ACTIVATE, packet-view publication, and certified retirement |
-| TLS / mTLS configuration                                           | Binaries (CP, DP, kinetumctl) - proto does not define auth |
+| TLS / mTLS configuration                                           | CP network listener and client credentials |
 | Runtime readiness observation                                      | One immutable `runtime_status_publication`; Bootstrap makes all three epoch fields E, live activation publishes active/last-activated N with minimum-retained E, exact reclamation makes all three N, and DP Health plus `RuntimeTelemetry` are read-only wire projections |
 | Owner-completed engine, stage, registered-module, histogram, mismatch, and health collection | DP three-bank/latest-value publication plus one generation-scoped cold aggregator |
 | Region, boundary, stream, storage-domain, steering, module context, and port operator rows | DP final snapshot source over compiled identities, coherent endpoint publications, and typed cold provider callbacks |

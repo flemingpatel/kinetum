@@ -45,7 +45,7 @@ namespace
 {
 
 // =============================================================================
-// Constants
+// Supervision defaults and control signals
 // =============================================================================
 
 /** @brief Interval between child-process liveness observations. */
@@ -107,7 +107,7 @@ kinetum::common::status_or<int> poll_control_signal(const sigset_t &signals, std
 }
 
 // =============================================================================
-// Usage
+// Supervisor command line and process lifecycle
 // =============================================================================
 
 /** @brief Print the complete finite invocation and logging option surface. */
@@ -120,8 +120,13 @@ void usage()
 		  << "\n"
 		  << "Options:\n"
 		  << "  --bundle <dir>          Path to verified runtime bundle (required)\n"
-		  << "  --cp-listen <addr>      CP gRPC listen address (default: 127.0.0.1:50051)\n"
-		  << "  --dp-endpoint <addr>    DP gRPC endpoint (default: 127.0.0.1:50052)\n"
+		  << "  --cp-listen <address>   CP Unix socket override or additional numeric mTLS listener\n"
+		  << "                         Local default: " << kinetum::common::CP_SOCKET_ENDPOINT << "\n"
+		  << "  --tls-cert <path>       CP certificate chain for network access\n"
+		  << "  --tls-key <path>        Matching CP private key\n"
+		  << "  --tls-ca <path>         Dedicated issuer of operator certificates\n"
+		  << "  --dp-endpoint <unix:/path>  DP socket (default: " << kinetum::common::DP_SOCKET_ENDPOINT
+		  << ")\n"
 		  << "  --config-store-dir <dir>  Absolute config-store directory (default: /var/lib/kinetum/config)\n"
 		  << "  --restart-on-failure    Restart processes if they exit with non-zero code\n"
 		  << "  -h, --help              Show this help message\n"
@@ -151,8 +156,7 @@ int main(int argc, char **argv)
 		// Parse command line arguments
 		std::string bundle_path;
 		std::string store_dir(DEFAULT_CONFIG_STORE_DIR);
-		std::string cp_listen = "127.0.0.1:50051";
-		std::string dp_endpoint = "127.0.0.1:50052";
+		kinetum::common::control_access_arguments access;
 		bool restart_on_failure = false;
 
 		for (int i = 1; i < argc; i++) {
@@ -164,15 +168,19 @@ int main(int argc, char **argv)
 			if (log_option.value()) {
 				continue;
 			}
+			auto consumed = access.consume(i, argc, argv, "--cp-listen", "--dp-endpoint");
+			if (!consumed.is_ok()) {
+				std::cerr << consumed.error().message() << '\n';
+				return 2;
+			}
+			if (*consumed) {
+				continue;
+			}
 			std::string a = argv[i];
 			if ((a == "--bundle") && i + 1 < argc) {
 				bundle_path = argv[++i];
 			} else if ((a == "--config-store-dir") && i + 1 < argc) {
 				store_dir = argv[++i];
-			} else if ((a == "--cp-listen") && i + 1 < argc) {
-				cp_listen = argv[++i];
-			} else if ((a == "--dp-endpoint") && i + 1 < argc) {
-				dp_endpoint = argv[++i];
 			} else if (a == "--restart-on-failure") {
 				restart_on_failure = true;
 			} else if (a == "-h" || a == "--help") {
@@ -190,6 +198,12 @@ int main(int argc, char **argv)
 			usage();
 			return 2;
 		}
+		auto listeners = access.listeners();
+		if (!listeners.is_ok()) {
+			std::cerr << listeners.error().message() << '\n';
+			return 2;
+		}
+		const auto dp_endpoint = access.dp_endpoint();
 		const auto logging_status = kinetum::common::validate_log_options(logging_options);
 		if (!logging_status.is_ok()) {
 			std::cerr << logging_status.message() << '\n';
@@ -248,7 +262,7 @@ int main(int argc, char **argv)
 		int received_signal = 0;
 		bool signal_failed = false;
 		bool child_reopen_requested = false;
-		/** Consume at most one pending record per declared signal before returning to control work. */
+		// Bound each poll to three records so pending signals cannot starve control work.
 		auto observe_signals = [&](std::chrono::milliseconds timeout) {
 			for (int count = 0; count < 3; ++count) {
 				auto observed = poll_control_signal(signals, count == 0 ? timeout :
@@ -271,15 +285,10 @@ int main(int argc, char **argv)
 			}
 			return received_signal != 0 || signal_failed;
 		};
-		/** Startup and replacement poll the same main-thread signal authority. */
+		// Startup and replacement poll the same main-thread signal authority.
 		auto shutdown_requested = [&] { return observe_signals(std::chrono::milliseconds(0)); };
 
-		// =========================================================================
-		// Runtime-Bundle Validation (Production Enforcement)
-		// =========================================================================
-
-		// Manifest/path integrity and plan/snapshot identity are unconditional
-		// startup correctness authorities.
+		// Verify the bundle's manifest, plan and bootstrap snapshot before either child receives it.
 		auto verified_bundle_or = kinetum::pack::verify_runtime_bundle(bundle_path);
 		if (!verified_bundle_or.is_ok()) {
 			KINETUM_LOG_ERROR("photon", "photon.bundle.rejected",
@@ -306,7 +315,7 @@ int main(int argc, char **argv)
 		startup_spec.cp_executable = cp_executable;
 		startup_spec.bundle_root = verified_bundle.bundle_root;
 		startup_spec.dp_endpoint = dp_endpoint;
-		startup_spec.cp_listen = cp_listen;
+		startup_spec.cp_listeners = std::move(*listeners);
 		startup_spec.config_store_dir = store_dir;
 		startup_spec.bootstrap_snapshot_path = verified_bundle.bootstrap_snapshot_path;
 		startup_spec.plan_content_hash = plan.content_hash();
@@ -333,9 +342,11 @@ int main(int argc, char **argv)
 				 startup_spec.dp_executable, startup_spec.bundle_root, dp_endpoint);
 		KINETUM_LOG_INFO(
 			"photon", "photon.cp.startup",
-			"planned CP inputs: image={} endpoint={} dp_endpoint={} config_store={} bootstrap_snapshot={} plan_hash={}",
-			startup_spec.cp_executable, cp_listen, dp_endpoint, store_dir,
-			startup_spec.bootstrap_snapshot_path, startup_spec.plan_content_hash);
+			"planned CP inputs: image={} local={}{}{} dp_endpoint={} config_store={} bootstrap_snapshot={} plan_hash={}",
+			startup_spec.cp_executable, startup_spec.cp_listeners.local,
+			startup_spec.cp_listeners.network ? " network=" : "",
+			startup_spec.cp_listeners.network ? startup_spec.cp_listeners.network->address : "",
+			dp_endpoint, store_dir, startup_spec.bootstrap_snapshot_path, startup_spec.plan_content_hash);
 
 		kinetum::photon::grpc_dp_health_observer health_observer(dp_endpoint);
 		kinetum::photon::posix_startup_process_controller process_controller;

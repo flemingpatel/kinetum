@@ -5,20 +5,7 @@ Configuration records are immutable. Result records remain mutable only while
 their owning scenario assembles one terminal observation. Unobserved result
 measurements remain None; an observed zero is retained as a numeric value.
 
-Design:
--------
-- DeploymentMode: Which pipeline to test
-- TestType: What kind of test to run (standard, epoch, full)
-- BackendType: Physical validation-infrastructure profile (dpdk_tap, dpdk_pci)
-- StreamTopologyProfile: Binding topology variant selected before planning
-- TrafficDriverType: Owner of packet generation/capture timing
-
-The separation allows orthogonal combinations:
-  - passthrough + standard  (baseline validation)
-  - passthrough + epoch     (not meaningful - no modules to reconfigure)
-  - fan_in_edge_gateway + standard (full pipeline validation)
-  - fan_in_edge_gateway + epoch    (boundary-ordering validation)
-  - fan_in_edge_gateway + dpdk_pci + dry_run (physical plan validation)
+DEPLOYMENT_SPECS defines the supported deployments, backends and tests.
 """
 
 from __future__ import annotations
@@ -26,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+import os
 from pathlib import Path
 import posixpath
 from typing import Dict, List, Optional, Tuple
@@ -47,9 +35,9 @@ class CONSTANTS:
     # Photon owns two child termination graces and its final logging drain.
     PROCESS_SHUTDOWN_TIMEOUT_S: int = 30
 
-    # gRPC endpoints
-    DP_ENDPOINT: str = "127.0.0.1:50052"
-    CP_ENDPOINT: str = "127.0.0.1:50051"
+    # Local control sockets for the kit's Photon pair.
+    DP_ENDPOINT: str = "unix:/run/kinetum_validation/dp/service.sock"
+    CP_ENDPOINT: str = "unix:/run/kinetum_validation/cp/operator.sock"
 
     # Test thresholds
     MAX_ACCEPTABLE_LOSS_PCT: float = 1.0
@@ -636,6 +624,27 @@ class PacketConfig:
         return (self.packet_size,)
 
 
+def local_control_path(endpoint: str) -> Path:
+    """Return a canonical pathname fitting Linux sun_path, or raise ValueError for an invalid endpoint."""
+    if not endpoint.startswith("unix:/"):
+        raise ValueError("control endpoint requires unix:/absolute/path")
+    path = endpoint.removeprefix("unix:")
+    encoded = os.fsencode(path)
+    components = encoded.split(b"/")[1:]
+    if (len(encoded) >= 108 or len(components) < 2 or any(part in (b"", b".", b"..") for part in components)
+            or any(byte < 0x20 or byte == 0x7f or byte in b"%?#" for byte in encoded)):
+        raise ValueError("invalid local control socket pathname")
+    return Path(path)
+
+
+def control_socket_directories(cp: str, dp: str) -> tuple[Path, Path]:
+    """Return the distinct role directories required by CP and DP."""
+    cp_dir, dp_dir = local_control_path(cp).parent, local_control_path(dp).parent
+    if cp_dir == dp_dir:
+        raise ValueError("CP and DP sockets require distinct role directories")
+    return cp_dir, dp_dir
+
+
 @dataclass(frozen=True)
 class ProcessConfig:
     """
@@ -648,9 +657,9 @@ class ProcessConfig:
     validation_root : Path
         Private kit root containing native helpers, examples and fixtures outside the runtime.
     dp_endpoint : str
-        Data plane gRPC endpoint.
+        Private DP Unix socket endpoint.
     cp_endpoint : str
-        Control plane gRPC endpoint.
+        Local CP operator socket endpoint.
     """
     runtime_root: Path
     validation_root: Path

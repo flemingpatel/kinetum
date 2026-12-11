@@ -6,6 +6,7 @@ import os
 import pty
 import select
 import signal
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from kinetum_validation.config.types import ProcessConfig
-from kinetum_validation.process.supervisor import AsyncProcessSupervisor
+from kinetum_validation.process.supervisor import AsyncProcessSupervisor, _private_directory
 from kinetum_validation.process.kinetumctl import parse_health_ready
 from tests.process_signal_fixtures import fixture_command
 
@@ -122,6 +123,34 @@ class TestTypedReadinessPoll(unittest.IsolatedAsyncioTestCase):
         dp.is_ready.assert_not_awaited()
 
 
+class TestControlDirectory(unittest.TestCase):
+    """Use the same Linux directory admission as a live kit launch."""
+
+    def test_role_directory_is_private_and_existing_entries_keep_their_modes(self):
+        """Create the exact private role, then refuse a changed mode and an indirect entry."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            root.chmod(0o700)
+            parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                directory = _private_directory(parent, "cp", exist_ok=True)
+                try:
+                    self.assertEqual(stat.S_IMODE(os.fstat(directory).st_mode), 0o700)
+                finally:
+                    os.close(directory)
+                with self.assertRaises(FileExistsError):
+                    _private_directory(parent, "cp")
+                (root / "cp").chmod(0o750)
+                with self.assertRaisesRegex(RuntimeError, "owner or mode"):
+                    _private_directory(parent, "cp", exist_ok=True)
+                self.assertEqual(stat.S_IMODE((root / "cp").stat().st_mode), 0o750)
+                (root / "dp").symlink_to(root / "cp", target_is_directory=True)
+                with self.assertRaises(OSError):
+                    _private_directory(parent, "dp", exist_ok=True)
+            finally:
+                os.close(parent)
+
+
 class TestRuntimeLogging(unittest.IsolatedAsyncioTestCase):
     """The selected diagnostic mode reaches the actual Photon launch command."""
 
@@ -130,23 +159,28 @@ class TestRuntimeLogging(unittest.IsolatedAsyncioTestCase):
         for debug_logging, expected_level in ((False, "info"), (True, "debug")):
             with self.subTest(debug_logging=debug_logging), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
-                runtime = root / "runtime"
-                (runtime / "bin").mkdir(parents=True)
+                root.chmod(0o700)
+                runtime, bundle, output = root / "runtime", root / "bundle", root / "output"
+                cp_dir, dp_dir = root / "cp", root / "dp"
+                for directory in (runtime, runtime / "bin", bundle, output, cp_dir, dp_dir):
+                    directory.mkdir(mode=0o700)
+                    directory.chmod(0o700)
                 photon = runtime / "bin" / "kinetum_photon"
                 photon.write_text("fixture", encoding="ascii")
                 photon.chmod(0o700)
-                bundle = root / "bundle"
-                bundle.mkdir()
-                output = root / "output"
-                output.mkdir()
+                config = ProcessConfig(runtime_root=runtime, validation_root=root / "kit",
+                                       cp_endpoint=f"unix:{cp_dir}/operator.sock",
+                                       dp_endpoint=f"unix:{dp_dir}/service.sock")
                 supervisor = AsyncProcessSupervisor(
-                    ProcessConfig(runtime_root=runtime, validation_root=root / "kit"), output,
+                    config, output,
                 )
                 with mock.patch.object(supervisor, "_start_process", new_callable=mock.AsyncMock) as start:
                     await supervisor.start_runtime(bundle, debug_logging=debug_logging)
+                for directory in (output / "cp_store", output / "logs"):
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
                 start.assert_awaited_once_with("kinetum_photon", [
                     str(photon), "--bundle", str(bundle),
-                    "--cp-listen", "127.0.0.1:50051", "--dp-endpoint", "127.0.0.1:50052",
+                    "--cp-listen", config.cp_endpoint, "--dp-endpoint", config.dp_endpoint,
                     "--config-store-dir", str(output / "cp_store"),
                     "--log-dir", str(output / "logs"), "--log-level", expected_level, "--log-console",
                 ])

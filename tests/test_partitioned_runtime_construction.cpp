@@ -836,6 +836,7 @@ TEST(packet_runtime_construction, active_instance_scheduler_retains_emits_drains
 	EXPECT_EQ(premature.error().code(), status_code::UNAVAILABLE);
 
 	dataplane_control_service service(owner->runtime());
+	service.publish();
 	for (uint64_t target_epoch = 2u; target_epoch <= 3u; ++target_epoch) {
 		kinetum::dataplane::v1::PrepareConfigSnapshotRequest prepare;
 		prepare.mutable_snapshot()->CopyFrom(owner->bootstrap_request().snapshot());
@@ -1355,6 +1356,7 @@ TEST(packet_runtime_construction, multi_region_e2e_epoch_transition)
 	ASSERT_EQ(initial_progress.boundary_count, 2u);
 	ASSERT_NO_FATAL_FAILURE(expect_fanout_forwarding(*owner, owner->bootstrap_request().active_epoch()));
 	dataplane_control_service service(owner->runtime());
+	service.publish();
 
 	for (uint64_t target_epoch = 2u; target_epoch <= 3u; ++target_epoch) {
 		kinetum::dataplane::v1::PrepareConfigSnapshotRequest prepare;
