@@ -26,12 +26,16 @@ reducing the infrastructure each application must implement.
 
 ## Status
 
-Kinetum builds with GCC and Clang on Ubuntu 24.04. Native tests run on
-x86-64 and AArch64.
+Kinetum builds with GCC and Clang on Ubuntu 24.04.
 
 - The production runtime ships the DPDK provider for packet I/O and storage
   and the host provider for CPU execution and host-memory storage.
 - The UDP I/O provider supports development without DPDK devices.
+
+> **Physical tests** on x86-64 verified forwarding and live configuration
+> updates with the passive ACL, NAT44, and QoS modules. The **full native test suite**
+> runs on x86-64 and AArch64 and includes cases for passive and active stages,
+> tracked asynchronous work, and timers.
 
 ## Benchmarks
 
