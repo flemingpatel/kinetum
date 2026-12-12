@@ -737,15 +737,14 @@ are deliberately not installable.
 The release channel authenticates archive delivery. Choose the runtime entry
 for the target architecture. That package-specific POSIX-sh script checks the
 host match, verifies its bound archive digest, and invokes the native installer
-inside the tar. With `RELEASE_URL` set to the actual release's HTTPS asset
-directory, the x86-64 command is:
+inside the tar. For the x86-64 runtime, run:
 
 ```bash
 set -o pipefail
-curl -fsSL "$RELEASE_URL/kinetum-runtime-0.1.0-x86_64.install.sh" | sudo /bin/sh
+curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.2.0/kinetum-runtime-0.2.0-x86_64.install.sh | sudo /bin/sh
 ```
 
-For AArch64, select `kinetum-runtime-0.1.0-aarch64.install.sh`. Neither entry
+For AArch64, select `kinetum-runtime-0.2.0-aarch64.install.sh`. Neither entry
 requires an SDK, website, or another architecture's package.
 
 The default prefix is `/opt/kinetum`. The installer validates a complete private
@@ -818,8 +817,8 @@ generation, independent package publication, and separate SDK qualification.
 
 ```bash
 ./build/kinetum_package prepare --product runtime --build-dir build
-./build/kinetum_package sign --candidate dist/kinetum-runtime-0.1.0-aarch64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed"
-sudo /bin/sh dist/kinetum-runtime-0.1.0-aarch64.install.sh --offline-directory "$PWD/dist"
+./build/kinetum_package sign --candidate dist/kinetum-runtime-0.2.0-aarch64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed"
+sudo /bin/sh dist/kinetum-runtime-0.2.0-aarch64.install.sh --offline-directory "$PWD/dist"
 ```
 
 Preparation reports the candidate path; signing consumes that explicit file

@@ -16,7 +16,7 @@
  * coordinator and return typed identity, state, and failure observations.
  * GetStats delegates to the generation-scoped all-or-none telemetry source.
  * Drain, shutdown, and state dump return application-level UNAVAILABLE;
- * process shutdown is signal-owned and 0.1.0 has no coordinated drain or
+ * process shutdown is signal-owned and there is no coordinated drain or
  * state-dump execution owner.
  * Response-allocation or representation-size failure returns transport
  * UNAVAILABLE without publishing a partial application response. Mutation

@@ -1368,7 +1368,7 @@ sudo kinetumctl --endpoint unix:/run/kinetum/dp/service.sock health --service dp
 
 ```text
 status: STATUS_SERVING
-version: "0.1.0"
+version: "0.2.0"
 uptime_seconds: 42
 logging {
   destination: DESTINATION_STATE_AVAILABLE

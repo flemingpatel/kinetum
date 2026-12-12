@@ -64,4 +64,4 @@ reducing the infrastructure each application must implement.
 | [`diagrams/README.md`](diagrams/README.md) | Diagram reading paths, source anchors, and maintenance rules. |
 | [`diagrams/platform_architecture.md`](diagrams/platform_architecture.md) | Connected architecture, storage, lane, packet, and lifecycle views. |
 | [`diagrams/ordered_cut_boundary_protocol.md`](diagrams/ordered_cut_boundary_protocol.md) | DATA/CUT/ACK ordering, drain, reclamation, and alternatives. |
-| [`../CHANGELOG.md`](../CHANGELOG.md) | The initial experimental 0.1.0 release. |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | Changes and upgrade notes by release. |

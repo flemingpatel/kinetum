@@ -153,7 +153,7 @@ instead of an epoch-only best-effort marker. Photon resolves DP/CP from its
 canonical Linux process image and launches them with exact-path
 `posix_spawn()`; the packer and installation-info tool consume the same
 process-image authority instead of inferring from invocation context. Every
-0.1.0 path must therefore have a current owner; remembered behavior without
+execution path must therefore have a current owner; remembered behavior without
 one is not a compatibility policy.
 
 ### P-5: Plan Is the Source of Truth for Runtime Wiring

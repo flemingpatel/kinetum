@@ -695,12 +695,12 @@ definition.
 
 ```
 bundle_name=fan_in_edge_v1
-bundle_version=0.1.0
+bundle_version=0.2.0
 file README_BUNDLE.md 1842 3a7f5b6c9d8e2f1a0b4c7e9d8f6a5b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a
 file configs/config_snapshot.pbtxt 2304 05e1f0f258a0dc71b52b75fb6a33afe3597db9e7506fcfaf418cd71e5b71afc8
 file configs/hardware.pbtxt 2456 c5f8a71d2f96312c2fe7df277aedb4ce252696d50ea031c906c6a833f8d60df7
-file configs/plan.pbtxt 8012 8b7ff59f297a80dbe8b6de0da125928bfd002b1233701078f510a85b375867e0
 file configs/pipeline.axiom.pbtxt 4321 a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2
+file configs/plan.pbtxt 8012 8b7ff59f297a80dbe8b6de0da125928bfd002b1233701078f510a85b375867e0
 file modules/kinetum.acl.so 524288 d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5
 file modules/modules.json 174 acfd8b849a25649d6cff274c17e723f1b767b07557a6ecb7dac51a8ea199cc73
 ```

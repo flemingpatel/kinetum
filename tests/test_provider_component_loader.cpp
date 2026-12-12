@@ -331,7 +331,8 @@ TEST(provider_component_loader, inventory_product_and_abi_bind_the_exact_build)
 	const std::array required{ZERO_COPY_SHARE_TYPE_URL};
 
 	auto wrong_product = installed.inventory(false);
-	wrong_product.set_product_version("0.1.1");
+	auto &patch_digit = wrong_product.mutable_product_version()->back();
+	patch_digit = patch_digit == '0' ? '1' : '0';
 	(void)installed.fixture.write_signed_inventory(std::move(wrong_product));
 	const auto product_result = load_catalog(installed, required);
 	ASSERT_FALSE(product_result.is_ok());

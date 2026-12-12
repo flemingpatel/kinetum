@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.2.0
+
+Kinetum 0.2.0 targets Ubuntu 24.04 on x86-64 and AArch64.
+
+### Platform
+
+- Batched forwarding from parsers and passive modules with one unconditional
+  successor group. Each worker binds its RX inputs independently. Eligible
+  inputs use a local provider view. Worker boundaries carry full packet records.
+- Reduced full packet records from 192 to 128 bytes. Worker staging uses the
+  worker's NUMA node and packet pools use their storage domain's node.
+- Fixed host packet-pool returns under contention. Lifecycle allocations now
+  request transparent huge pages where Linux policy allows them.
+
+### Live configuration
+
+- CP binds its operator listeners before opening the configuration store or
+  bootstrapping DP. Operator RPCs return `UNAVAILABLE` until CP publishes its
+  reconciled state.
+- The gateway epoch test now checks ingress load before Apply and after
+  completion. It verifies worker activation and CUT/ACK at each planned boundary.
+
+### Modules and providers
+
+- Module ABI `0.2.0` adds the worker's monotonic timestamp to each packet
+  batch. QoS uses it to meter each flow by its exact key, preserves fractional
+  byte credit, and reports drops by cause.
+- Rebuild external modules against the matching SDK and provider components
+  against the updated provider ABI. The C++ SDK's `cuckoo_map` and
+  `sliding_window` are noncopyable and nonmovable. `sliding_window` requires
+  an explicit memory resource.
+- DPDK PCI requires used adapter functions bound to `vfio-pci` and unused
+  siblings unbound. It verifies the programmed RSS key and queue mapping and
+  rejects symmetric RSS. The PCI gateway examples use 2,048 RX and TX
+  descriptors. DPDK TAP now configures the paired queues required for one-way ports.
+
+### Observation and policy
+
+- `kinetumctl stats --topology-stats` reports the packet representation for
+  each RX input. Update statistics clients and the validation kit with the runtime.
+- Guardrails calculate rates from successive worker counter publications.
+  Only time covered by all workers advances the evaluation window.
+
+### Tools and distribution
+
+- Photon starts CP and DP on protected Unix sockets. Use `sudo kinetumctl stats`
+  for default local access. For remote administration, configure Photon's
+  `--cp-listen` with mutual TLS. Changing the listener or its trusted operator
+  CA requires restarting the pair and pauses forwarding. DP accepts local
+  connections only.
+- Repack `0.1.0` deployment bundles with the matching `kinetum_pack` and start
+  Photon with `--config-store-dir` pointing to a fresh directory for the new
+  plan hash. Snapshot history and guardrails policy remain in the old store.
+
+### Validation
+
+The PCI kit exercises 64-byte wire frames on `passthrough` and `parser-qos`.
+The two-lane `parser-qos` epoch test verifies packet order and the QoS marking
+change on captured markers from each lane.
+
+The validation and benchmark CLIs replace `--epoch-transition-time` with
+`--epoch-initial-duration`. The default epoch traffic window is now 30 seconds.
+Benchmark reports distinguish unavailable measurements from measured zeros.
+
 ## 0.1.0 (Experimental)
 
 Initial experimental release for Ubuntu 24.04 on x86-64 and AArch64.

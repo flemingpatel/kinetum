@@ -10,7 +10,7 @@
 #
 # Provides:
 #   Kinetum_FOUND        - True if SDK found
-#   Kinetum_VERSION      - Version string (e.g., "0.1.0")
+#   Kinetum_VERSION      - Installed Kinetum product version
 #   Kinetum::SDK         - Header-only ABI plus strict module-image export/link policy
 #   Kinetum::ModuleDependency - Export-capable, unload-safe shared-dependency policy
 
