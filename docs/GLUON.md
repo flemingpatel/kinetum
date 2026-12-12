@@ -490,7 +490,7 @@ compiled limits.
 
 | Field                  | Value written by Gluon                                      |
 | ---------------------- | ----------------------------------------------------------- |
-| `planner_version`      | `"gluon-0.1.0"` (`PLANNER_VERSION_PREFIX` plus the injected product version). |
+| `planner_version`      | The `gluon-` prefix followed by the compiled product version. |
 | `planned_unix_ms`      | Wall-clock planning timestamp; time-varying.                |
 | `algorithm`            | Stable algorithm identity. Current plans use `linear_dp_v2`. |
 | `planning_duration_ms` | Measured steady-clock planning duration.                    |

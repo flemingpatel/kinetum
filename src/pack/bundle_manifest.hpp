@@ -46,7 +46,7 @@
  * Example:
  * ```
  * bundle_name=kinetum_fan_in_edge_gateway
- * bundle_version=0.1.0
+ * bundle_version=0.2.0
  * file configs/hardware.pbtxt 2456 a7f3c89d4e5b...
  * file configs/pipeline.axiom.pbtxt 4321 b2e4d6f8...
  * ```

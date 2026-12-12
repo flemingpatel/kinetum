@@ -1365,14 +1365,14 @@ if(KINETUM_ENABLE_TESTS)
     "kinetum_test_provider_component_older"
   )
   target_compile_definitions(kinetum_test_provider_component_older PRIVATE
-    KINETUM_TEST_PROVIDER_PRODUCT_VERSION_MINOR=0
+    KINETUM_TEST_PROVIDER_OLDER_PRODUCT
   )
   kinetum_add_test_provider_component(
     kinetum_test_provider_component_newer
     "kinetum_test_provider_component_newer"
   )
   target_compile_definitions(kinetum_test_provider_component_newer PRIVATE
-    KINETUM_TEST_PROVIDER_PRODUCT_VERSION_MINOR=2
+    KINETUM_TEST_PROVIDER_NEWER_PRODUCT
   )
   kinetum_add_test_provider_component(
     kinetum_test_provider_component_wrong_abi

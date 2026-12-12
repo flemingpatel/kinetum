@@ -23,7 +23,7 @@ with exact mutation results, boundary completion, and protocol-fault evidence.
 > the selected profile's complete evidence checks, and recorded runtime, host,
 > and instrument identities. Scenario code alone is not a physical result.
 
-This guide covers the 0.1.0 runner for development, CI, and physical labs.
+This guide covers the validation runner for development, CI, and physical labs.
 Production operation belongs to `GETTING_STARTED.md` and `KINETUMCTL.md`.
 Section 22 summarizes validation capabilities and evidence boundaries.
 
@@ -164,14 +164,14 @@ cmake --build build --target kinetum_validation_kit
 ```
 
 On x86-64 the result is
-`build/kinetum_validation-0.1.0-py3-none-linux_x86_64.whl`; the AArch64 build
+`build/kinetum_validation-0.2.0-py3-none-linux_x86_64.whl`; the AArch64 build
 produces the corresponding `linux_aarch64.whl`. On the lab host, the following
 example uses `/var/tmp/kinetum-validation` for an operator-owned Python
 environment. Run it from the directory containing the transferred wheel:
 
 ```bash
 python3 -B -m venv /var/tmp/kinetum-validation
-/var/tmp/kinetum-validation/bin/python3 -B -m pip install ./kinetum_validation-0.1.0-py3-none-linux_x86_64.whl
+/var/tmp/kinetum-validation/bin/python3 -B -m pip install ./kinetum_validation-0.2.0-py3-none-linux_x86_64.whl
 ```
 
 Pip installs the Python code, example inputs, native helpers, and declared
@@ -2256,7 +2256,7 @@ The key deltas:
 | Ingress | AF_PACKET write into TAP, copy through TAP PMD | NIC RX through the configured provider queues |
 | Egress | TAP PMD write into kernel TAP, tcpdump copy | NIC TX through the configured provider queues |
 | Capture | tcpdump pcap on kernel TAP | TRex PGID and port-counter sidecar |
-| Latency evidence | Measured local sender-to-kernel-capture path; includes scheduling and copies | Unavailable; no TRex latency stream is implemented in 0.1.0 |
+| Latency evidence | Measured local sender-to-kernel-capture path; includes scheduling and copies | Unavailable; the TRex workload has no latency stream |
 | Throughput ceiling | bounded by AF_PACKET, tcpdump, kernel ring | bounded by NIC line rate and CPU |
 | Kernel forwarding | must be explicitly disabled (see Section 8) | not applicable |
 | Bindings | Typed TAP attachments in exact `DeploymentBindings` | Typed PCI-BDF attachments in exact `DeploymentBindings`, e.g. `fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt` |
@@ -2278,7 +2278,7 @@ What is **the same**:
 Use local TAP results for correctness and local-path characterization; its
 latency includes kernel scheduling and copies and is not wire-latency evidence.
 Use the physical DPDK PCI/TRex profile on a real-NIC deployment prepared under
-Section 3 for PPS and throughput claims. Kinetum 0.1.0 makes no physical
+Section 3 for PPS and throughput claims. Kinetum makes no physical
 TRex packet-latency claim. Such a claim requires a separately owned TRex
 latency mechanism and its own physical qualification.
 

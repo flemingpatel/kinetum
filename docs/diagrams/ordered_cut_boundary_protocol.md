@@ -557,8 +557,7 @@ semantics, not a small lookup substitution.
 For immutable, stateless forwarding on a fixed graph, dual-version dispatch may
 be the better trade because it avoids a quiescent owner handoff. Kinetum does
 not claim that versioning is incorrect or impossible. Live topology replacement
-is outside both the protocol and the Kinetum 0.1.0 product
-contract.
+is outside both the protocol and the current Kinetum product contract.
 
 ## 12. Invariants, Proof Sketch, and Evidence Map
 

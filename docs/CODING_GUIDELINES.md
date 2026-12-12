@@ -1,7 +1,5 @@
 # Coding Guidelines
 
-**Version:** 0.1.0
-
 ## Table of Contents
 
 1. [Naming Conventions](#1-naming-conventions)

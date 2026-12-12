@@ -523,10 +523,7 @@ std::string json_escape(const std::string &s)
 /**
  * @brief Render the version string without publishing bytes.
  *
- * Output is a single line suitable for scripting:
- * ```
- * 0.1.0
- * ```
+ * Output is the compiled product version followed by a newline.
  *
  * @return Construction-fixed successful response.
  */
@@ -650,11 +647,10 @@ void append_json_paths(std::ostringstream &output, const std::string &prefix,
 /**
  * @brief Render build facts and component presence in JSON without publishing bytes.
  *
- * Output is a valid JSON object suitable for parsing with jq or
- * other JSON processors:
+ * Example JSON output suitable for parsing with jq or other JSON processors:
  * ```json
  * {
- *   "version": "0.1.0",
+ *   "version": "0.2.0",
  *   "dpdk_version": "24.11.7",
  *   "tls_enabled": true,
  *   "build_features": {

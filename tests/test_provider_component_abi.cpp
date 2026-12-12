@@ -11,11 +11,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
 #include <gtest/gtest.h>
 
+#include "src/common/version.hpp"
 #include "src/dp/packet.hpp"
 #include "src/provider/provider_build_identity.hpp"
 #include "src/provider/provider_component_abi.h"
@@ -244,12 +246,14 @@ kinetum_provider_text_view abi_test_text(const char *text, uint32_t size) noexce
 
 }  // namespace
 
-/** @brief Pin the one product version and generated exact provider ABI identity. */
+/** @brief Check the provider's numeric version against the product and verify the generated ABI identity. */
 TEST(provider_component_abi, generated_product_and_identity_are_exact)
 {
-	EXPECT_EQ(PROVIDER_PRODUCT_VERSION_MAJOR, 0u);
-	EXPECT_EQ(PROVIDER_PRODUCT_VERSION_MINOR, 1u);
-	EXPECT_EQ(PROVIDER_PRODUCT_VERSION_PATCH, 0u);
+	const std::string_view product_version = common::KINETUM_VERSION_STRING;
+	const auto provider_version = std::to_string(PROVIDER_PRODUCT_VERSION_MAJOR) + "." +
+				      std::to_string(PROVIDER_PRODUCT_VERSION_MINOR) + "." +
+				      std::to_string(PROVIDER_PRODUCT_VERSION_PATCH);
+	EXPECT_EQ(provider_version, product_version.substr(0, product_version.find_first_of("-+")));
 	EXPECT_EQ(PROVIDER_ABI_IDENTITY.size(), 32u);
 	EXPECT_EQ(PROVIDER_ABI_IDENTITY_HEX.size(), 64u);
 	EXPECT_TRUE(std::all_of(PROVIDER_ABI_IDENTITY_HEX.begin(), PROVIDER_ABI_IDENTITY_HEX.end(), [](char value) {

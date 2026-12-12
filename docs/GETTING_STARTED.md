@@ -453,8 +453,8 @@ harness remains a separate private kit.
 
 ### Download and Install a Package
 
-Choose runtime or SDK and then x86-64 or AArch64 on the
-[Kinetum 0.1.0 release page](https://github.com/flemingpatel/kinetum/releases/tag/v0.1.0).
+Choose a published tag, runtime or SDK, and x86-64 or AArch64 on the
+[Kinetum releases page](https://github.com/flemingpatel/kinetum/releases).
 Each entry names one package. No build tree, compiler, signing key, or
 caller-authored checksum is required.
 
@@ -467,25 +467,25 @@ set -o pipefail
 Runtime for x86-64:
 
 ```bash
-curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.1.0/kinetum-runtime-0.1.0-x86_64.install.sh | sudo /bin/sh
+curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.2.0/kinetum-runtime-0.2.0-x86_64.install.sh | sudo /bin/sh
 ```
 
 Runtime for AArch64:
 
 ```bash
-curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.1.0/kinetum-runtime-0.1.0-aarch64.install.sh | sudo /bin/sh
+curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.2.0/kinetum-runtime-0.2.0-aarch64.install.sh | sudo /bin/sh
 ```
 
 SDK for x86-64:
 
 ```bash
-curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.1.0/kinetum-sdk-0.1.0-x86_64.install.sh | sudo /bin/sh
+curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.2.0/kinetum-sdk-0.2.0-x86_64.install.sh | sudo /bin/sh
 ```
 
 SDK for AArch64:
 
 ```bash
-curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.1.0/kinetum-sdk-0.1.0-aarch64.install.sh | sudo /bin/sh
+curl -fsSL https://github.com/flemingpatel/kinetum/releases/download/v0.2.0/kinetum-sdk-0.2.0-aarch64.install.sh | sudo /bin/sh
 ```
 
 The POSIX-sh entry checks that the chosen architecture matches the host,
@@ -504,13 +504,13 @@ the current directory; adjust both paths if the files are elsewhere.
 For the x86-64 runtime:
 
 ```bash
-sudo /bin/sh dist/kinetum-runtime-0.1.0-x86_64.install.sh --offline-directory "$PWD/dist"
+sudo /bin/sh dist/kinetum-runtime-0.2.0-x86_64.install.sh --offline-directory "$PWD/dist"
 ```
 
 For the x86-64 SDK:
 
 ```bash
-sudo /bin/sh dist/kinetum-sdk-0.1.0-x86_64.install.sh --offline-directory "$PWD/dist"
+sudo /bin/sh dist/kinetum-sdk-0.2.0-x86_64.install.sh --offline-directory "$PWD/dist"
 ```
 
 For AArch64, use the matching `aarch64.install.sh` and tar. `--offline-directory`
@@ -647,7 +647,7 @@ into your own tooling.
 ## 9. Prepare Private Validation
 
 The private harness target uses Section 1's build and Python environment to
-produce `build/kinetum_validation-0.1.0-py3-none-linux_x86_64.whl`, or the
+produce `build/kinetum_validation-0.2.0-py3-none-linux_x86_64.whl`, or the
 corresponding `linux_aarch64.whl` variant on AArch64. The ordinary build compiles
 native helpers but does not create this wheel. The target rebuilds changed or
 missing helpers and stages beneath the selected build directory. This example
@@ -657,7 +657,7 @@ the harness, example inputs, native helpers, and Python dependencies:
 ```bash
 cmake --build build --target kinetum_validation_kit
 python3 -B -m venv /var/tmp/kinetum-validation
-/var/tmp/kinetum-validation/bin/python3 -B -m pip install build/kinetum_validation-0.1.0-py3-none-linux_x86_64.whl
+/var/tmp/kinetum-validation/bin/python3 -B -m pip install build/kinetum_validation-0.2.0-py3-none-linux_x86_64.whl
 sudo /var/tmp/kinetum-validation/bin/python3 -I -B -X utf8 -m kinetum_validation --runtime-root /opt/kinetum --deployment fan-in-edge-gateway --dry-run --output-dir /tmp/kinetum_validation_dry_run
 ```
 
@@ -755,7 +755,7 @@ no rejected archive is published.
 ```
 
 On x86-64 this produces
-`dist/kinetum-runtime-0.1.0-x86_64.candidate.tar.gz`. The following commands use
+`dist/kinetum-runtime-0.2.0-x86_64.candidate.tar.gz`. The following commands use
 that filename; on AArch64 use the reported `aarch64` filename. The candidate
 is unsigned input for signing, not an installable runtime. CMake alone chooses
 staged membership. Native provider self-admission runs in a disposable process
@@ -769,16 +769,16 @@ outputs in invocation-relative `dist/`, or the explicitly selected
 `.install.sh` package installer.
 
 ```bash
-./build/kinetum_package sign --candidate dist/kinetum-runtime-0.1.0-x86_64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed"
+./build/kinetum_package sign --candidate dist/kinetum-runtime-0.2.0-x86_64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed"
 ```
 
 The final runtime files are:
 
 ```text
 dist/
-  kinetum-runtime-0.1.0-x86_64.tar.gz
-  kinetum-runtime-0.1.0-x86_64.tar.gz.sha256
-  kinetum-runtime-0.1.0-x86_64.install.sh
+  kinetum-runtime-0.2.0-x86_64.tar.gz
+  kinetum-runtime-0.2.0-x86_64.tar.gz.sha256
+  kinetum-runtime-0.2.0-x86_64.install.sh
 ```
 
 Follow [Install a Local Package](#install-a-local-package) with these files.
@@ -810,7 +810,7 @@ archive, signing key, or rendered documentation:
 ./build/kinetum_package prepare --product sdk --build-dir build
 ```
 
-The result is `dist/kinetum-sdk-0.1.0-x86_64.tar.gz` with its matching
+The result is `dist/kinetum-sdk-0.2.0-x86_64.tar.gz` with its matching
 `.tar.gz.sha256` and `.install.sh` files on x86-64, or the corresponding
 `aarch64` files on the AArch64 builder. Each tar contains its native installer;
 the SDK headers remain common to both architectures. Use the same
@@ -851,10 +851,10 @@ that address itself.
 Use the following commands in place of the URL-free finalization examples
 above when preparing files for publication.
 
-The official Kinetum 0.1.0 release uses this asset directory:
+For Kinetum 0.2.0, the versioned asset directory is:
 
 ```bash
-RELEASE_URL='https://github.com/flemingpatel/kinetum/releases/download/v0.1.0'
+RELEASE_URL='https://github.com/flemingpatel/kinetum/releases/download/v0.2.0'
 ```
 
 For your own release, select your repository's versioned asset directory
@@ -863,7 +863,7 @@ before finalizing the packages.
 Finalize the unsigned runtime candidate:
 
 ```bash
-./build/kinetum_package sign --candidate dist/kinetum-runtime-0.1.0-x86_64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed" --release-url "$RELEASE_URL"
+./build/kinetum_package sign --candidate dist/kinetum-runtime-0.2.0-x86_64.candidate.tar.gz --key "$HOME/.kinetum-release/provider-ed25519.seed" --release-url "$RELEASE_URL"
 ```
 
 Or prepare the SDK from the selected build:
@@ -877,9 +877,9 @@ produces:
 
 ```text
 dist/
-  kinetum-runtime-0.1.0-x86_64.tar.gz
-  kinetum-runtime-0.1.0-x86_64.tar.gz.sha256
-  kinetum-runtime-0.1.0-x86_64.install.sh
+  kinetum-runtime-0.2.0-x86_64.tar.gz
+  kinetum-runtime-0.2.0-x86_64.tar.gz.sha256
+  kinetum-runtime-0.2.0-x86_64.install.sh
 ```
 
 Upload the completed set to the declared release directory; no collection step,

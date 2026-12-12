@@ -25,10 +25,21 @@
 #define KINETUM_TEST_PROVIDER_COMPONENT_ID "kinetum.test.provider"
 #endif
 
-#ifndef KINETUM_TEST_PROVIDER_PRODUCT_VERSION_MINOR
-/** Default matching product minor version, overridden by version-refusal fixtures. */
-#define KINETUM_TEST_PROVIDER_PRODUCT_VERSION_MINOR KINETUM_PROVIDER_PRODUCT_VERSION_MINOR
+/** Change one version field per refusal image, preferring minor, then patch, then major. */
+enum {
+#if defined(KINETUM_TEST_PROVIDER_OLDER_PRODUCT)
+	TEST_VERSION_STEP = -1,
+#elif defined(KINETUM_TEST_PROVIDER_NEWER_PRODUCT)
+	TEST_VERSION_STEP = 1,
+#else
+	TEST_VERSION_STEP = 0,
 #endif
+	TEST_VERSION_LIMIT = TEST_VERSION_STEP < 0 ? 0 : UINT16_MAX,
+	TEST_CHANGE_MINOR = KINETUM_PROVIDER_PRODUCT_VERSION_MINOR != TEST_VERSION_LIMIT,
+	TEST_CHANGE_PATCH = !TEST_CHANGE_MINOR && KINETUM_PROVIDER_PRODUCT_VERSION_PATCH != TEST_VERSION_LIMIT,
+	TEST_CHANGE_MAJOR = !TEST_CHANGE_MINOR && !TEST_CHANGE_PATCH &&
+			    KINETUM_PROVIDER_PRODUCT_VERSION_MAJOR != TEST_VERSION_LIMIT,
+};
 
 #ifndef KINETUM_TEST_PROVIDER_ROLE
 /** Descriptor role selected by the conformance image. */
@@ -472,9 +483,9 @@ static const kinetum_provider_contract_implementation TEST_PROVIDER_CONTRACTS[] 
 
 /** Immutable conformance descriptor including any deliberately altered admission fact. */
 static const kinetum_provider_component_descriptor TEST_PROVIDER_DESCRIPTOR = {
-	.product_version_major = KINETUM_PROVIDER_PRODUCT_VERSION_MAJOR,
-	.product_version_minor = KINETUM_TEST_PROVIDER_PRODUCT_VERSION_MINOR,
-	.product_version_patch = KINETUM_PROVIDER_PRODUCT_VERSION_PATCH,
+	.product_version_major = KINETUM_PROVIDER_PRODUCT_VERSION_MAJOR + (TEST_CHANGE_MAJOR ? TEST_VERSION_STEP : 0),
+	.product_version_minor = KINETUM_PROVIDER_PRODUCT_VERSION_MINOR + (TEST_CHANGE_MINOR ? TEST_VERSION_STEP : 0),
+	.product_version_patch = KINETUM_PROVIDER_PRODUCT_VERSION_PATCH + (TEST_CHANGE_PATCH ? TEST_VERSION_STEP : 0),
 	.version_padding = {0},
 	.abi_identity = KINETUM_TEST_PROVIDER_ABI_INITIALIZER,
 	.component_id =

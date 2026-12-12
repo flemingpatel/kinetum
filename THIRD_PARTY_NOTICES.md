@@ -2,7 +2,7 @@
 
 Kinetum is Apache-2.0 software. This inventory distinguishes source/build
 dependencies from bytes redistributed in product packages or the website. It is an
-engineering record for the 0.1.0 source tree and does not replace the license
+engineering record for this source tree and does not replace the license
 text supplied by any dependency.
 
 ## Redistributed Runtime Material

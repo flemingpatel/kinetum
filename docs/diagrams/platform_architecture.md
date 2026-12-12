@@ -1,6 +1,6 @@
 # Platform Architecture
 
-Follow Kinetum 0.1.0 from pipeline authoring to packet processing, configuration
+Follow Kinetum from pipeline authoring to packet processing, configuration
 changes, and shutdown. Diagrams show ownership and event order; component guides
 own APIs, schemas, limits, and error tables. Source anchors identify each
 implementation.

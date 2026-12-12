@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include "src/common/status.hpp"
+#include "src/provider/provider_build_identity.hpp"
 #include "src/provider/provider_component_admission.hpp"
 #include "src/provider/provider_contract_catalog.hpp"
 #include "src/provider/provider_elf.hpp"
@@ -825,6 +826,10 @@ TEST(provider_component_admission, private_soname_sharing_requires_one_exact_art
 /** @brief Prove an older component product version fails stop. */
 TEST(provider_component_admission, older_component_product_version_fails_stop)
 {
+	if (PROVIDER_PRODUCT_VERSION_MAJOR == 0 && PROVIDER_PRODUCT_VERSION_MINOR == 0 &&
+	    PROVIDER_PRODUCT_VERSION_PATCH == 0) {
+		GTEST_SKIP() << "No older product version is representable";
+	}
 	EXPECT_DEATH(admit_mismatched_descriptor(KINETUM_TEST_PROVIDER_COMPONENT_OLDER_PATH, TEST_COMPONENT_ID,
 						 ZERO_COPY_SHARE_TYPE_URL),
 		     "");
@@ -833,6 +838,10 @@ TEST(provider_component_admission, older_component_product_version_fails_stop)
 /** @brief Prove a newer component product version fails stop. */
 TEST(provider_component_admission, newer_component_product_version_fails_stop)
 {
+	if (PROVIDER_PRODUCT_VERSION_MAJOR == UINT16_MAX && PROVIDER_PRODUCT_VERSION_MINOR == UINT16_MAX &&
+	    PROVIDER_PRODUCT_VERSION_PATCH == UINT16_MAX) {
+		GTEST_SKIP() << "No newer product version is representable";
+	}
 	EXPECT_DEATH(admit_mismatched_descriptor(KINETUM_TEST_PROVIDER_COMPONENT_NEWER_PATH, TEST_COMPONENT_ID,
 						 ZERO_COPY_SHARE_TYPE_URL),
 		     "");

@@ -807,8 +807,8 @@ is its read projection.
 
 The platform hashes `config_blob` bytes without parsing them, even if they
 resemble protobuf unknown-field tags. Each module owns its runtime parser and
-optional host/offline authoring schema. Built-ins in 0.1.0:
-`kinetum.acl`, `kinetum.nat44`, `kinetum.qos`. See
+optional host/offline authoring schema. The built-in module IDs are
+`kinetum.acl`, `kinetum.nat44`, and `kinetum.qos`. See
 [`MODULE_SDK.md`](MODULE_SDK.md) for the module-side schema and
 loading contract.
 

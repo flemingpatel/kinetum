@@ -1,4 +1,4 @@
-# Kinetum (0.1.0)
+# Kinetum (0.2.0)
 
 Kinetum is a Linux packet-processing platform. You define a pipeline and its
 I/O and storage resources; Kinetum plans the work across CPU cores and runs it
@@ -12,24 +12,37 @@ applications composed from reusable pipeline stages. It separates application
 policy from execution, resource management, and live configuration coordination,
 reducing the infrastructure each application must implement.
 
-> **Epoch-transition status:** On a CloudLab d430 gateway, Kinetum used the
-> Ordered-CUT Boundary Protocol to update a running pipeline in each of four
-> tested profiles. Before and after each update, the two inputs together carried
-> about 800,000 packets/s with 1,514-byte frames. Including Ethernet overhead,
-> that load represents 98.4% of the capacity of the single 10 Gb/s output link.
-> Every update completed with zero protocol faults, and the sent and received
-> test-packet counts matched in every run. Kinetum 0.1.0 does not measure
-> per-packet latency in its physical TRex tests.
-> [Protocol](docs/diagrams/ordered_cut_boundary_protocol.md) |
+> **Epoch-transition status:** In four `fan-in-edge-gateway` profiles on an
+> x86-64 CloudLab d430, every worker activated the new configuration while
+> traffic continued. All boundaries completed the update with zero protocol
+> faults, and every test frame returned. Before and after each update, the two
+> inputs together carried about 800,000 packets/s with 1,514-byte frames
+> before FCS (98.4% of the 10 Gb/s output including Ethernet overhead). In a separate
+> two-lane `parser-qos` test, captured markers from each lane carried DSCP 10
+> before the update and 20 afterward. Per-packet latency measurements use
+> local TAP captures.
+> [Ordered-CUT Boundary Protocol](docs/diagrams/ordered_cut_boundary_protocol.md) |
 > [Test method](docs/VALIDATION_GUIDE.md#10-epoch)
 
 ## Status
 
-Kinetum 0.1.0 is the initial experimental release.
+Kinetum builds with GCC and Clang on Ubuntu 24.04. Native tests run on
+x86-64 and AArch64.
 
-- DPDK I/O plus host storage/CPU provider components (production release
-  aggregate; final tuple and physical qualification pending)
-- UDP I/O provider (development without DPDK devices)
+- The production runtime ships the DPDK provider for packet I/O and storage
+  and the host provider for CPU execution and host-memory storage.
+- The UDP I/O provider supports development without DPDK devices.
+
+## Benchmarks
+
+<p>
+  <a href="docs/_static/fan-in-edge-gateway-forwarding.png"><img
+    src="docs/_static/fan-in-edge-gateway-forwarding.png" width="400"
+    alt="The six-worker fan-in-edge-gateway example used two RSS queues per ingress port and one shared packet pool. It returned 6.19 million packets/s at an offered rate of 13.95 million packets/s."></a>
+  <a href="docs/_static/passthrough-forwarding.png"><img
+    src="docs/_static/passthrough-forwarding.png" width="400"
+    alt="The single-worker passthrough example forwarded packets from one RX queue to one TX queue using a shared packet pool. It returned 14.84 million packets/s at an offered rate of 14.86 million packets/s."></a>
+</p>
 
 ## Get Started
 
