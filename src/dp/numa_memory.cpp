@@ -102,7 +102,7 @@ kinetum::common::status_or<numa_memory_region> numa_memory_region::allocate(cons
 		return status(status_code::INVALID_ARGUMENT,
 			      static_status_text("NUMA memory region alignment_bytes must be a nonzero power of two"));
 	}
-	if (options.host_numa_node.has_value() && options.host_numa_node.value() < 0) {
+	if (options.host_numa_node.has_value() && *options.host_numa_node < 0) {
 		return status(status_code::INVALID_ARGUMENT,
 			      static_status_text("NUMA memory region host node must be nonnegative"));
 	}
@@ -168,7 +168,7 @@ kinetum::common::status_or<numa_memory_region> numa_memory_region::allocate(cons
 				      static_status_text("NUMA memory kernel nodemask bound overflows size_t"));
 		}
 		const std::size_t kernel_max_node_bits = page_size * CHAR_BIT;
-		const auto node = static_cast<std::size_t>(options.host_numa_node.value());
+		const auto node = static_cast<std::size_t>(*options.host_numa_node);
 		if (node > std::numeric_limits<std::size_t>::max() - 2u) {
 			return status(status_code::OUT_OF_RANGE,
 				      static_status_text("NUMA memory host node overflows the Linux nodemask ABI"));
@@ -202,11 +202,8 @@ kinetum::common::status_or<numa_memory_region> numa_memory_region::allocate(cons
 		}
 	}
 
-	if (options.prefer_large_pages) {
-		// This nonbinding hint cannot relax capacity, alignment, or NUMA ownership.
-		// Refusal leaves the same mapping subject to prefault and resident proof.
-		(void)::madvise(usable, policy_bytes, MADV_HUGEPAGE);
-	}
+	// Limit the large-page request to first touch. Linux chooses the actual backing.
+	const bool advised = options.prefer_large_pages && ::madvise(usable, policy_bytes, MADV_HUGEPAGE) == 0;
 
 	// Establish C++ byte-array storage explicitly for typed layouts and their
 	// implicit-lifetime arrays. Owners construct nontrivial elements afterward.
@@ -218,6 +215,10 @@ kinetum::common::status_or<numa_memory_region> numa_memory_region::allocate(cons
 	// Prefault every usable page before publication. This does not pin backing
 	// or prevent future page faults after reclamation.
 	std::memset(usable, 0, options.usable_bytes);
+	if (advised && ::madvise(usable, policy_bytes, MADV_NOHUGEPAGE) != 0) {
+		return status(status_code::FAILED_PRECONDITION,
+			      static_status_text("NUMA memory cannot withdraw large-page advice after prefault"));
+	}
 	if (options.host_numa_node.has_value()) {
 		const int mode = MPOL_BIND | MPOL_F_STATIC_NODES;
 		if (::syscall(SYS_mbind, usable, policy_bytes, mode, node_mask.get(), max_node,

@@ -11,9 +11,9 @@
  * The adapter gives lifecycle contexts and epoch arenas their existing
  * allocate/release interface while retaining each mapping in the sole shared
  * `numa_memory_region` implementation. Each allocation requests transparent
- * large-page advice before prefaulting; Linux chooses the backing without
- * changing caller alignment or usable capacity. Its bookkeeping is cold-path
- * state; packet workers never include or call this type.
+ * huge pages only during first touch. Linux chooses the backing without
+ * changing caller alignment or usable capacity. The provider keeps its
+ * bookkeeping off the packet path.
  *
  * @par Thread Safety
  * Lifecycle executor threads may allocate and release concurrently. A mutex
