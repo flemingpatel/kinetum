@@ -26,6 +26,7 @@
 #include "src/common/status.hpp"
 #include "src/dp/worker_packet_staging.hpp"
 #include "src/dp/local_packet.hpp"
+#include "src/provider/staging_progress.hpp"
 #include "src/quark/host_probe.hpp"
 #include "tests/packet_staging_test_harness.hpp"
 
@@ -56,6 +57,8 @@ enum class staging_violation {
 	ABSENT_FUTURE_PREFIX,  ///< Publish an RX prefix on a domain with only an active role.
 	NON_RX_FUTURE,	       ///< Publish executable work into an inert future role.
 	UNKNOWN_KEY,	       ///< Commit through an ordinal absent from the compiled key set.
+	EXCESS_RUN,	       ///< Return a run larger than the unprotected allowance.
+	EMPTY_RUN,	       ///< Omit an already validated head when capacity is available.
 	RECURSIVE_SERVICE,     ///< Re-enter ready service from its callback.
 	LIVE_DESTRUCTION,      ///< Reclaim backing storage while a future pointer remains owned.
 };
@@ -154,6 +157,12 @@ void violate_staging(int32_t numa_node, staging_violation violation)
 			std::_Exit(EXIT_SUCCESS);
 		}
 		domain.commit_active(2u, &record);
+		break;
+	case staging_violation::EXCESS_RUN:
+		(void)domain.reserve_active_prefix(1u, 0u, [](std::size_t limit) noexcept { return limit + 1u; });
+		break;
+	case staging_violation::EMPTY_RUN:
+		(void)domain.reserve_active_prefix(1u, 0u, [](std::size_t) noexcept { return std::size_t{0}; });
 		break;
 	case staging_violation::RECURSIVE_SERVICE:
 		if (!domain.reserve_active()) {
@@ -485,7 +494,7 @@ TEST_F(WorkerPacketStagingTest, sixty_four_records_bound_a_turn_with_more_ready_
 	EXPECT_TRUE(domain.empty());
 }
 
-/** @brief Future RX stays inert, preserves FIFO pointers and becomes executable through complete role exchange. */
+/** @brief Future RX stays inert and rotates with its FIFO order and exact remaining capacity. */
 TEST_F(WorkerPacketStagingTest, future_rx_is_inert_until_role_rotation)
 {
 	constexpr std::array<packet_work_key, 2> KEYS{{
@@ -522,13 +531,141 @@ TEST_F(WorkerPacketStagingTest, future_rx_is_inert_until_role_rotation)
 	EXPECT_EQ(observed, 0u);
 	EXPECT_TRUE(domain.active_empty());
 	EXPECT_FALSE(domain.future_empty());
+	const auto check_reservations = [&](std::size_t free_slots) {
+		constexpr std::array<std::size_t, 7> COUNTS{
+			0u, 1u, 2u, 3u, 4u, 5u, std::numeric_limits<std::size_t>::max()};
+		for (const auto count : COUNTS) {
+			for (const auto protected_slots : COUNTS) {
+				SCOPED_TRACE(count);
+				SCOPED_TRACE(protected_slots);
+				const bool fits = count == 0u ||
+						  (count <= free_slots && protected_slots <= free_slots - count);
+				const bool reserved = domain.reserve_active(count, protected_slots);
+				EXPECT_EQ(reserved, fits);
+				EXPECT_EQ(domain.active_available(), reserved ? free_slots - count : free_slots);
+				if (reserved) {
+					domain.release_active_reservation(count);
+				}
+				EXPECT_EQ(domain.active_available(), free_slots);
+			}
+		}
+	};
+	check_reservations(4u);
 	ASSERT_TRUE(domain.activation_ready());
 	domain.rotate_after_activation();
 	EXPECT_TRUE(domain.future_empty());
-	EXPECT_EQ(domain.active_available(), 1u);
+	check_reservations(1u);
 	domain.service_active(scratch, consume);
 	EXPECT_EQ(observed, 3u);
 	EXPECT_TRUE(domain.empty());
+}
+
+/** @brief Two opposing storage copies can each admit a burst after a full future-role rotation. */
+TEST_F(WorkerPacketStagingTest, opposing_copies_preserve_progress_across_rotation_and_a_short_prefix)
+{
+	constexpr std::array<packet_work_key, 2> KEYS{{
+		{0u, packet_work_phase::RX_DELIVER, {}},
+		{1u, packet_work_phase::EXECUTE, {}},
+	}};
+	constexpr uint32_t CAPACITY = 1024u;
+	const std::array<worker_packet_staging_domain, 2> DOMAINS{{
+		{0u, CAPACITY, CAPACITY, KEYS},
+		{1u, CAPACITY, CAPACITY, KEYS},
+	}};
+
+	// An admitted RX waits for a copy into its peer, then a remote
+	// handoff that can return to the first domain at another stage.
+	provider::staging_progress graph;
+	const std::array resources{graph.add_resource(), graph.add_resource()};
+	std::array<std::size_t, 2> ingress{}, copied{};
+	for (std::size_t i = 0; i < resources.size(); ++i) {
+		ingress[i] = graph.add_position(resources[i]);
+		copied[i] = graph.add_position(resources[1u - i]);
+		const auto fifo = graph.add_position(graph.add_resource());
+		graph.link(ingress[i], copied[i], true);
+		graph.link(copied[i], fifo, true);
+		graph.link(fifo, graph.add_position(resources[i]), false);
+	}
+	ASSERT_TRUE(graph.compile().is_ok());
+	std::array<uint32_t, 2> rx_reserve{}, copy_reserve{};
+	for (std::size_t i = 0; i < resources.size(); ++i) {
+		ASSERT_TRUE(graph.reserve({ingress[i], CAPACITY, rx_reserve[i]}));
+		ASSERT_TRUE(graph.reserve({copied[i], CAPACITY, copy_reserve[i]}));
+		EXPECT_EQ(rx_reserve[i], 128u);
+		EXPECT_EQ(copy_reserve[i], 64u);
+	}
+	for (const auto offered : {1792u, 1920u, 2048u}) {
+		for (const auto first : {0u, 1u}) {
+			SCOPED_TRACE(offered);
+			SCOPED_TRACE(first);
+			std::vector<packet_record> records(offered);
+			auto owner_or = worker_packet_staging::create(DOMAINS, numa_node_);
+			ASSERT_TRUE(owner_or.is_ok()) << owner_or.error().message();
+			auto owner = std::move(owner_or).value();
+			test::packet_staging_cleanup cleanup(*owner);
+			auto domains = owner->domains();
+			std::size_t next = 0u;
+			for (std::size_t i = 0; i < domains.size(); ++i) {
+				auto &staging = domains[i];
+				const auto count = staging.future_available(rx_reserve[i]);
+				ASSERT_EQ(count, 896u);
+				ASSERT_TRUE(staging.reserve_future(count));
+				for (std::size_t j = 0; j < count; ++j) {
+					staging.commit_future(0u, &records[next++]);
+				}
+				EXPECT_EQ(staging.future_available(rx_reserve[i]), 0u);
+				ASSERT_TRUE(staging.activation_ready());
+				staging.rotate_after_activation();
+			}
+			std::array<packet_record *, 64u> scratch{};
+			std::size_t released = 0u;
+			for (std::size_t turn = 0u; turn < 128u && released < offered; ++turn) {
+				for (const auto i : {first, 1u - first}) {
+					auto &source = domains[i];
+					auto &destination = domains[1u - i];
+					const auto count =
+						std::min(records.size() - next, source.active_available(rx_reserve[i]));
+					if (count != 0u) {
+						ASSERT_TRUE(source.reserve_active(count, rx_reserve[i]));
+						for (std::size_t j = 0u; j < count; ++j) {
+							source.commit_active(0u, &records[next++]);
+						}
+					}
+					source.service_active(
+						scratch, [&](const packet_work_key &key,
+							     std::span<packet_record *const> batch) noexcept {
+							if (key.phase == packet_work_phase::EXECUTE) {
+								released += batch.size();
+								source.release_active_reservation(batch.size());
+								return;
+							}
+							const auto requested =
+								std::min(batch.size(),
+									 destination.active_available(copy_reserve[i]));
+							const bool claimed =
+								destination.reserve_active(requested, copy_reserve[i]);
+							EXPECT_TRUE(claimed);
+							std::size_t accepted = 0u;
+							if (claimed) {
+								accepted = turn == 0u ? requested / 2u : requested;
+								destination.release_active_reservation(requested -
+												       accepted);
+								for (auto *record : batch.first(accepted)) {
+									destination.commit_active(1u, record);
+								}
+								source.release_active_reservation(accepted);
+							}
+							for (auto *record : batch.subspan(accepted)) {
+								source.commit_active(0u, record);
+							}
+						});
+				}
+			}
+			EXPECT_EQ(released, offered);
+			EXPECT_TRUE(domains[0].empty());
+			EXPECT_TRUE(domains[1].empty());
+		}
+	}
 }
 
 /** @brief Dequeued capacity stays occupied after callback return until foreign ownership finishes. */
@@ -631,6 +768,9 @@ TEST_F(WorkerPacketStagingTest, randomized_reference_preserves_capacity_and_key_
 		const std::size_t ready_prefix = ready.size();
 		for (std::size_t service = 0u; service < ready_prefix && remaining != 0u; ++service) {
 			const uint32_t key = ready.front();
+			if (service != 0u && pending[key].size() > remaining) {
+				break;
+			}
 			ready.pop_front();
 			const std::size_t count = std::min(remaining, pending[key].size());
 			expected_batch batch{key, {}};
@@ -812,6 +952,94 @@ TEST_F(WorkerPacketStagingTest, partial_startups_converge_under_the_same_record_
 	}
 }
 
+/** @brief Later work cannot split or bypass a waiting batch enlarged by the first callback. */
+TEST_F(WorkerPacketStagingTest, waiting_key_keeps_its_place_when_the_remainder_is_too_small)
+{
+	constexpr std::array<packet_work_key, 3> KEYS{{
+		{0u, packet_work_phase::EXECUTE, {}},
+		{1u, packet_work_phase::EXECUTE, {}},
+		{2u, packet_work_phase::EXECUTE, {}},
+	}};
+	const std::array<worker_packet_staging_domain, 1> domains{{{0u, 128u, std::nullopt, KEYS}}};
+	std::array<packet_record, 66> records{};
+	auto owner = worker_packet_staging::create(domains, numa_node_);
+	ASSERT_TRUE(owner.is_ok()) << owner.error().message();
+	test::packet_staging_cleanup cleanup(*owner.value());
+	auto &domain = owner.value()->domains().front();
+	// The middle key initially fits exactly. The first callback makes it one too large.
+	for (std::size_t i = 0; i < 65u; ++i) {
+		const uint32_t key = i == 0u ? 0u : (i == 64u ? 2u : 1u);
+		records[i].metadata.current_stage_instance = static_cast<uint16_t>(key);
+		ASSERT_TRUE(domain.reserve_active());
+		domain.commit_active(key, &records[i]);
+	}
+	std::array<packet_record *, 64> scratch{};
+	std::vector<std::pair<uint32_t, std::size_t>> visits;
+	visits.reserve(4);
+	const auto consume = [&](const packet_work_key &key, std::span<packet_record *const> batch) noexcept {
+		visits.emplace_back(key.stage_instance_index, batch.size());
+		if (key == KEYS[0]) {
+			batch.front()->metadata.current_stage_instance = 1u;
+			domain.commit_active(1u, batch.front());
+			return;
+		}
+		if (key == KEYS[1]) {
+			if (batch.size() == 64u) {
+				for (std::size_t i = 0; i < 63u; ++i) {
+					EXPECT_EQ(batch[i], &records[i + 1u]);
+				}
+				EXPECT_EQ(batch.back(), &records[0]);
+			} else {
+				EXPECT_EQ(batch.front(), &records.back());
+			}
+		} else {
+			EXPECT_EQ(batch.front(), &records[64]);
+		}
+		domain.release_active_reservation(batch.size());
+	};
+	domain.service_active(scratch, consume);
+	EXPECT_EQ(visits.size(), 1u);
+	// The deferred key now exceeds even a fresh budget. Its first 64 must run.
+	ASSERT_TRUE(domain.reserve_active());
+	records.back().metadata.current_stage_instance = 1u;
+	domain.commit_active(1u, &records.back());
+	domain.service_active(scratch, consume);
+	EXPECT_EQ(visits.size(), 2u);
+	domain.service_active(std::span(scratch).first(2u), consume);
+	EXPECT_EQ(visits, (decltype(visits){{0u, 1u}, {1u, 64u}, {2u, 1u}, {1u, 1u}}));
+	EXPECT_TRUE(domain.empty());
+}
+
+/** @brief One admission claims only the compatible prefix inside protected space, even after rotation. */
+TEST_F(WorkerPacketStagingTest, active_prefix_respects_live_protection_and_short_runs)
+{
+	constexpr std::array<packet_work_key, 1> KEYS{{{0u, packet_work_phase::RX_DELIVER, {}}}};
+	const std::array<worker_packet_staging_domain, 1> domains{{{0u, 8u, 8u, KEYS}}};
+	auto owner = worker_packet_staging::create(domains, numa_node_);
+	ASSERT_TRUE(owner.is_ok()) << owner.error().message();
+	auto &domain = owner.value()->domains().front();
+	for (unsigned role = 0; role < 2; ++role) {
+		std::size_t calls = 0;
+		const auto select = [&](std::size_t limit) noexcept {
+			++calls;
+			return std::min<std::size_t>(limit, 3u);
+		};
+		EXPECT_EQ(domain.reserve_active_prefix(0u, 0u, select), 0u);
+		EXPECT_EQ(domain.reserve_active_prefix(4u, 8u, select), 0u);
+		EXPECT_EQ(calls, 0u);
+		const auto first = domain.reserve_active_prefix(8u, 3u, select);
+		EXPECT_EQ(first, 3u);
+		const auto next = domain.reserve_active_prefix(8u, 3u, select);
+		EXPECT_EQ(next, 2u);
+		EXPECT_EQ(domain.reserve_active_prefix(1u, 3u, select), 0u);
+		EXPECT_EQ(calls, 2u);
+		EXPECT_EQ(domain.active_available(), 3u);
+		domain.release_active_reservation(first + next);
+		EXPECT_TRUE(domain.empty());
+		domain.rotate_after_activation();
+	}
+}
+
 /** @brief A counted reservation shares its bound with queued work and permits exact unused-prefix release. */
 TEST_F(WorkerPacketStagingTest, counted_reservations_preserve_shared_capacity)
 {
@@ -844,6 +1072,7 @@ TEST_F(WorkerPacketStagingTest, ownership_contradictions_fail_stop)
 	for (const auto violation : {staging_violation::ACTIVE_ROTATION, staging_violation::RESERVED_ROTATION,
 				     staging_violation::ABSENT_ROTATION, staging_violation::ABSENT_FUTURE_PREFIX,
 				     staging_violation::NON_RX_FUTURE, staging_violation::UNKNOWN_KEY,
+				     staging_violation::EXCESS_RUN, staging_violation::EMPTY_RUN,
 				     staging_violation::RECURSIVE_SERVICE, staging_violation::LIVE_DESTRUCTION}) {
 		SCOPED_TRACE(static_cast<int>(violation));
 		EXPECT_DEATH(violate_staging(numa_node_, violation), "");

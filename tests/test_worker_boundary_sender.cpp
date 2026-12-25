@@ -225,9 +225,9 @@ void drain_data(boundary_epoch_channel &channel, std::size_t expected_count)
 {
 	std::size_t retired = 0u;
 	const auto result =
-		channel.receive_data(common::runtime_sizing::PACKET_MAX_BURST_SIZE, [&](packet_record *) noexcept {
-			++retired;
-			return true;
+		channel.receive_data(common::runtime_sizing::PACKET_MAX_BURST_SIZE, [&](const auto &prefix) noexcept {
+			retired += prefix.size();
+			return prefix.size();
 		});
 	EXPECT_FALSE(result.sequence_exhausted);
 	EXPECT_EQ(result.transferred_count, expected_count);
@@ -278,9 +278,21 @@ void acknowledge(sender_test_owner &owner, const boundary_epoch_cut &cut)
 	owner.ledger->promote_future_epoch(TEST_FUTURE_EPOCH);
 	ASSERT_EQ(owner.channel->submit_ack({cut.next_epoch, cut.data_cut_sequence}),
 		  boundary_control_publication_result::PUBLISHED);
-	owner.sender->service_control();
+	owner.sender->service_acks();
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::OPEN);
 	EXPECT_EQ(owner.sender->open_epoch(0u), TEST_FUTURE_EPOCH);
+}
+
+/**
+ * @brief Give a single-output worker one seal opportunity.
+ * @param owner Exact production sender with ordinal zero.
+ * @return Whether its output could seal on this turn.
+ */
+bool seal_single_output(sender_test_owner &owner)
+{
+	worker_boundary_sender::cut_batch batch;
+	owner.sender->publish_cuts(std::array{0u}, true, batch);
+	return owner.sender->phase(0u) != boundary_epoch_sender_phase::DRAINING;
 }
 
 /**
@@ -295,7 +307,7 @@ void send_old_after_seal(int32_t numa_node)
 		std::_Exit(EXIT_SUCCESS);
 	}
 	begin_transition(owner);
-	if (!owner.sender->try_seal_after_old_work_drained()) {
+	if (!seal_single_output(owner)) {
 		std::_Exit(EXIT_SUCCESS);
 	}
 	packet_record record{};
@@ -335,7 +347,7 @@ void consume_mismatched_ack(int32_t numa_node)
 		std::_Exit(EXIT_SUCCESS);
 	}
 	begin_transition(owner);
-	if (!owner.sender->try_seal_after_old_work_drained()) {
+	if (!seal_single_output(owner)) {
 		std::_Exit(EXIT_SUCCESS);
 	}
 	const auto cut = consume_cut(*owner.channel);
@@ -343,7 +355,33 @@ void consume_mismatched_ack(int32_t numa_node)
 	    boundary_control_publication_result::PUBLISHED) {
 		std::_Exit(EXIT_SUCCESS);
 	}
-	owner.sender->service_control();
+	owner.sender->service_acks();
+	std::_Exit(EXIT_SUCCESS);
+}
+
+/**
+ * @brief An ACK cannot authenticate a CUT whose publication is still pending.
+ * @param numa_node Exact endpoint and DATA NUMA node.
+ */
+void acknowledge_pending_cut(int32_t numa_node)
+{
+	auto owner = make_sender(numa_node);
+	if (!owner) {
+		std::_Exit(EXIT_SUCCESS);
+	}
+	begin_transition(owner);
+	const boundary_epoch_cut filler{TEST_FUTURE_EPOCH + 1u, 0u};
+	for (std::size_t i = 0; i < common::runtime_sizing::BOUNDARY_CUT_RING_CAPACITY; ++i) {
+		if (owner.channel->submit_cut(filler) != boundary_control_publication_result::PUBLISHED) {
+			std::_Exit(EXIT_SUCCESS);
+		}
+	}
+	if (!seal_single_output(owner) || !owner.channel->has_pending_cut() || consume_cut(*owner.channel) != filler ||
+	    owner.channel->submit_ack({TEST_FUTURE_EPOCH, 0u}) != boundary_control_publication_result::PUBLISHED) {
+		std::_Exit(EXIT_SUCCESS);
+	}
+	// A free control slot now permits a retry. This earlier ACK must still fail.
+	owner.sender->service_acks();
 	std::_Exit(EXIT_SUCCESS);
 }
 
@@ -522,10 +560,12 @@ TEST(worker_boundary_sender, accepted_prefixes_allow_immediate_receiver_reclamat
 		while (retired < TOTAL) {
 			std::size_t count = 0u;
 			const auto received =
-				owner.channel->receive_data(local.size(), [&](packet_record *record) noexcept {
-					receiver_ledger->acquire(record->metadata.epoch);
-					local[count++] = record;
-					return true;
+				owner.channel->receive_data(local.size(), [&](const auto &prefix) noexcept {
+					for (std::size_t i = 0u; i < prefix.size(); ++i) {
+						receiver_ledger->acquire(prefix[i]->metadata.epoch);
+						local[count++] = prefix[i];
+					}
+					return count;
 				});
 			if (received.sequence_exhausted || received.transferred_count != count) {
 				std::terminate();
@@ -586,8 +626,7 @@ TEST(worker_boundary_sender, future_output_is_held_until_exact_ack)
 	EXPECT_EQ(owner.sender->try_send(0u, std::array{&record}), 1u);
 	EXPECT_EQ(owner.sender->held_size(0u), 1u);
 	EXPECT_EQ(owner.channel->data_enqueued_sequence(), 0u);
-	ASSERT_TRUE(owner.sender->try_seal_after_old_work_drained());
-	EXPECT_TRUE(owner.sender->outbound_sealed());
+	ASSERT_TRUE(seal_single_output(owner));
 	EXPECT_TRUE(owner.sender->all_cuts_published());
 	const auto cut = consume_cut(*owner.channel);
 	EXPECT_EQ(cut, (boundary_epoch_cut{TEST_FUTURE_EPOCH, 0u}));
@@ -634,7 +673,7 @@ TEST(worker_boundary_sender, full_hold_preserves_pointer_reservation_and_credit)
 	worker_epoch_ledger_snapshot observation{};
 	ASSERT_EQ(owner.ledger->try_read(observation), publication_read_result::AVAILABLE);
 	EXPECT_EQ(observation.future_unretired, 3u);
-	ASSERT_TRUE(owner.sender->try_seal_after_old_work_drained());
+	ASSERT_TRUE(seal_single_output(owner));
 	const auto cut = consume_cut(*owner.channel);
 	acknowledge(owner, cut);
 	EXPECT_EQ(owner.sender->service_held_output(1u), 1u);
@@ -656,17 +695,17 @@ TEST(worker_boundary_sender, old_credit_prevents_cut_and_zero_captures_every_exa
 	ASSERT_TRUE(owner);
 	owner.ledger->bind_future_epoch(TEST_FUTURE_EPOCH);
 	ASSERT_TRUE(owner.sender->begin_transition(TEST_TRANSITION_GENERATION, TEST_ACTIVE_EPOCH, TEST_FUTURE_EPOCH));
-	EXPECT_FALSE(owner.sender->try_seal_after_old_work_drained());
+	EXPECT_FALSE(seal_single_output(owner));
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::DRAINING);
 	owner.ledger->advance_source_epoch(TEST_FUTURE_EPOCH);
 	packet_record old_record{};
 	old_record.metadata.epoch = TEST_ACTIVE_EPOCH;
 	owner.ledger->acquire(TEST_ACTIVE_EPOCH);
-	EXPECT_FALSE(owner.sender->try_seal_after_old_work_drained());
+	EXPECT_FALSE(seal_single_output(owner));
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::DRAINING);
 	EXPECT_EQ(owner.sender->cut_sequence(0u), 0u);
 	EXPECT_EQ(owner.sender->try_send(0u, std::array{&old_record}), 1u);
-	EXPECT_TRUE(owner.sender->try_seal_after_old_work_drained());
+	EXPECT_TRUE(seal_single_output(owner));
 	EXPECT_EQ(owner.sender->cut_sequence(0u), 1u);
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::WAITING_ACK);
 	const auto cut = consume_cut(*owner.channel);
@@ -684,7 +723,7 @@ TEST(worker_boundary_sender, exact_duplicate_ack_is_idempotent_and_counted)
 	auto owner = make_sender(numa_node);
 	ASSERT_TRUE(owner);
 	begin_transition(owner);
-	ASSERT_TRUE(owner.sender->try_seal_after_old_work_drained());
+	ASSERT_TRUE(seal_single_output(owner));
 	const auto cut = consume_cut(*owner.channel);
 	ASSERT_TRUE(owner.ledger->preflight_promote_future_epoch(TEST_FUTURE_EPOCH).is_ok());
 	owner.ledger->promote_future_epoch(TEST_FUTURE_EPOCH);
@@ -692,8 +731,8 @@ TEST(worker_boundary_sender, exact_duplicate_ack_is_idempotent_and_counted)
 		  boundary_control_publication_result::PUBLISHED);
 	ASSERT_EQ(owner.channel->submit_ack({cut.next_epoch, cut.data_cut_sequence}),
 		  boundary_control_publication_result::PUBLISHED);
-	owner.sender->service_control();
-	owner.sender->service_control();
+	owner.sender->service_acks();
+	owner.sender->service_acks();
 	EXPECT_EQ(owner.sender->duplicate_ack_count(0u), 1u);
 	EXPECT_TRUE(owner.sender->all_gates_open());
 	boundary_sender_transition_snapshot publication{};
@@ -717,9 +756,8 @@ TEST(worker_boundary_sender, cut_pressure_retains_one_exact_pending_publication_
 	ASSERT_EQ(owner.channel->submit_cut(first_filler), boundary_control_publication_result::PUBLISHED);
 	ASSERT_EQ(owner.channel->submit_cut(second_filler), boundary_control_publication_result::PUBLISHED);
 
-	ASSERT_TRUE(owner.sender->try_seal_after_old_work_drained());
+	ASSERT_TRUE(seal_single_output(owner));
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::CUT_PENDING);
-	EXPECT_TRUE(owner.sender->outbound_sealed());
 	EXPECT_FALSE(owner.sender->all_cuts_published());
 	EXPECT_TRUE(owner.channel->has_pending_cut());
 	owner.sender->publish_transport();
@@ -729,7 +767,13 @@ TEST(worker_boundary_sender, cut_pressure_retains_one_exact_pending_publication_
 	EXPECT_EQ(observation.pending_cut_sequence, 0u);
 
 	EXPECT_EQ(consume_cut(*owner.channel), first_filler);
-	owner.sender->service_control();
+	owner.sender->service_acks();
+	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::CUT_PENDING);
+	// The exact prefix was sealed earlier. Fresh local credit must not block its retry.
+	owner.ledger->acquire(TEST_ACTIVE_EPOCH);
+	worker_boundary_sender::cut_batch retry;
+	owner.sender->publish_cuts(std::array{0u}, false, retry);
+	owner.ledger->retire(TEST_ACTIVE_EPOCH);
 	EXPECT_EQ(owner.sender->phase(0u), boundary_epoch_sender_phase::WAITING_ACK);
 	EXPECT_TRUE(owner.sender->all_cuts_published());
 	EXPECT_FALSE(owner.channel->has_pending_cut());
@@ -755,7 +799,7 @@ TEST(worker_boundary_sender, data_pressure_preserves_held_ownership_and_control_
 		owner.ledger->acquire(TEST_FUTURE_EPOCH);
 		ASSERT_EQ(owner.sender->try_send(0u, std::array{&record}), 1u);
 	}
-	ASSERT_TRUE(owner.sender->try_seal_after_old_work_drained());
+	ASSERT_TRUE(seal_single_output(owner));
 	const auto cut = consume_cut(*owner.channel);
 	acknowledge(owner, cut);
 	EXPECT_EQ(owner.sender->service_held_output(1u), 1u);
@@ -764,7 +808,7 @@ TEST(worker_boundary_sender, data_pressure_preserves_held_ownership_and_control_
 	EXPECT_EQ(owner.sender->held_size(0u), 1u);
 	ASSERT_EQ(owner.channel->submit_ack({cut.next_epoch, cut.data_cut_sequence}),
 		  boundary_control_publication_result::PUBLISHED);
-	owner.sender->service_control();
+	owner.sender->service_acks();
 	EXPECT_EQ(owner.sender->duplicate_ack_count(0u), 1u);
 	drain_data(*owner.channel, 2u);
 	EXPECT_EQ(owner.sender->service_held_output(1u), 1u);
@@ -772,8 +816,18 @@ TEST(worker_boundary_sender, data_pressure_preserves_held_ownership_and_control_
 	drain_data(*owner.channel, 1u);
 }
 
-/** @brief Seal every edge atomically and release held work in bounded round-robin order. */
-TEST(worker_boundary_sender, multiboundary_seal_and_hold_service_are_all_or_none_and_round_robin)
+/** @brief Relative position of the first CUT and ACK in a two-output transition. */
+enum class publication_order : uint8_t {
+	TOGETHER,   ///< Both groups become eligible together.
+	RETRY,	    ///< The first publication is pending when the second becomes eligible.
+	EARLY_ACK,  ///< The first group is acknowledged while the second is draining.
+};
+
+/**
+ * @brief Exercise independent closure and ordered hold service.
+ * @param order Control traffic relative to the second group's last old input.
+ */
+void exercise_output_groups(publication_order order)
 {
 	const int32_t numa_node = test_numa_node();
 	ASSERT_GE(numa_node, 0);
@@ -827,7 +881,8 @@ TEST(worker_boundary_sender, multiboundary_seal_and_hold_service_are_all_or_none
 	ledger->acquire(TEST_ACTIVE_EPOCH);
 	ASSERT_EQ(sender->try_send(0u, std::array{&old_record}), 1u);
 	ledger->acquire(TEST_ACTIVE_EPOCH);
-	EXPECT_FALSE(sender->try_seal_after_old_work_drained());
+	worker_boundary_sender::cut_batch blocked;
+	sender->publish_cuts(std::array{0u, 1u}, true, blocked);
 	EXPECT_EQ(sender->phase(0u), boundary_epoch_sender_phase::DRAINING);
 	EXPECT_EQ(sender->phase(1u), boundary_epoch_sender_phase::DRAINING);
 	EXPECT_EQ(sender->cut_sequence(0u), 0u);
@@ -840,18 +895,70 @@ TEST(worker_boundary_sender, multiboundary_seal_and_hold_service_are_all_or_none
 		ledger->acquire(TEST_FUTURE_EPOCH);
 		ASSERT_EQ(sender->try_send(static_cast<uint32_t>(index), std::array{&future_records[index]}), 1u);
 	}
-	ASSERT_TRUE(sender->try_seal_after_old_work_drained());
+	const boundary_epoch_cut filler{TEST_FUTURE_EPOCH + 2u, 1u};
+	if (order == publication_order::RETRY) {
+		for (std::size_t i = 0; i < common::runtime_sizing::BOUNDARY_CUT_RING_CAPACITY; ++i) {
+			ASSERT_EQ(channels.front()->submit_cut(filler), boundary_control_publication_result::PUBLISHED);
+		}
+	}
+	worker_boundary_sender::cut_batch batch;
+	sender->publish_cuts(std::array{0u}, true, batch);
+	sender->publish_cuts(std::array{1u}, order == publication_order::TOGETHER, batch);
+	if (order != publication_order::TOGETHER) {
+		EXPECT_EQ(sender->phase(1u), boundary_epoch_sender_phase::DRAINING);
+		EXPECT_FALSE(sender->all_cuts_published());
+	}
+	if (order == publication_order::EARLY_ACK) {
+		const auto early = consume_cut(*channels.front());
+		EXPECT_EQ(early.data_cut_sequence, 1u);
+		ASSERT_EQ(channels.front()->submit_ack({early.next_epoch, early.data_cut_sequence}),
+			  boundary_control_publication_result::PUBLISHED);
+		sender->service_acks();
+		EXPECT_EQ(sender->phase(0u), boundary_epoch_sender_phase::OPEN);
+		EXPECT_EQ(sender->phase(1u), boundary_epoch_sender_phase::DRAINING);
+		EXPECT_FALSE(sender->all_gates_open());
+		EXPECT_EQ(sender->service_held_output(1u), 0u);
+		EXPECT_EQ(channels.front()->data_enqueued_sequence(), 1u);
+
+		// An unrelated old arrival delays the second seal without reopening the first.
+		ledger->acquire(TEST_ACTIVE_EPOCH);
+		worker_boundary_sender::cut_batch occupied;
+		sender->publish_cuts(std::array{1u}, true, occupied);
+		EXPECT_EQ(sender->phase(1u), boundary_epoch_sender_phase::DRAINING);
+		ledger->retire(TEST_ACTIVE_EPOCH);
+		worker_boundary_sender::cut_batch next_turn;
+		sender->publish_cuts(std::array{1u}, true, next_turn);
+	} else if (order == publication_order::RETRY) {
+		EXPECT_EQ(sender->phase(0u), boundary_epoch_sender_phase::CUT_PENDING);
+		for (std::size_t i = 0; i < common::runtime_sizing::BOUNDARY_CUT_RING_CAPACITY; ++i) {
+			EXPECT_EQ(consume_cut(*channels.front()), filler);
+		}
+		worker_boundary_sender::cut_batch next_turn;
+		sender->publish_cuts(std::array{0u}, true, next_turn);
+		sender->publish_cuts(std::array{1u}, true, next_turn);
+	}
+	EXPECT_TRUE(sender->all_cuts_published());
+	boundary_sender_transition_snapshot a{}, b{};
+	ASSERT_EQ(sender->try_read_transition(0u, a), publication_read_result::AVAILABLE);
+	ASSERT_EQ(sender->try_read_transition(1u, b), publication_read_result::AVAILABLE);
+	EXPECT_NE(a.cut_published_monotonic_ns, 0u);
+	EXPECT_LE(a.cut_published_monotonic_ns, b.cut_published_monotonic_ns);
 	EXPECT_EQ(sender->cut_sequence(0u), 1u);
 	EXPECT_EQ(sender->cut_sequence(1u), 0u);
-	for (std::size_t index = 0u; index < channels.size(); ++index) {
-		const auto cut = consume_cut(*channels[index]);
-		EXPECT_EQ(cut.data_cut_sequence, index == 0u ? 1u : 0u);
-		ASSERT_EQ(channels[index]->submit_ack({cut.next_epoch, cut.data_cut_sequence}),
+	if (order != publication_order::EARLY_ACK) {
+		EXPECT_EQ(a.cut_published_monotonic_ns, b.cut_published_monotonic_ns);
+		const auto first = consume_cut(*channels.front());
+		EXPECT_EQ(first.data_cut_sequence, 1u);
+		ASSERT_EQ(channels.front()->submit_ack({first.next_epoch, first.data_cut_sequence}),
 			  boundary_control_publication_result::PUBLISHED);
 	}
+	const auto late = consume_cut(*channels.back());
+	EXPECT_EQ(late.data_cut_sequence, 0u);
+	ASSERT_EQ(channels.back()->submit_ack({late.next_epoch, late.data_cut_sequence}),
+		  boundary_control_publication_result::PUBLISHED);
 	ASSERT_TRUE(ledger->preflight_promote_future_epoch(TEST_FUTURE_EPOCH).is_ok());
 	ledger->promote_future_epoch(TEST_FUTURE_EPOCH);
-	sender->service_control();
+	sender->service_acks();
 	EXPECT_TRUE(sender->all_gates_open());
 	EXPECT_EQ(sender->service_held_output(1u), 1u);
 	EXPECT_EQ(channels[0]->data_enqueued_sequence(), 2u);
@@ -863,6 +970,19 @@ TEST(worker_boundary_sender, multiboundary_seal_and_hold_service_are_all_or_none
 	drain_data(*channels[1], 1u);
 }
 
+/** @brief Independent outputs published on the same turn share one timestamp. */
+TEST(worker_boundary_sender, independent_groups_share_the_cut_sample_and_preserve_hold_order)
+{
+	exercise_output_groups(publication_order::TOGETHER);
+	exercise_output_groups(publication_order::RETRY);
+}
+
+/** @brief A matching early ACK cannot release future DATA before local activation. */
+TEST(worker_boundary_sender, acknowledged_group_waits_for_local_activation)
+{
+	exercise_output_groups(publication_order::EARLY_ACK);
+}
+
 /** @brief Fail stop on wrong epochs, ACK mismatch, overlap, and active teardown. */
 TEST(worker_boundary_sender, exactness_and_live_lifetime_violations_fail_stop)
 {
@@ -871,6 +991,7 @@ TEST(worker_boundary_sender, exactness_and_live_lifetime_violations_fail_stop)
 	EXPECT_DEATH(send_old_after_seal(numa_node), "");
 	EXPECT_DEATH(send_unrelated_epoch(numa_node), "");
 	EXPECT_DEATH(consume_mismatched_ack(numa_node), "");
+	EXPECT_DEATH(acknowledge_pending_cut(numa_node), "");
 	EXPECT_DEATH(begin_overlapping_transition(numa_node), "");
 	EXPECT_DEATH(destroy_active_sender(numa_node), "");
 	EXPECT_DEATH(service_oversized_hold_budget(numa_node), "");

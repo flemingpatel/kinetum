@@ -172,6 +172,74 @@ class spsc_ring_core final : private spsc_capacity_owner<StaticCapacity> {
     public:
 	using storage_type = spsc_storage<T>;  ///< Uninitialized backing-slot representation.
 
+	/** @brief Read-only FIFO borrow valid only within the consumer callback, including across wrap. */
+	class read_prefix final {
+		friend class spsc_ring_core;
+
+	    public:
+		/** @brief A borrow cannot be copied out of its admission call. */
+		read_prefix(const read_prefix &) = delete;
+		/** @brief Keep the acquired range fixed throughout admission. */
+		read_prefix &operator=(const read_prefix &) = delete;
+
+		/** @return Number of published elements available to this callback. */
+		[[nodiscard]] std::size_t size() const noexcept
+		{
+			return count_;
+		}
+
+		/** @param index Zero-based FIFO position. @return The live element within this borrow. */
+		[[nodiscard]] const T &operator[](std::size_t index) const noexcept
+		{
+			if (index >= count_) {
+				std::terminate();
+			}
+			return *slot_(index);
+		}
+
+		/** @param count Leading elements to expose. @return A narrower borrow with the same lifetime. */
+		[[nodiscard]] read_prefix first(std::size_t count) const noexcept
+		{
+			if (count > count_) {
+				std::terminate();
+			}
+			return read_prefix(*this, count);
+		}
+
+	    private:
+		/**
+		 * @param owner Ring whose sole consumer is acquiring this prefix.
+		 * @param maximum Upper bound on the number of published values to borrow.
+		 */
+		read_prefix(spsc_ring_core &owner, std::size_t maximum) noexcept
+			: owner_(owner)
+			, tail_(owner.tail_.load(std::memory_order_relaxed))
+			, count_(std::min(maximum, owner.consumer_available_(tail_, maximum)))
+		{
+		}
+
+		/**
+		 * @param source Acquired range whose cursor observations remain valid.
+		 * @param count Checked length of its leading subrange.
+		 */
+		read_prefix(const read_prefix &source, std::size_t count) noexcept
+			: owner_(source.owner_)
+			, tail_(source.tail_)
+			, count_(count)
+		{
+		}
+
+		/** @param index Checked FIFO offset. @return Live slot for the core's move and retirement work. */
+		[[nodiscard]] T *slot_(std::size_t index) const noexcept
+		{
+			return owner_.slot_((tail_ + index) & owner_.mask_());
+		}
+
+		spsc_ring_core &owner_;	   ///< Ring retaining the live slots.
+		const std::size_t tail_;   ///< First consumer sequence.
+		const std::size_t count_;  ///< Acquired extent.
+	};
+
 	/**
 	 * @brief Bind one static-capacity core to exact uninitialized storage.
 	 *
@@ -345,7 +413,7 @@ class spsc_ring_core final : private spsc_capacity_owner<StaticCapacity> {
 		requires std::is_nothrow_move_assignable_v<T>
 	{
 		std::size_t index = 0u;
-		return consume_prefix_(max_count, [&](T &value) noexcept {
+		return consume_each_(max_count, [&](T &value) noexcept {
 			out[index++] = std::move(value);
 			return true;
 		});
@@ -367,8 +435,32 @@ class spsc_ring_core final : private spsc_capacity_owner<StaticCapacity> {
 		requires(std::is_nothrow_invocable_r_v<bool, accept_type &, const T &> &&
 			 std::is_nothrow_destructible_v<T>)
 	{
-		return consume_prefix_(max_count,
-				       [&](T &value) noexcept { return std::invoke(accept, std::as_const(value)); });
+		return consume_each_(max_count,
+				     [&](T &value) noexcept { return std::invoke(accept, std::as_const(value)); });
+	}
+
+	/**
+	 * @brief Admit a counted run before ending any of its element lifetimes.
+	 * @param max_count Maximum published elements to borrow.
+	 * @param accept Nonthrowing callback returning exactly the accepted prefix length.
+	 * @return Number retired before the single consumer publication.
+	 */
+	template <typename accept_type>
+	[[nodiscard]] std::size_t consume_batch(std::size_t max_count, accept_type &&accept) noexcept
+		requires(std::is_nothrow_invocable_v<accept_type &, const read_prefix &> &&
+			 std::is_same_v<std::invoke_result_t<accept_type &, const read_prefix &>, std::size_t> &&
+			 std::is_nothrow_destructible_v<T>)
+	{
+		return consume_prefix_(max_count, [&](const read_prefix &prefix) noexcept {
+			const auto count = std::invoke(accept, prefix);
+			if (count > prefix.size()) {
+				std::terminate();
+			}
+			for (std::size_t index = 0; index < count; ++index) {
+				std::destroy_at(prefix.slot_(index));
+			}
+			return count;
+		});
 	}
 
 	/**
@@ -509,34 +601,49 @@ class spsc_ring_core final : private spsc_capacity_owner<StaticCapacity> {
 	}
 
 	/**
-	 * @brief Share prefix lifetime and publication arithmetic across consumer APIs.
+	 * @brief Retire each accepted element before invoking the next scalar callback.
 	 * @tparam consume_type Nonthrowing callback that may move an accepted value.
 	 * @param max_count Maximum number of elements considered.
 	 * @param consume Accepts the next value or refuses it without changing it.
 	 * @return Exact consumed prefix; no later value bypasses a refusal.
 	 */
 	template <typename consume_type>
-	[[nodiscard]] std::size_t consume_prefix_(std::size_t max_count, consume_type &&consume) noexcept
+	[[nodiscard]] std::size_t consume_each_(std::size_t max_count, consume_type &&consume) noexcept
 	{
 		static_assert(std::is_nothrow_invocable_r_v<bool, consume_type &, T &>);
+		return consume_prefix_(max_count, [&](const read_prefix &prefix) noexcept {
+			std::size_t count = 0u;
+			while (count < prefix.size()) {
+				T *slot = prefix.slot_(count);
+				if (!std::invoke(consume, *slot)) {
+					break;
+				}
+				std::destroy_at(slot);
+				++count;
+			}
+			return count;
+		});
+	}
+
+	/**
+	 * @brief Acquire a bounded range and publish its retired prefix exactly once.
+	 * @param max_count Maximum number considered; zero does not inspect the ring.
+	 * @param consume Core operation that completes all accepted element lifetimes.
+	 * @return Retired count, or zero without tail publication.
+	 */
+	template <typename consume_type>
+	[[nodiscard]] std::size_t consume_prefix_(std::size_t max_count, consume_type &&consume) noexcept
+	{
 		if (max_count == 0u) {
 			return 0u;
 		}
-		const std::size_t tail = tail_.load(std::memory_order_relaxed);
-		const std::size_t available = consumer_available_(tail, max_count);
-		const std::size_t limit = std::min(max_count, available);
-		const std::size_t mask = mask_();
-		std::size_t consumed = 0u;
-		while (consumed < limit) {
-			T *slot = slot_((tail + consumed) & mask);
-			if (!std::invoke(consume, *slot)) {
-				break;
-			}
-			std::destroy_at(slot);
-			++consumed;
+		const read_prefix prefix(*this, max_count);
+		if (prefix.size() == 0u) {
+			return 0u;
 		}
+		const std::size_t consumed = consume(prefix);
 		if (consumed != 0u) {
-			tail_.store(tail + consumed, std::memory_order_release);
+			tail_.store(prefix.tail_ + consumed, std::memory_order_release);
 		}
 		return consumed;
 	}
@@ -1039,6 +1146,8 @@ class spsc_ring_view {
     public:
 	using value_type = T;  ///< Stored element type.
 
+	using read_prefix = typename detail::spsc_ring_core<T, 0>::read_prefix;	 ///< Callback-local FIFO borrow.
+
 	/**
 	 * @brief Bind exact caller-owned storage without allocating.
 	 *
@@ -1141,6 +1250,21 @@ class spsc_ring_view {
 	{
 		return core_.consume_prefix(count, std::forward<accept_type>(accept));
 	}
+	/**
+	 * @brief Offer the acquired FIFO prefix once for counted admission.
+	 * @param count Maximum elements to inspect. An empty offer invokes nothing.
+	 * @param accept Nonthrowing callback taking a read-only prefix and returning a
+	 *        size_t count. It finishes ownership work before returning and cannot
+	 *        retain the borrow, reenter the ring or invoke foreign callbacks.
+	 * @return Number retired. The first refused element and its suffix remain live.
+	 */
+	template <typename accept_type>
+	[[nodiscard]] std::size_t consume_batch(std::size_t count, accept_type &&accept) noexcept
+		requires requires(detail::spsc_ring_core<T, 0> &ring) { ring.consume_batch(count, accept); }
+	{
+		return core_.consume_batch(count, accept);
+	}
+
 	/**
 	 * @brief Borrow the current front value without consuming it.
 	 *
@@ -1825,6 +1949,12 @@ class work_queue_view {
 		slot->~T();
 		indices_.commit_pop();
 		return true;
+	}
+
+	/** @return First value until the next owner mutation, or null for an empty queue. */
+	[[nodiscard]] KINETUM_ALWAYS_INLINE const T *front() noexcept
+	{
+		return empty() ? nullptr : slot_(indices_.consumer_slot());
 	}
 
 	/**

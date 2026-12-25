@@ -52,6 +52,7 @@ using common::status;
 using common::status_code;
 using common::status_or;
 using google::protobuf::Descriptor;
+using kinetum::transition::core::v1::ZeroCopyShareConfig;
 
 /** @brief Private generated-payload canonicalizer signature. */
 using canonicalize_payload_fn = status_or<std::string> (*)(const google::protobuf::Any &configuration);
@@ -78,6 +79,10 @@ constexpr steering_capability_mask NONE_AND_RSS_STEERING =
 
 /** Exact order-contractual RSS field sequence implemented by the DPDK contract. */
 constexpr std::array<std::string_view, 2> DPDK_RSS_HASH_FIELDS{"ipv4", "udp"};
+/** Ordered transport fields for IPv4 steering with both TCP and UDP. */
+constexpr std::array<std::string_view, 3> DPDK_RSS_UDP_TCP{"ipv4", "udp", "tcp"};
+/** Exact field sequences offered by the DPDK driver. */
+constexpr std::array<std::span<const std::string_view>, 2> DPDK_RSS_SEQUENCES{DPDK_RSS_HASH_FIELDS, DPDK_RSS_UDP_TCP};
 
 /** Maximum bounded exact RSS key accepted before native device proof. */
 constexpr uint32_t MAX_DPDK_RSS_KEY_BYTES = 128;
@@ -651,7 +656,7 @@ constexpr std::array<provider_contract_row, 8> CONTRACT_ROWS{
 				NIC_DMA_ACCESS,
 				RX_TX_DIRECTIONS,
 				NONE_AND_RSS_STEERING,
-				DPDK_RSS_HASH_FIELDS,
+				DPDK_RSS_SEQUENCES,
 				MAX_DPDK_RSS_KEY_BYTES,
 				false,
 				static_cast<uint32_t>(std::numeric_limits<uint16_t>::max()) - 1u,
@@ -722,9 +727,8 @@ constexpr std::array<provider_contract_row, 8> CONTRACT_ROWS{
 			{},
 			{},
 		},
-		&canonicalize_typed_payload<kinetum::transition::core::v1::ZeroCopyShareConfig,
-					    normalize_empty_contract<kinetum::transition::core::v1::ZeroCopyShareConfig>>,
-		&message_descriptor<kinetum::transition::core::v1::ZeroCopyShareConfig>,
+		&canonicalize_typed_payload<ZeroCopyShareConfig, normalize_empty_contract<ZeroCopyShareConfig>>,
+		&message_descriptor<ZeroCopyShareConfig>,
 	},
 	provider_contract_row{
 		provider_contract_descriptor{

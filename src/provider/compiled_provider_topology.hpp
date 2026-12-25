@@ -333,6 +333,8 @@ struct compiled_provider_stage_instance {
 	std::optional<uint32_t> active_origin_storage_domain_index;  ///< Exact active-origin owner domain.
 	std::vector<uint32_t> reachable_storage_domain_indices;	     ///< Finite fixed-point domain set.
 	compiled_stage_dispatch_mode dispatch_mode{compiled_stage_dispatch_mode::TERMINAL};  ///< Routing algorithm.
+	/** Protected admissions in reachable domain order. */
+	std::vector<uint32_t> admission_reserves{};
 	std::vector<compiled_stage_route> packet_routes;	   ///< Authored fan-out order or total priority order.
 	std::vector<uint16_t> pull_source_stage_instance_indices;  ///< Active sources this stage may pull.
 };
@@ -352,6 +354,7 @@ struct compiled_provider_io_stream {
 	uint32_t driver_queue_id{0};			  ///< Driver-local queue identity.
 	uint32_t descriptor_count{0};			  ///< Exact queue descriptor population.
 	std::optional<uint32_t> steering_profile_index;	  ///< Exact steering profile when present.
+	uint32_t admission_reserve{0};			  ///< Protected slots before RX delivery in either role.
 
 	/**
 	 * @brief Borrow this queue's exact RX allocation or TX admission domain indices.
@@ -374,6 +377,25 @@ struct compiled_traffic_steering_profile {
 	std::vector<std::string> hash_fields;			    ///< Order-contractual exact field set.
 	std::string hash_key;					    ///< Exact deterministic key bytes.
 	std::vector<uint32_t> io_stream_indices;		    ///< Exact sorted governed stream set.
+};
+
+/** @brief Immutable context reached by a queue and its receiving worker. */
+struct compiled_receive_location {
+	uint32_t context{INVALID_COMPILED_PROVIDER_INDEX};  ///< Module-scoped context ordinal.
+	bool on_receiver{false};			    ///< The context and RX queue have the same worker.
+};
+
+/** @brief Complete mapping in driver queue order for a single upstream port. */
+struct compiled_receive_input {
+	uint32_t port_index{};				   ///< Exact logical input.
+	std::vector<compiled_receive_location> locations;  ///< Dense driver queue mapping.
+};
+
+/** @brief One stage's complete, deployment-fixed receive view. */
+struct compiled_receive_affinity {
+	uint32_t reference_input{INVALID_COMPILED_PROVIDER_INDEX};  ///< Index within the upstream set.
+	std::vector<uint32_t> contexts;				    ///< Borrowing module contexts.
+	std::vector<compiled_receive_input> inputs;		    ///< All upstream ports in compact order.
 };
 
 /** @brief Complete generation-fixed population sharing one module configuration. */
@@ -407,6 +429,7 @@ struct compiled_storage_transition {
 	storage_transition_projection capabilities{};	///< Exact ownership/copy semantics.
 	uint32_t staging_capacity{0};			///< Bounded destination credits for copy.
 	std::optional<int32_t> staging_numa_node;	///< Exact host staging placement when required.
+	uint32_t admission_reserve{0};			///< Destination protection for a storage copy.
 };
 
 /** @brief One external fact assigned to exactly one proof phase. */
@@ -442,6 +465,21 @@ struct compiled_provider_worker_schedule {
 	 * reconstructs ownership from plan records.
 	 */
 	std::vector<uint32_t> tx_stream_index_by_logical_port;
+
+	/** @brief Per-role capacity and rotation requirements for one worker and storage domain. */
+	struct staging_roles {
+		uint32_t capacity;  ///< Per-role capacity charged to the storage budget.
+		bool future;	    ///< A second role receives new arrivals before activation.
+	};
+
+	/**
+	 * @brief Use the same staging capacity for sizing, progress and materialization.
+	 * @param worker Transition participant owning this schedule.
+	 * @param domain Compact storage domain index.
+	 * @return Exact role shape for this worker and storage domain.
+	 */
+	[[nodiscard]] staging_roles staging_for(const common::compiled_transition_worker &worker,
+						uint32_t domain) const noexcept;
 };
 
 /**
@@ -481,6 +519,7 @@ struct compiled_provider_topology {
 	std::vector<compiled_provider_io_stream> io_streams;			///< Sorted executable streams.
 	std::vector<compiled_traffic_steering_profile> steering_profiles;	///< Sorted steering profiles.
 	std::vector<compiled_module_context_domain> module_context_domains;	///< Sorted exact context populations.
+	std::vector<compiled_receive_affinity> receive_affinities;		///< Requested arrival queries.
 	std::vector<compiled_storage_transition> storage_transitions;		///< Sorted transitions.
 	std::vector<compiled_provider_worker_schedule> worker_schedules;	///< Indexed worker schedules.
 	std::vector<compiled_provider_host_requirement> host_requirements;	///< Stable phase/fact order.

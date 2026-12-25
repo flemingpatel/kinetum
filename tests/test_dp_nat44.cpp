@@ -43,8 +43,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/dp/dp_engine.hpp"
 #include <kinetum/algo/net.hpp>
+#include "src/dp/dp_engine.hpp"
 #include "tests/module_abi_test_harness.hpp"
 #include "tests/packet_record_test_harness.hpp"
 #include "tests/packet_runtime_test_fixture.hpp"
@@ -58,6 +58,10 @@
 #ifndef KINETUM_NAT44_MODULE_PATH
 #error "KINETUM_NAT44_MODULE_PATH must be defined by CMake"
 #endif
+
+/** Single-address pool shared by the checksum and return-ownership cases. */
+constexpr char TEST_PUBLIC_POOL[] =
+	R"({"pools":[{"public_ip_ranges":["192.0.2.1-192.0.2.1"],"port_min":40000,"port_max":40010}]})";
 
 /** @brief Explicit lifecycle-memory contract for each NAT44 module fixture. */
 constexpr kinetum::test::module_test_resource_contract TEST_MODULE_RESOURCES{
@@ -120,7 +124,7 @@ TEST(dp_nat44, selector_uses_port_residues_with_exact_permitted_membership)
 	std::array<uint32_t, KINETUM_MAX_BURST> selected{};
 	const std::array<uint32_t, 2u> permitted{0u, 2u};
 	const uint64_t bitmap = 5u;
-	const kinetum_context_selection_targets targets{3u, 2u, permitted.data(), &bitmap};
+	const kinetum_context_selection_targets targets{3u, 2u, permitted.data(), &bitmap, nullptr};
 	uint64_t expected = 0u;
 	for (uint16_t lane = 0u; lane < batch.count; ++lane) {
 		batch.src_ip[lane] = UINT32_C(0x08080808);
@@ -141,8 +145,8 @@ TEST(dp_nat44, selector_uses_port_residues_with_exact_permitted_membership)
 	}
 }
 
-/** @brief Original tuples select consistently across ingress queues, while fragments ignore ports. */
-TEST(dp_nat44, selector_is_independent_of_rss_and_classifies_portless_input)
+/** @brief Without a receive view, tuple selection ignores the ingress queue and excludes fragment ports. */
+TEST(dp_nat44, unbound_selector_preserves_tuple_ownership_across_inputs)
 {
 	auto module_or = kinetum::test::exact_module_test_context::create("kinetum.nat44", KINETUM_NAT44_MODULE_PATH,
 									  TEST_MODULE_RESOURCES, "nat0@lane_0");
@@ -156,7 +160,7 @@ TEST(dp_nat44, selector_is_independent_of_rss_and_classifies_portless_input)
 	std::array<uint32_t, KINETUM_MAX_BURST> second{};
 	const std::array<uint32_t, 2u> permitted{1u, 3u};
 	const uint64_t bitmap = 10u;
-	const kinetum_context_selection_targets targets{4u, 2u, permitted.data(), &bitmap};
+	const kinetum_context_selection_targets targets{4u, 2u, permitted.data(), &bitmap, nullptr};
 	for (uint16_t lane = 0u; lane < batch.count; ++lane) {
 		batch.src_ip[lane] = UINT32_C(0x0a000001);
 		batch.dst_ip[lane] = UINT32_C(0x08080808);
@@ -188,20 +192,68 @@ TEST(dp_nat44, selector_is_independent_of_rss_and_classifies_portless_input)
 	EXPECT_EQ(first, second);
 }
 
+/** @brief The reference selects originals even on a second WAN, while replies always use the port owner. */
+TEST(dp_nat44, reference_location_selects_only_permitted_owners_for_covered_originals)
+{
+	auto module_or = kinetum::test::exact_module_test_context::create("kinetum.nat44", KINETUM_NAT44_MODULE_PATH,
+									  TEST_MODULE_RESOURCES, "nat0@lane_0");
+	ASSERT_TRUE(module_or.is_ok()) << module_or.error().message();
+	auto module = std::move(module_or).value();
+	const auto select = module->descriptor().select_contexts;
+	ASSERT_NE(select, nullptr);
+	ASSERT_NE(module->descriptor().flags & KINETUM_MOD_F_RECEIVE_AFFINITY, 0u);
+	const std::array<uint32_t, 2> allowed{0u, 2u};
+	const uint64_t bitmap = 5u;
+	kinetum_receive_affinity view{};
+	view.input_count = 2u;
+	view.reference_input = 1u;
+	view.locate = [](const void *, uint32_t input, const kinetum_flow_tuple4 *tuple) -> kinetum_receive_location {
+		if (tuple->protocol == 6u) {
+			return {UINT32_MAX, 0u};
+		}
+		return {input == 0u ? 0u : static_cast<uint32_t>(tuple->src_port % 3u), 0u};
+	};
+	kinetum_context_selection_targets targets{3u, 2u, allowed.data(), &bitmap, nullptr};
+	kinetum_context_selection_batch batch{};
+	batch.count = 5u;
+	for (uint16_t i = 0u; i < batch.count; ++i) {
+		batch.src_ip[i] = UINT32_C(0x0a000001);
+		batch.dst_ip[i] = UINT32_C(0xc6336409);
+		batch.src_port[i] = 10001u;
+		batch.dst_port[i] = 9999u;
+		batch.proto[i] = 17u;
+		batch.platform_flags[i] = KINETUM_PKT_F_L3_IPV4 | KINETUM_PKT_F_L4_UDP;
+	}
+	batch.input_port[1] = 1u;
+	batch.src_port[2] = 10000u;
+	batch.proto[3] = 6u;
+	batch.platform_flags[3] = KINETUM_PKT_F_L3_IPV4 | KINETUM_PKT_F_L4_TCP;
+	batch.src_ip[4] = UINT32_C(0xc6336409);
+	batch.dst_ip[4] = UINT32_C(0xc0000202);
+	batch.dst_port[4] = 44178u;
+	std::array<uint32_t, KINETUM_MAX_BURST> selected{};
+	ASSERT_EQ(select(&batch, &targets, selected.data()), 31u);
+	const auto uncovered = selected[3];
+	targets.receive_affinity = &view;
+	EXPECT_EQ(select(&batch, &targets, selected.data()), 27u);
+	EXPECT_EQ(selected[0], 2u);
+	EXPECT_EQ(selected[1], 2u);
+	EXPECT_EQ(selected[3], uncovered);
+	EXPECT_EQ(selected[4], 0u);
+}
+
 /** @brief Incremental endpoint updates preserve TCP zero and encode a computed UDP zero as all ones. */
 TEST(dp_nat44, translated_checksum_zero_obeys_transport_semantics)
 {
+	constexpr char CONFIG[] =
+		R"({"pools":[{"public_ip_ranges":["203.0.113.10-203.0.113.10"],"port_min":40000,"port_max":40010}]})";
 	for (const bool udp : {false, true}) {
 		SCOPED_TRACE(udp);
 		auto module_or = kinetum::test::exact_module_test_context::create(
 			"kinetum.nat44", KINETUM_NAT44_MODULE_PATH, TEST_MODULE_RESOURCES, "nat0@lane_0");
 		ASSERT_TRUE(module_or.is_ok()) << module_or.error().message();
 		auto module = std::move(module_or).value();
-		ASSERT_TRUE(
-			module->prepare_and_activate(
-				      1u,
-				      R"({"pools":[{"public_ip_ranges":["203.0.113.10-203.0.113.10"],"port_min":40000,"port_max":40010}]})")
-				.is_ok());
+		ASSERT_TRUE(module->prepare_and_activate(1u, CONFIG).is_ok());
 		const std::size_t checksum_offset = udp ? 6u : 16u;
 		const std::size_t header_size = udp ? 8u : 20u;
 		const std::size_t packet_size = wire_offsets::UDP_HDR_START + header_size + 2u;
@@ -264,11 +316,7 @@ TEST(dp_nat44, incremental_translation_does_not_repair_invalid_payload_checksum)
 									  TEST_MODULE_RESOURCES, "nat0@lane_0");
 	ASSERT_TRUE(module_or.is_ok()) << module_or.error().message();
 	auto module = std::move(module_or).value();
-	ASSERT_TRUE(
-		module->prepare_and_activate(
-			      1u,
-			      R"({"pools":[{"public_ip_ranges":["192.0.2.1-192.0.2.1"],"port_min":40000,"port_max":40010}]})")
-			.is_ok());
+	ASSERT_TRUE(module->prepare_and_activate(1u, TEST_PUBLIC_POOL).is_ok());
 	auto bytes = build_eth_ipv4_udp(UINT32_C(0x0a000001), UINT32_C(0x08080808), 1234u, 53u, 0u, {1u, 2u});
 	ASSERT_TRUE(prepare_udp_checksum(bytes));
 	bytes.back() ^= 1u;
@@ -323,8 +371,7 @@ TEST(dp_nat44, runtime_selects_exact_return_context_before_module_execution)
 	const kinetum::test::packet_runtime_test_module_intent intent{
 		.module_id = "kinetum.nat44",
 		.canonical_path = KINETUM_NAT44_MODULE_PATH,
-		.config_blob =
-			R"({"pools":[{"public_ip_ranges":["192.0.2.1-192.0.2.1"],"port_min":40000,"port_max":40010}]})",
+		.config_blob = TEST_PUBLIC_POOL,
 		.context_memory_capacity_bytes = TEST_MODULE_RESOURCES.context_memory_capacity_bytes,
 		.epoch_arena_capacity_bytes = TEST_MODULE_RESOURCES.epoch_arena_capacity_bytes,
 	};

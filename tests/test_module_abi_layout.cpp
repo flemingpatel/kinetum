@@ -383,12 +383,17 @@ TEST(module_abi_layout, context_selection_layout)
 	EXPECT_EQ(offsetof(kinetum_context_selection_batch, count), 1472u);
 	EXPECT_EQ(offsetof(kinetum_context_selection_batch, padding), 1474u);
 	EXPECT_TRUE(std::is_standard_layout_v<kinetum_context_selection_targets>);
-	EXPECT_EQ(sizeof(kinetum_context_selection_targets), 24u);
+	EXPECT_EQ(sizeof(kinetum_context_selection_targets), 32u);
 	EXPECT_EQ(alignof(kinetum_context_selection_targets), 8u);
 	EXPECT_EQ(offsetof(kinetum_context_selection_targets, context_count), 0u);
 	EXPECT_EQ(offsetof(kinetum_context_selection_targets, permitted_count), 4u);
 	EXPECT_EQ(offsetof(kinetum_context_selection_targets, permitted_ordinals), 8u);
 	EXPECT_EQ(offsetof(kinetum_context_selection_targets, permitted_bitmap), 16u);
+	EXPECT_EQ(offsetof(kinetum_context_selection_targets, receive_affinity), 24u);
+	EXPECT_EQ(offsetof(kinetum_ctx, receive_affinity), 24u);
+	EXPECT_EQ(sizeof(kinetum_flow_tuple4), 16u);
+	EXPECT_EQ(sizeof(kinetum_receive_location), 8u);
+	EXPECT_EQ(sizeof(kinetum_receive_affinity), 24u);
 }
 
 /** @brief Pin fixed scalar widths, exact version, and the declared flag set. */
@@ -399,8 +404,9 @@ TEST(module_abi_layout, scalar_version_and_flag_contract)
 	EXPECT_EQ(sizeof(kinetum_error), 4u);
 	EXPECT_EQ(sizeof(kinetum_module_mode), 4u);
 	EXPECT_EQ(KINETUM_PKT_F_PLATFORM_MASK, 0x4du);
-	EXPECT_EQ(KINETUM_MODULE_ABI_VERSION, 0x00020000u);
-	EXPECT_EQ(KINETUM_MOD_F_KNOWN_MASK, 0xfu);
+	EXPECT_EQ(KINETUM_MODULE_ABI_VERSION, 0x00030000u);
+	EXPECT_EQ(KINETUM_MOD_F_KNOWN_MASK, 0x1fu);
+	EXPECT_EQ(KINETUM_MOD_F_RECEIVE_AFFINITY, 0x10u);
 	EXPECT_EQ(KINETUM_MOD_F_CONTEXT_SELECTION, 0x8u);
 	EXPECT_EQ(KINETUM_MOD_F_TRACKED_ASYNC_EPOCH_WORK, 0x4u);
 	EXPECT_EQ(KINETUM_AUTHORED_ACTIVE_TRIGGER_MASK, 0x0fu);

@@ -272,6 +272,7 @@ void exercise_transfer(test_queues &queues, bool future)
 	rx.receive_native = test_queues::receive;
 	rx.native_storage = &owner;
 	rx.maximum_burst = 4u;
+	rx.request_multiple = 1u;
 	kinetum_packet_tx_burst_operations tx{};
 	tx.state = &queues;
 	tx.transmit_burst = [](void *, packet_record *const *, uint16_t) noexcept -> uint16_t { return 0u; };
@@ -418,6 +419,7 @@ TEST(local_packet_pool, separate_native_grants_share_one_allocation_domain)
 		rx.state = queues.page(i);
 		rx.logical_port = i;
 		rx.maximum_burst = 1u;
+		rx.request_multiple = 1u;
 		rx.receive_burst = [](void *, packet_record **, uint16_t) noexcept {
 			return kinetum_packet_rx_burst_result{};
 		};

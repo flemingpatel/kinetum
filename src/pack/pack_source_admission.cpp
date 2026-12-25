@@ -8,6 +8,7 @@
  */
 
 #include "src/pack/pack_source_admission.hpp"
+#include "src/modules/builtin_modules.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,14 +59,8 @@ bool is_safe_bundle_module_atom(std::string_view value) noexcept
 
 kinetum::common::status_or<builtin_module_image> resolve_builtin_module_image(std::string_view module_id)
 {
-	if (module_id == "kinetum.acl") {
-		return builtin_module_image{.source_filename = "libkinetum_acl.so"};
-	}
-	if (module_id == "kinetum.nat44") {
-		return builtin_module_image{.source_filename = "libkinetum_nat44.so"};
-	}
-	if (module_id == "kinetum.qos") {
-		return builtin_module_image{.source_filename = "libkinetum_qos.so"};
+	if (const auto *module = kinetum::modules::find_builtin(module_id)) {
+		return builtin_module_image{.source_filename = module->filename};
 	}
 	return kinetum::common::status::invalid_argument("unknown reserved built-in module_id '" +
 							 std::string(module_id) + "'");

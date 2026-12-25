@@ -66,8 +66,11 @@ namespace kinetum::dp
 template <typename value_type>
 class numa_spsc_ring final {
 	static_assert(std::is_move_constructible_v<value_type>, "NUMA SPSC values must be move-constructible");
+	using ring_type = kinetum::algo::spsc_ring_view<value_type>;  ///< Shared borrowed-storage arithmetic.
 
     public:
+	using read_prefix = typename ring_type::read_prefix;  ///< Read-only borrow during counted admission.
+
 	/**
 	 * @brief Allocate and bind one exact empty ring.
 	 *
@@ -243,6 +246,19 @@ class numa_spsc_ring final {
 		return ring_.consume_prefix(count, std::forward<accept_type>(accept));
 	}
 
+	/**
+	 * @brief Consume a counted prefix without transferring a borrow beyond this call.
+	 * @param count Maximum number of published entries to inspect.
+	 * @param accept Nonthrowing admission returning the exact number accepted.
+	 * @return Number retired by the shared ring core.
+	 */
+	template <typename accept_type>
+	[[nodiscard]] std::size_t consume_batch(std::size_t count, accept_type &&accept) noexcept
+		requires requires(ring_type &ring) { ring.consume_batch(count, accept); }
+	{
+		return ring_.consume_batch(count, accept);
+	}
+
 	/** @return Consumer-borrowed current front value, or null when empty. */
 	[[nodiscard]] const value_type *peek() const noexcept
 	{
@@ -286,8 +302,6 @@ class numa_spsc_ring final {
 	}
 
     private:
-	using ring_type = kinetum::algo::spsc_ring_view<value_type>;  ///< Shared borrowed-storage arithmetic.
-
 	/**
 	 * @brief Prove both control and element placement before binding queue arithmetic.
 	 * @param region Live exact-node backing.

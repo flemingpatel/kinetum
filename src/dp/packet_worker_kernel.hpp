@@ -163,7 +163,7 @@ class packet_worker_kernel final {
 	void bind_bootstrap_epoch(uint64_t bootstrap_epoch, uint64_t now_ns) noexcept;
 
 	/**
-	 * @brief Run packet work until generation shutdown drains the worker DAG.
+	 * @brief Run packet work until generation shutdown drains every directed producer dependency.
 	 *
 	 * The sole runtime-command publication closes RX admission with STOP. The
 	 * worker then drains its local staging and every inbound boundary, waits for every

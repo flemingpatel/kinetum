@@ -356,9 +356,16 @@ TEST(provider_contract_catalog, role_specific_projections_are_exact)
 	EXPECT_EQ(driver_projection.steering, static_cast<steering_capability_mask>(
 						      static_cast<steering_capability_mask>(steering_capability::NONE) |
 						      static_cast<steering_capability_mask>(steering_capability::RSS)));
-	ASSERT_EQ(driver_projection.rss_hash_fields.size(), 2u);
-	EXPECT_EQ(driver_projection.rss_hash_fields[0], "ipv4");
-	EXPECT_EQ(driver_projection.rss_hash_fields[1], "udp");
+	ASSERT_EQ(driver_projection.rss_field_sequences.size(), 2u);
+	const auto original = driver_projection.rss_field_sequences[0];
+	const auto extended = driver_projection.rss_field_sequences[1];
+	ASSERT_EQ(original.size(), 2u);
+	ASSERT_EQ(extended.size(), 3u);
+	EXPECT_EQ(original[0], "ipv4");
+	EXPECT_EQ(original[1], "udp");
+	EXPECT_EQ(extended[0], "ipv4");
+	EXPECT_EQ(extended[1], "udp");
+	EXPECT_EQ(extended[2], "tcp");
 	EXPECT_EQ(driver_projection.maximum_rss_key_bytes, 128u);
 	EXPECT_FALSE(driver_projection.supports_symmetric_rss);
 	EXPECT_EQ(driver_projection.maximum_driver_queue_id,
@@ -383,7 +390,7 @@ TEST(provider_contract_catalog, role_specific_projections_are_exact)
 		  static_cast<io_direction_mask>(static_cast<io_direction_mask>(io_direction::RX) |
 						 static_cast<io_direction_mask>(io_direction::TX)));
 	EXPECT_EQ(udp_projection.steering, static_cast<steering_capability_mask>(steering_capability::NONE));
-	EXPECT_TRUE(udp_projection.rss_hash_fields.empty());
+	EXPECT_TRUE(udp_projection.rss_field_sequences.empty());
 	EXPECT_EQ(udp_projection.maximum_rss_key_bytes, 0u);
 	EXPECT_FALSE(udp_projection.supports_symmetric_rss);
 	EXPECT_EQ(udp_projection.maximum_driver_queue_id, 0u);

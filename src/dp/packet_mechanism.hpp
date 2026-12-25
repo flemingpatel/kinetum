@@ -28,6 +28,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <type_traits>
 
@@ -87,6 +88,30 @@ static_assert(std::is_trivially_copyable_v<module_batch_scratch>, "module batch 
  */
 [[nodiscard]] packet_mechanism_outcome parse_packet_ipv4(const uint8_t *data, uint32_t length,
 							 packet_private &metadata) noexcept;
+
+/**
+ * @brief Preserve a borrowed receive view across one selector or packet callback.
+ *
+ * @tparam callback_type Inlined operation returning an occupied-lane mask.
+ * @param slot Original context or selector field. Compare it before following any pointer after the call.
+ * @param invoke Callback with its already resolved inputs.
+ * @return The module's mask for normal lane validation.
+ */
+template <typename callback_type>
+[[nodiscard]] KINETUM_ALWAYS_INLINE uint64_t invoke_with_receive_view(const kinetum_receive_affinity *const &slot,
+								      callback_type invoke) noexcept
+{
+	const auto *const view = slot;
+	const auto identity = view != nullptr ? *view : kinetum_receive_affinity{};
+	const uint64_t mask = invoke();
+	if (KINETUM_UNLIKELY(slot != view ||
+			     (view != nullptr && (view->state != identity.state || view->locate != identity.locate ||
+						  view->input_count != identity.input_count ||
+						  view->reference_input != identity.reference_input)))) {
+		std::terminate();
+	}
+	return mask;
+}
 
 /** @brief Inputs fixed by admission and the fields crossing each side of one local SDK call. */
 struct local_batch_projection {

@@ -1258,7 +1258,7 @@ class completion_fixture final {
 				"completion fixture could not bind worker transition identity");
 		}
 		ledger_->advance_source_epoch(TEST_TARGET_EPOCH);
-		if (!receiver_->activation_ready() || !sender_->try_seal_after_old_work_drained()) {
+		if (!receiver_->activation_ready() || !sender_->all_cuts_published()) {
 			return common::status::internal_error(
 				"completion fixture could not prove zero-inbound activation");
 		}

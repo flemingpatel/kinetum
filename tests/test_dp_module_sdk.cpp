@@ -32,6 +32,8 @@
 #include "src/dp/dp_engine.hpp"
 #include "src/dp/lifecycle/lifecycle_context.hpp"
 #include "src/dp/module/module_descriptor_admission.hpp"
+#include "src/dp/packet_mechanism.hpp"
+#include "src/dp/receive_affinity_binding.hpp"
 #include <kinetum/kinetum_sdk.h>
 #include "tests/module_abi_test_harness.hpp"
 #include "tests/packet_record_test_harness.hpp"
@@ -225,9 +227,93 @@ void initialize_module_packet(packet_record &packet, uint8_t dscp = 0) noexcept
 	};
 }
 
-// -----------------------------------------------------------------------------
-// Exact module image, context, prepared artifact, and batch behavior (11)
-// -----------------------------------------------------------------------------
+// =============================================================================
+// Exact module image, context, prepared artifact, and batch behavior
+// =============================================================================
+
+/** @brief A failed later input leaves no prefix, and a bound view keeps its exact queue mapping. */
+TEST(module_sdk, receive_view_is_published_only_with_complete_provider_queries)
+{
+	const provider::compiled_receive_affinity request{
+		.reference_input = 1u,
+		.contexts = {4u, 7u},
+		.inputs = {{1u, {{0u, true}, {1u, false}}}, {0u, {{1u, true}, {0u, false}}}},
+	};
+	const auto predict = [](const void *state, uint32_t, uint32_t, uint16_t, uint16_t, uint8_t protocol) noexcept {
+		if (protocol == 17u) {
+			return *static_cast<const uint32_t *>(state);
+		}
+		return protocol == 6u ? UINT32_MAX : 2u;
+	};
+	const uint32_t first_queue = 0u;
+	const uint32_t second_queue = 1u;
+	std::array<kinetum_provider_receive_query, 2> queries{};
+	queries[1] = {&second_queue, predict};
+	receive_affinity_binding binding;
+	EXPECT_FALSE(binding.bind(request, queries).is_ok());
+	EXPECT_EQ(binding.view().locate, nullptr);
+	queries[0] = {&first_queue, predict};
+	ASSERT_TRUE(binding.bind(request, queries).is_ok());
+	const auto &view = binding.view();
+	ASSERT_NE(view.locate, nullptr);
+	EXPECT_EQ(view.input_count, 2u);
+	EXPECT_EQ(view.reference_input, 1u);
+	EXPECT_FALSE(binding.bind(request, queries).is_ok());
+
+	kinetum_flow_tuple4 tuple{};
+	tuple.protocol = 17u;
+	const auto local = view.locate(view.state, view.reference_input, &tuple);
+	EXPECT_EQ(local.context, 1u);
+	EXPECT_EQ(local.on_receiver, 1u);
+	const auto remote = view.locate(view.state, 0u, &tuple);
+	EXPECT_EQ(remote.context, 1u);
+	EXPECT_EQ(remote.on_receiver, 0u);
+
+	tuple.protocol = 6u;
+	for (const auto result : {view.locate(view.state, 0u, &tuple), view.locate(view.state, 1u, nullptr),
+				  view.locate(view.state, view.input_count, &tuple)}) {
+		EXPECT_EQ(result.context, UINT32_MAX);
+		EXPECT_EQ(result.on_receiver, 0u);
+	}
+	tuple.protocol = 1u;
+	EXPECT_EXIT(
+		{
+			std::set_terminate([] { std::_Exit(72); });
+			(void)view.locate(view.state, 0u, &tuple);
+		},
+		::testing::ExitedWithCode(72), "");
+}
+
+/** @brief Reject both replacement of a borrowed view and in-place changes to its four fields. */
+TEST(module_sdk, receive_view_identity_survives_only_an_unchanged_callback)
+{
+	const auto locate = [](const void *, uint32_t, const kinetum_flow_tuple4 *) noexcept {
+		return kinetum_receive_location{0u, 1u};
+	};
+	const uint32_t owner = 0u;
+	kinetum_receive_affinity view{&owner, locate, 2u, 0u};
+	const kinetum_receive_affinity *slot = &view;
+	EXPECT_EQ(invoke_with_receive_view(slot, [] { return UINT64_C(3); }), 3u);
+	const auto reject = [&](auto change) {
+		EXPECT_EXIT(
+			{
+				std::set_terminate([] { std::_Exit(72); });
+				(void)invoke_with_receive_view(slot, [&]() noexcept {
+					change();
+					return UINT64_C(0);
+				});
+			},
+			::testing::ExitedWithCode(72), "");
+	};
+	reject([&] { slot = nullptr; });
+	reject([&] { view.state = nullptr; });
+	reject([&] { view.locate = nullptr; });
+	reject([&] { view.input_count = 1u; });
+	reject([&] { view.reference_input = 1u; });
+	slot = nullptr;
+	EXPECT_EQ(invoke_with_receive_view(slot, [] { return UINT64_C(1); }), 1u);
+	reject([&] { slot = &view; });
+}
 
 /** @brief Prove an exact image and context admit and process one packet. */
 TEST(module_sdk, admits_exact_image_context_and_processes_packet)
@@ -367,9 +453,9 @@ TEST(module_sdk, batch_carries_explicit_config_and_context)
 	EXPECT_EQ(batch.epoch, 19u);
 }
 
-// -----------------------------------------------------------------------------
-// Public lifecycle-shell telemetry behavior (3)
-// -----------------------------------------------------------------------------
+// =============================================================================
+// Public lifecycle-shell telemetry behavior
+// =============================================================================
 
 /** @brief Prove a registered counter is owner-local and directly updatable. */
 TEST(sdk_telemetry, registered_counter_is_owner_local_and_directly_updatable)
@@ -442,9 +528,9 @@ TEST(sdk_telemetry, duplicate_and_unbounded_names_fail_without_consuming_handles
 	EXPECT_EQ(owner->telemetry_handle_count(), 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Public lifecycle-shell memory behavior (2)
-// -----------------------------------------------------------------------------
+// =============================================================================
+// Public lifecycle-shell memory behavior
+// =============================================================================
 
 /** @brief Prove context allocation is zeroed, aligned, and exactly releasable. */
 TEST(sdk_memory, context_allocation_is_zeroed_aligned_and_exactly_releasable)
@@ -502,9 +588,9 @@ TEST(sdk_memory, epoch_allocation_requires_and_uses_exact_prepare_arena)
 	EXPECT_EQ(static_cast<const uint8_t *>(pointer)[95], 0u);
 }
 
-// -----------------------------------------------------------------------------
-// Exact descriptor and engine/runtime behavior (28)
-// -----------------------------------------------------------------------------
+// =============================================================================
+// Exact descriptor and engine/runtime behavior
+// =============================================================================
 
 /** @brief Prove one complete passive descriptor validates. */
 TEST(dp_module_sdk, exact_passive_descriptor_validates)
@@ -525,6 +611,8 @@ TEST(dp_module_sdk, older_abi_version_is_rejected)
 {
 	auto descriptor = valid_passive_descriptor();
 	descriptor.abi_version = KINETUM_MODULE_ABI_VERSION - 1u;
+	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());
+	descriptor.abi_version = 0x00020000u;
 	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());
 	descriptor.abi_version = 0x00010000u;
 	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());
@@ -702,9 +790,14 @@ TEST(dp_module_sdk, complete_declared_capability_mask_validates)
 TEST(dp_module_sdk, selector_capability_and_callback_must_agree)
 {
 	auto descriptor = valid_passive_descriptor();
+	descriptor.flags |= KINETUM_MOD_F_RECEIVE_AFFINITY;
+	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());
+	descriptor = valid_passive_descriptor();
 	descriptor.select_contexts = descriptor_selection;
 	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());
 	descriptor.flags |= KINETUM_MOD_F_CONTEXT_SELECTION;
+	EXPECT_TRUE(module::validate_module_descriptor(&descriptor).is_ok());
+	descriptor.flags |= KINETUM_MOD_F_RECEIVE_AFFINITY;
 	EXPECT_TRUE(module::validate_module_descriptor(&descriptor).is_ok());
 	descriptor.select_contexts = nullptr;
 	EXPECT_FALSE(module::validate_module_descriptor(&descriptor).is_ok());

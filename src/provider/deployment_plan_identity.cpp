@@ -139,6 +139,22 @@ common::status canonicalize_tx_storage_binding(kinetum::gluon::v1::TxStorageBind
 	return common::status::ok();
 }
 
+common::status canonicalize_receive_affinities(kinetum::gluon::v1::DeploymentPlan &plan)
+{
+	std::unordered_set<std::string_view> stages;
+	for (const auto &request : plan.receive_affinities()) {
+		if (request.logical_stage_id().empty() || request.reference_port().empty() ||
+		    !stages.insert(request.logical_stage_id()).second) {
+			return status::invalid_argument(
+				"receive affinity requires a unique stage and a reference port");
+		}
+	}
+	auto &requests = *plan.mutable_receive_affinities();
+	std::sort(requests.begin(), requests.end(),
+		  [](const auto &a, const auto &b) { return a.logical_stage_id() < b.logical_stage_id(); });
+	return status::ok();
+}
+
 common::status canonicalize_deployment_plan(kinetum::gluon::v1::DeploymentPlan *plan)
 {
 	if (plan == nullptr) {
@@ -153,6 +169,9 @@ common::status canonicalize_deployment_plan(kinetum::gluon::v1::DeploymentPlan *
 		return enum_status;
 	}
 
+	if (const auto result = canonicalize_receive_affinities(*plan); !result.is_ok()) {
+		return result;
+	}
 	std::unordered_set<std::string> facility_ids;
 	facility_ids.reserve(static_cast<std::size_t>(plan->process_facility_instances_size()));
 	for (auto &facility : *plan->mutable_process_facility_instances()) {
@@ -339,7 +358,7 @@ common::status verify_deployment_plan_content_hash(const kinetum::gluon::v1::Dep
 	}
 	if (admitted_bytes_or.value() != canonical_bytes_or.value()) {
 		return status::invalid_argument(
-			"DeploymentPlan provider configuration or facility references are not canonical");
+			"DeploymentPlan provider configuration, references or affinities are not canonical");
 	}
 
 	auto expected_or = compute_deployment_plan_content_hash(canonical);

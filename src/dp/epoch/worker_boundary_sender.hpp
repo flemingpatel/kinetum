@@ -24,8 +24,8 @@
  * @par Performance
  * Packet routing is O(1), allocation-free, lock-free, clock-free work over one
  * pre-resolved ordinal and one owner-local policy cache line. Transition
- * control visits each owned endpoint at most once per turn and samples time
- * only for complete CUT-publication or ACK-consumption batches. Held-output
+ * control shares one time sample across CUT retries and new publications
+ * in a turn. ACK observations have their own batch sample. Held-output
  * service visits at most the caller-supplied bounded work budget and performs
  * no queue scan.
  */
@@ -160,29 +160,37 @@ class worker_boundary_sender final {
 	 */
 	[[nodiscard]] std::size_t try_send(uint32_t sender_ordinal, std::span<packet_record *const> records) noexcept;
 
-	/**
-	 * @brief Seal every outbound edge after exact old worker-credit drain.
-	 *
-	 * The caller additionally owns the inbound-seal proof. This method first
-	 * requires exact target source admission so zero old credit is stable, then
-	 * preflights the complete sender set, captures all channel sequences, marks
-	 * every edge sealed, and attempts one CUT per edge without interleaved packet
-	 * work.
-	 *
-	 * @return true after every sender sealed; false with no state change while
-	 *         old source admission or old worker credits remain.
-	 */
-	[[nodiscard]] bool try_seal_after_old_work_drained() noexcept;
+	/** @brief A single worker turn's shared pre-publication observation. */
+	class cut_batch {
+		friend class worker_boundary_sender;
+		/** @return Time immediately before this turn's first CUT publication attempt. */
+		[[nodiscard]] uint64_t observe_() noexcept;
+		uint64_t observed_ns_{0};  ///< Set on the first retry or new seal.
+	};
 
-	/** @brief Attempt each pending CUT and consume at most one ACK per edge. */
-	void service_control() noexcept;
+	/** @brief Consume exact ACKs before servicing packet work or publishing new CUTs. */
+	void service_acks() noexcept;
+
+	/**
+	 * @brief Publish one group's new and pending CUTs after this turn's packet work.
+	 *
+	 * Each new seal also requires target source admission and zero held old credit.
+	 * A retry keeps its sequence even if unrelated old packets arrive later.
+	 *
+	 * @param ordinals Nonempty group in local sender order.
+	 * @param ready Whether the scheduler and all inputs that can feed this group have drained.
+	 * @param batch One pre-publication observation for the entire worker turn.
+	 */
+	void publish_cuts(std::span<const uint32_t> ordinals, bool ready, cut_batch &batch) noexcept;
 
 	/**
 	 * @brief Release a bounded round-robin prefix of exact held output.
 	 *
-	 * A selected endpoint drains until DATA is full, its hold is empty, or the
-	 * complete attempt budget expires. The cursor advances before that drain, so
-	 * a budget-ending endpoint cannot monopolize the next turn. Each successful
+	 * An exact ACK can arrive before local activation. No held prefix is
+	 * released until both conditions hold. A selected endpoint then drains
+	 * until DATA is full, its hold is empty, or the attempt budget expires.
+	 * The cursor advances before that drain so the same endpoint cannot
+	 * monopolize successive turns. Each successful
 	 * release publishes DATA and advances its sequence, removes the exact same
 	 * FIFO pointer from the hold, then retires the worker credit. Gated/empty
 	 * endpoint visits and failed DATA pushes also consume one attempt.
@@ -207,13 +215,19 @@ class worker_boundary_sender final {
 	/** @brief Publish every owned channel's coherent sender transport once. */
 	void publish_transport() noexcept;
 
-	/** @brief Close every clean fixed/open DATA producer exactly once. */
-	void close_for_shutdown() noexcept;
+	/**
+	 * @brief Close a drained set of terminal producers.
+	 * @param ordinals Exact nonempty output group.
+	 */
+	void close_for_shutdown(std::span<const uint32_t> ordinals) noexcept;
+	/**
+	 * @param ordinal Worker-local sender index.
+	 * @return Whether the named producer has closed.
+	 */
+	[[nodiscard]] bool closed(uint32_t ordinal) const noexcept;
 
 	/** @return true while one sender generation still needs service. */
 	[[nodiscard]] bool transition_active() const noexcept;
-	/** @return true after the complete outbound set passed one atomic seal. */
-	[[nodiscard]] bool outbound_sealed() const noexcept;
 	/** @return true when every exact ACK opened its gate for the active target. */
 	[[nodiscard]] bool all_gates_open() const noexcept;
 	/** @return true when every exact outbound CUT has entered channel ownership. */
@@ -418,7 +432,6 @@ class worker_boundary_sender final {
 	uint64_t transition_from_epoch_{0};		///< Current/last exact old epoch.
 	uint64_t transition_to_epoch_{0};		///< Current/last exact target epoch.
 	bool transition_active_{false};			///< Whether control/hold service remains required.
-	bool outbound_sealed_{false};			///< Complete sender-set seal applied for the generation.
 };
 
 }  // namespace kinetum::dp

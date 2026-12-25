@@ -67,7 +67,7 @@ extern "C" {
 #define KINETUM_MODULE_ABI_VERSION_MAJOR 0u
 
 /** Module ABI minor version component. */
-#define KINETUM_MODULE_ABI_VERSION_MINOR 2u
+#define KINETUM_MODULE_ABI_VERSION_MINOR 3u
 
 /** Module ABI patch version component. */
 #define KINETUM_MODULE_ABI_VERSION_PATCH 0u
@@ -1075,18 +1075,53 @@ static KINETUM_ALWAYS_INLINE bool kinetum_lifecycle_cancellation_requested(const
 // Live Owner-Worker Context
 // =============================================================================
 
+/** @brief Hypothetical IPv4 transport endpoints in host order. */
+typedef struct kinetum_flow_tuple4 {
+	uint32_t src_ip;     ///< Source IPv4 address.
+	uint32_t dst_ip;     ///< Destination IPv4 address.
+	uint16_t src_port;   ///< Source transport port.
+	uint16_t dst_port;   ///< Destination transport port.
+	uint8_t protocol;    ///< IP protocol number.
+	uint8_t padding[3];  ///< Must be zero.
+} kinetum_flow_tuple4;
+
+/** @brief Result of one read-only receive-location query. */
+typedef struct kinetum_receive_location {
+	uint32_t context;      ///< Module context ordinal, or UINT32_MAX for an uncovered tuple.
+	uint32_t on_receiver;  ///< One when the receiving worker owns that context.
+} kinetum_receive_location;
+
+/**
+ * @brief Immutable view borrowed for one selection or packet callback.
+ *
+ * Inputs enumerate upstream RX ports in compiled order. For an out-of-range
+ * input, null tuple or uncovered protocol, locate returns {UINT32_MAX, 0}.
+ * The query is synchronous, concurrent and allocation-free. Neither the
+ * view nor its state may be retained or modified.
+ */
+typedef struct kinetum_receive_affinity {
+	const void *state;  ///< Opaque generation-owned mapping.
+	/** Resolve a hypothetical arrival without accessing mutable module state. */
+	kinetum_receive_location (*locate)(const void *state, uint32_t input, const kinetum_flow_tuple4 *tuple);
+	uint32_t input_count;	   ///< Complete upstream port population.
+	uint32_t reference_input;  ///< Deployment-selected input for stable ownership.
+} kinetum_receive_affinity;
+
 /**
  * @brief One cache-line live context owned by exactly one packet worker.
  *
- * The context exposes only mutable module state and immutable placement facts.
+ * The context exposes module state, placement and an optional read-only receive view.
  * Cold allocation, logging, registration, and lifecycle services are
  * structurally unreachable from packet execution.
  */
 struct KINETUM_ALIGNED kinetum_ctx {
-	void *state;		///< Context-local mutable module state.
-	int32_t numa_node;	///< Exact owner-worker NUMA node.
-	int32_t cpu_core_id;	///< Exact owner-worker logical CPU.
-	uint32_t worker_index;	///< Sole owner-worker index.
+	void *state;					   ///< Context-local mutable module state.
+	int32_t numa_node;				   ///< Exact owner-worker NUMA node.
+	int32_t cpu_core_id;				   ///< Exact owner-worker logical CPU.
+	uint32_t worker_index;				   ///< Sole owner-worker index.
+	uint8_t padding[4];				   ///< Pointer alignment.
+	const kinetum_receive_affinity *receive_affinity;  ///< Null unless requested by the deployment.
+	uint8_t tail_padding[32];			   ///< Complete the owner cache line.
 };
 
 // ============================================================================
@@ -1346,10 +1381,13 @@ enum {
 /** Module owns stateless batched selection of its admitted packet contexts. */
 #define KINETUM_MOD_F_CONTEXT_SELECTION (1u << 3)
 
+/** Selecting module can borrow a deployment-requested receive view. */
+#define KINETUM_MOD_F_RECEIVE_AFFINITY (1u << 4)
+
 /** Complete module flag set admitted by this ABI revision. */
 #define KINETUM_MOD_F_KNOWN_MASK                                                   \
 	(KINETUM_MOD_F_REPLICABLE_CONTEXTS | KINETUM_MOD_F_LIVE_EPOCH_TRANSITION | \
-	 KINETUM_MOD_F_TRACKED_ASYNC_EPOCH_WORK | KINETUM_MOD_F_CONTEXT_SELECTION)
+	 KINETUM_MOD_F_TRACKED_ASYNC_EPOCH_WORK | KINETUM_MOD_F_CONTEXT_SELECTION | KINETUM_MOD_F_RECEIVE_AFFINITY)
 
 /** Active-stage trigger mask bits. */
 enum {
@@ -1837,6 +1875,7 @@ typedef struct kinetum_context_selection_targets {
 	uint32_t permitted_count;	     ///< Positive destination count for this logical edge.
 	const uint32_t *permitted_ordinals;  ///< Sorted admitted context ordinals.
 	const uint64_t *permitted_bitmap;    ///< Constant-time membership bits indexed by context ordinal.
+	const kinetum_receive_affinity *receive_affinity;  ///< Same borrowed view as the selected stage.
 } kinetum_context_selection_targets;
 
 /**
@@ -2040,11 +2079,32 @@ KINETUM_ABI_ASSERT_LAYOUT(kinetum_lifecycle_ctx, 8, 16);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_lifecycle_ctx, ops, 0);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_lifecycle_ctx, platform_opaque, 8);
 
+KINETUM_ABI_ASSERT_LAYOUT(kinetum_flow_tuple4, 4, 16);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, src_ip, 0);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, dst_ip, 4);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, src_port, 8);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, dst_port, 10);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, protocol, 12);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_flow_tuple4, padding, 13);
+
+KINETUM_ABI_ASSERT_LAYOUT(kinetum_receive_location, 4, 8);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_location, context, 0);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_location, on_receiver, 4);
+
+KINETUM_ABI_ASSERT_LAYOUT(kinetum_receive_affinity, 8, 24);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_affinity, state, 0);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_affinity, locate, 8);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_affinity, input_count, 16);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_receive_affinity, reference_input, 20);
+
 KINETUM_ABI_ASSERT_LAYOUT(kinetum_ctx, 64, 64);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, state, 0);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, numa_node, 8);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, cpu_core_id, 12);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, worker_index, 16);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, padding, 20);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, receive_affinity, 24);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_ctx, tail_padding, 32);
 
 KINETUM_ABI_ASSERT_LAYOUT(kinetum_prepared_config, 8, 16);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_prepared_config, owner_handle, 0);
@@ -2141,11 +2201,12 @@ KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_batch, proto, 1408);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_batch, count, 1472);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_batch, padding, 1474);
 
-KINETUM_ABI_ASSERT_LAYOUT(kinetum_context_selection_targets, 8, 24);
+KINETUM_ABI_ASSERT_LAYOUT(kinetum_context_selection_targets, 8, 32);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_targets, context_count, 0);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_targets, permitted_count, 4);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_targets, permitted_ordinals, 8);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_targets, permitted_bitmap, 16);
+KINETUM_ABI_ASSERT_OFFSET(kinetum_context_selection_targets, receive_affinity, 24);
 
 KINETUM_ABI_ASSERT_LAYOUT(kinetum_module, 8, 120);
 KINETUM_ABI_ASSERT_OFFSET(kinetum_module, module_id, 0);
@@ -2238,14 +2299,14 @@ static KINETUM_ALWAYS_INLINE uint64_t kinetum_forward_mask(uint32_t count)
  * @endcode
  */
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // Generic SIMD Comparisons (Array -> Bitmask)
 //
 // These helpers compare raw arrays against thresholds and return bitmasks.
 // Users compose them into domain-specific policies. Each helper examines at
 // most the first 64 values because one result bitmask represents exactly 64
 // lanes. A null array or zero count returns zero; later values are ignored.
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 /**

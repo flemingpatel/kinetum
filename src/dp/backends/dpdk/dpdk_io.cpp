@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <rte_dev_info.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
 
@@ -49,8 +50,16 @@ constexpr char DPDK_STORAGE_TYPE_URL[] = "type.googleapis.com/kinetum.storage.dp
 constexpr char RSS_FIELD_IPV4[] = "ipv4";
 /** Canonical UDP tuple field required by the admitted RSS contract. */
 constexpr char RSS_FIELD_UDP[] = "udp";
+/** Include TCP ports in the IPv4 transport hash. */
+constexpr char RSS_FIELD_TCP[] = "tcp";
 /** Maximum prefix supported by fixed packet-path native-pointer arrays. */
 constexpr uint16_t MAX_BURST = static_cast<uint16_t>(common::runtime_sizing::PACKET_MAX_BURST_SIZE);
+/** Request granularity accepted across ethdev vector receive implementations. */
+constexpr uint16_t RX_REQUEST_MULTIPLE = 8;
+/** One worker request gives the driver one opportunity to replenish RX descriptors. */
+constexpr uint16_t MAX_RX_BURST = 32;
+static_assert(MAX_RX_BURST > 0u && MAX_RX_BURST <= MAX_BURST && MAX_RX_BURST % RX_REQUEST_MULTIPLE == 0u);
+
 /** Byte-access and writable-clone capabilities proved for each materialized mbuf pool. */
 constexpr uint32_t DPDK_STORAGE_CAPABILITIES =
 	KINETUM_PACKET_STORAGE_CPU_CONTIGUOUS_READ | KINETUM_PACKET_STORAGE_CPU_CONTIGUOUS_WRITE |
@@ -448,13 +457,22 @@ struct dpdk_queue_setup {
 	const dpdk_packet_storage *storage{nullptr};  ///< RX pool and common queue NUMA authority.
 };
 
+/** The i40e register API reports the sparse image extent in bytes through GLGEN_STAT_CLEAR. */
+constexpr uint32_t REGISTER_BYTES = 0x00390008;
+/** Single cold buffer reused while checking a driver's ports in activation order. */
+using register_image = std::array<uint32_t, REGISTER_BYTES / sizeof(uint32_t)>;
+
 /** @brief One preflighted native port and reverse-order rollback ledger row. */
 struct dpdk_port_state {
-	uint16_t physical_port{0};   ///< Exact facility-resolved ethdev port.
-	uint16_t mtu{0};	     ///< Exact configured MTU.
-	uint32_t port_index{0};	     ///< Compact generic port identity.
-	uint32_t rx_queue_count{0};  ///< Authored RX population before native capability admission.
-	uint32_t tx_queue_count{0};  ///< Authored TX population before native capability admission.
+	/** Toeplitz low-bit contributions indexed by wire byte position and value. */
+	using tuple_tables = std::array<std::array<uint16_t, 256>, 12>;
+	std::unique_ptr<tuple_tables> tuple_index;  ///< Cold, requested once for a physical input.
+	bool ipv4_transport_rss{false};		    ///< Only the admitted PCI driver can verify this tuple shape.
+	uint16_t physical_port{0};		    ///< Exact facility-resolved ethdev port.
+	uint16_t mtu{0};			    ///< Exact configured MTU.
+	uint32_t port_index{0};			    ///< Compact generic port identity.
+	uint32_t rx_queue_count{0};		    ///< Authored RX population before native capability admission.
+	uint32_t tx_queue_count{0};		    ///< Authored TX population before native capability admission.
 
 	std::vector<dpdk_queue_setup> native_rx_queues;	 ///< Complete native RX setup, including TAP counterparts.
 	std::vector<dpdk_queue_setup> native_tx_queues;	 ///< Complete native TX setup, including TAP counterparts.
@@ -474,6 +492,74 @@ struct dpdk_port_state {
 	bool started{false};				  ///< Native started ownership exists.
 };
 
+/**
+ * @brief Prepare the low Toeplitz bits that address this port's indirection table.
+ * @param port Preflighted receive port, exclusively held before activation.
+ * @return True if the exact query can be bound. Hardware readback follows start.
+ */
+[[nodiscard]] bool prepare_tuple_index(dpdk_port_state &port) noexcept
+{
+	if (port.tuple_index) {
+		return true;
+	}
+	if (!port.ipv4_transport_rss || port.reta_size != RTE_ETH_RSS_RETA_SIZE_512 ||
+	    port.rss_expected_key.size() != 52u || port.expected_reta.size() != port.reta_size) {
+		return false;
+	}
+	std::unique_ptr<dpdk_port_state::tuple_tables> tables(new (std::nothrow) dpdk_port_state::tuple_tables{});
+	if (!tables) {
+		return false;
+	}
+	for (std::size_t byte = 0; byte < tables->size(); ++byte) {
+		auto &row = (*tables)[byte];
+		// Wire bits are consumed most significant first. A one-bit change
+		// contributes the corresponding 32-bit window of the configured key.
+		for (unsigned bit = 0; bit < 8; ++bit) {
+			uint32_t window = 0;
+			for (unsigned offset = 0; offset < 32; ++offset) {
+				const auto pos = byte * 8 + bit + offset;
+				const auto key = static_cast<uint32_t>(port.rss_expected_key[pos / 8]);
+				window = (window << 1u) | ((key >> (7u - pos % 8u)) & 1u);
+			}
+			row[128u >> bit] = static_cast<uint16_t>(window & (port.reta_size - 1u));
+		}
+		for (unsigned value = 1; value < row.size(); ++value) {
+			const unsigned rest = value & (value - 1u);
+			row[value] = static_cast<uint16_t>(row[rest] ^ row[value ^ rest]);
+		}
+	}
+	port.tuple_index = std::move(tables);
+	return true;
+}
+
+/**
+ * @brief Predict one IPv4 transport arrival from host-order fields.
+ * @param state Exact, immutable port mapping.
+ * @param src Source address.
+ * @param dst Destination address.
+ * @param sport Source port.
+ * @param dport Destination port.
+ * @param protocol IP protocol number.
+ * @return Driver queue or UINT32_MAX for an uncovered tuple.
+ */
+[[nodiscard]] uint32_t receive_queue(const void *state, uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
+				     uint8_t protocol) noexcept
+{
+	const auto &port = *static_cast<const dpdk_port_state *>(state);
+	const uint64_t flag = protocol == 6u  ? RTE_ETH_RSS_NONFRAG_IPV4_TCP :
+			      protocol == 17u ? RTE_ETH_RSS_NONFRAG_IPV4_UDP :
+						0u;
+	if ((port.rss_expected_hf & flag) == 0u) {
+		return UINT32_MAX;
+	}
+	const auto &t = *port.tuple_index;
+	const auto bucket = static_cast<unsigned>(t[0][src >> 24] ^ t[1][(src >> 16) & 255u] ^ t[2][(src >> 8) & 255u] ^
+						  t[3][src & 255u] ^ t[4][dst >> 24] ^ t[5][(dst >> 16) & 255u] ^
+						  t[6][(dst >> 8) & 255u] ^ t[7][dst & 255u] ^ t[8][sport >> 8] ^
+						  t[9][sport & 255u] ^ t[10][dport >> 8] ^ t[11][dport & 255u]);
+	return port.expected_reta[bucket];
+}
+
 }  // namespace
 
 /** @brief Complete retained state for one exact DPDK storage domain. */
@@ -490,6 +576,26 @@ struct dpdk_packet_storage::implementation {
 struct dpdk_io_driver::implementation {
 	/** @brief One stable hot-path RX queue state. */
 	struct rx_queue {
+		/**
+		 * @param[out] buffers Native buffers in receive order.
+		 * @param capacity Exact worker reservation in multiples of RX_REQUEST_MULTIPLE.
+		 * @return Raw prefix length, including packets the provider must reject.
+		 */
+		[[nodiscard]] uint16_t receive(rte_mbuf **buffers, uint16_t capacity) const noexcept
+		{
+			if (capacity > MAX_RX_BURST || capacity % RX_REQUEST_MULTIPLE != 0u) {
+				std::terminate();
+			}
+			if (capacity == 0u) {
+				return 0u;
+			}
+			const auto count = rte_eth_rx_burst(physical_port, queue_id, buffers, capacity);
+			if (count > capacity) {
+				std::terminate();
+			}
+			return count;
+		}
+
 		uint16_t physical_port{0};		      ///< Exact ethdev port.
 		uint16_t queue_id{0};			      ///< Exact dense RX queue.
 		uint16_t logical_port{0};		      ///< Immutable logical ingress identity.
@@ -527,6 +633,7 @@ struct dpdk_io_driver::implementation {
 	dpdk_ethdev_api api{};				 ///< Complete cold native ethdev API.
 	kinetum_provider_cold_log logging{};		 ///< Exact host capability retained through destruction.
 	const dpdk_process_facility *facility{nullptr};	 ///< Borrowed exact facility owner.
+	std::unique_ptr<register_image> registers;	 ///< Owned only when a receive query was requested.
 	std::unique_ptr<dpdk_port_state[]> ports;	 ///< Stable port ownership rows.
 	uint32_t port_count{0};				 ///< Exact port row count.
 	std::unique_ptr<rx_queue[]> rx_queues;		 ///< Stable hot RX queue states.
@@ -757,9 +864,12 @@ void inspect_pool_object(rte_mempool *pool, void *argument, void *object, unsign
 		return fail(KINETUM_PROVIDER_STATUS_INVALID_ARGUMENT, diagnostic,
 			    "DPDK driver does not support symmetric RSS");
 	}
-	if (steering->kind != KINETUM_PROVIDER_STEERING_RSS || rx_stream_count < 2 || steering->hash_field_count != 2 ||
+	const bool include_tcp = steering->hash_field_count == 3;
+	if (steering->kind != KINETUM_PROVIDER_STEERING_RSS || rx_stream_count < 2 ||
+	    (steering->hash_field_count != 2 && !include_tcp) ||
 	    !component_support::text_equals(steering->hash_fields[0], RSS_FIELD_IPV4) ||
-	    !component_support::text_equals(steering->hash_fields[1], RSS_FIELD_UDP)) {
+	    !component_support::text_equals(steering->hash_fields[1], RSS_FIELD_UDP) ||
+	    (include_tcp && !component_support::text_equals(steering->hash_fields[2], RSS_FIELD_TCP))) {
 		return fail(KINETUM_PROVIDER_STATUS_INVALID_ARGUMENT, diagnostic,
 			    "DPDK RSS shape does not match the exact current contract");
 	}
@@ -780,7 +890,8 @@ void inspect_pool_object(rte_mempool *pool, void *argument, void *object, unsign
 		return fail(KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION, diagnostic,
 			    "DPDK PMD exposes no RSS redirection table");
 	}
-	const uint64_t rss_hf = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP;
+	const uint64_t rss_hf = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP |
+				(include_tcp ? RTE_ETH_RSS_NONFRAG_IPV4_TCP : UINT64_C(0));
 	if ((device_info.flow_type_rss_offloads & rss_hf) != rss_hf) {
 		return fail(KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION, diagnostic,
 			    "DPDK PMD does not support the exact RSS field set");
@@ -841,13 +952,83 @@ void inspect_pool_object(rte_mempool *pool, void *argument, void *object, unsign
 }
 
 /**
+ * @brief Verify the hash function and transport inputs before opening the packet gate.
+ *
+ * The pinned i40e PMD reports DEFAULT through the generic key getter. Its
+ * register query returns a sparse byte-addressed image through GLGEN_STAT_CLEAR.
+ * These offsets and PCTYPE assignments are specific to the XL710 register map.
+ * Every requested transport class must hash both IPv4 addresses and both
+ * ports without symmetry, masks or a modified input set.
+ *
+ * @param api Native cold ethdev operations.
+ * @param port Started port with exact key and class readback.
+ * @param image Cold driver storage, reused sequentially across ports.
+ * @return True only for the tuple contract used by receive_queue().
+ */
+[[nodiscard]] bool verify_transport_hash(const dpdk_ethdev_api &api, const dpdk_port_state &port,
+					 register_image &image) noexcept
+{
+	constexpr uint32_t GLOBAL_HASH_CONTROL = 0x00269ba4;
+	constexpr uint32_t PORT_HASH_CONTROL = 0x00256e60;
+	constexpr uint32_t HASH_ENABLE = 0x00245900;
+	constexpr uint32_t SYMMETRIC = 0x00269d00;
+	constexpr uint32_t INPUT_SET = 0x00267600;
+	constexpr uint32_t INPUT_MASK = 0x00267a00;
+	constexpr uint64_t TRANSPORT_INPUT = UINT64_C(0x0001801e00000000);
+	constexpr uint32_t UDP = 31, TCP = 33;
+	rte_dev_reg_info info{};
+	if (api.read_registers == nullptr || api.read_registers(api.state, port.physical_port, &info) != 0 ||
+	    info.length != REGISTER_BYTES || info.width != sizeof(uint32_t)) {
+		return false;
+	}
+	// A short read must never inherit a previous port's successful settings.
+	image.fill(UINT32_MAX);
+	info.data = image.data();
+	if (api.read_registers(api.state, port.physical_port, &info) != 0 || info.length != REGISTER_BYTES ||
+	    info.width != sizeof(uint32_t)) {
+		return false;
+	}
+	const auto read = [&](uint32_t address) { return image[address / sizeof(uint32_t)]; };
+	const auto global = read(GLOBAL_HASH_CONTROL);
+	if (global == UINT32_MAX || (global & 2u) == 0 || (read(PORT_HASH_CONTROL) & 1u) != 0) {
+		return false;
+	}
+	const auto low = read(HASH_ENABLE);
+	const auto high = read(HASH_ENABLE + 128u);
+	if (low == UINT32_MAX || high == UINT32_MAX) {
+		return false;
+	}
+	const uint64_t enabled = low | (static_cast<uint64_t>(high) << 32u);
+	if ((enabled & (UINT64_C(1) << UDP)) == 0 ||
+	    ((enabled & (UINT64_C(1) << TCP)) != 0) != ((port.rss_expected_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP) != 0)) {
+		return false;
+	}
+	// Include the optional unicast/multicast UDP and SYN-only TCP classes.
+	for (uint32_t type = 29; type <= TCP; ++type) {
+		if ((enabled & (UINT64_C(1) << type)) == 0) {
+			continue;
+		}
+		const auto offset = type * 8u;
+		const uint64_t inset = read(INPUT_SET + offset) |
+				       (static_cast<uint64_t>(read(INPUT_SET + offset + 4u)) << 32);
+		if (inset != TRANSPORT_INPUT || read(INPUT_MASK + offset) != 0 || read(INPUT_MASK + offset + 4u) != 0 ||
+		    (read(SYMMETRIC + type * 4u) & 1u) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
  * @brief Compare complete RSS readback with independently retained compiled expectations.
  * @param api Borrowed native readback API.
  * @param port Started port retaining bounded expected and readback buffers.
+ * @param registers Preallocated image for an explicitly requested queue query.
  * @param diagnostic Optional caller-owned bounded failure diagnostic.
  * @return OK for NONE without native reads, or for exact RSS key, hash classes, and RETA.
  */
 [[nodiscard]] kinetum_provider_status verify_rss_readback(const dpdk_ethdev_api &api, dpdk_port_state &port,
+							  register_image *registers,
 							  kinetum_provider_diagnostic *diagnostic) noexcept
 {
 	if (port.reta_size == 0) {
@@ -877,6 +1058,9 @@ void inspect_pool_object(rte_mempool *pool, void *argument, void *object, unsign
 	}
 	if (observed.rss_hf != port.rss_expected_hf) {
 		return reject("RSS hash readback differs from the exact i40e profile");
+	}
+	if (port.tuple_index && (!registers || !verify_transport_hash(api, port, *registers))) {
+		return reject("RSS transport tuple and Toeplitz readback failed");
 	}
 	for (uint16_t index = 0; index < port.reta_size; ++index) {
 		const std::size_t group = index / RTE_ETH_RETA_GROUP_SIZE;
@@ -948,6 +1132,8 @@ dpdk_ethdev_api default_dpdk_ethdev_api() noexcept
 		.mac_address = native_mac_address,
 		.update_reta = native_update_reta,
 		.rss_hash_conf_get = native_rss_hash_conf_get,
+		.read_registers = [](void *, uint16_t id,
+				     rte_dev_reg_info *info) noexcept { return rte_eth_dev_get_reg_info(id, info); },
 		.reta_query = native_reta_query,
 		.statistics = native_statistics,
 	};
@@ -1246,6 +1432,9 @@ dpdk_io_driver::dpdk_io_driver(std::unique_ptr<implementation> state) noexcept
 	operations_.rx_queues = state_->rx_operations.get();
 	operations_.tx_queues = state_->tx_operations.get();
 	operations_.observe_statistics = observe_statistics_callback_;
+	if (state_->rx_queue_count != 0 && state_->api.read_registers != nullptr) {
+		operations_.bind_receive_query = bind_receive_query_;
+	}
 	operations_.rx_queue_count = state_->rx_queue_count;
 	operations_.tx_queue_count = state_->tx_queue_count;
 }
@@ -1278,6 +1467,32 @@ dpdk_io_driver::~dpdk_io_driver() noexcept
 	if (!complete) {
 		std::terminate();
 	}
+}
+
+uint8_t dpdk_io_driver::bind_receive_query_(void *state, uint32_t port_index,
+					    kinetum_provider_receive_query *result) noexcept
+{
+	auto *driver = static_cast<dpdk_io_driver *>(state);
+	if (driver == nullptr || result == nullptr || driver->state_->active) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < driver->state_->port_count; ++i) {
+		auto &port = driver->state_->ports[i];
+		if (port.port_index == port_index && prepare_tuple_index(port)) {
+			// A selected driver can restart. Reserve one image before its first
+			// hardware start, independent of the number of ports or consumers.
+			auto &registers = driver->state_->registers;
+			if (!registers) {
+				registers.reset(new (std::nothrow) register_image);
+				if (!registers) {
+					return 0;
+				}
+			}
+			*result = {&port, receive_queue};
+			return 1;
+		}
+	}
+	return 0;
 }
 
 kinetum_provider_status dpdk_io_driver::activate_packet_io_(kinetum_provider_diagnostic *diagnostic) noexcept
@@ -1317,7 +1532,8 @@ kinetum_provider_status dpdk_io_driver::activate_packet_io_(kinetum_provider_dia
 			return fail_port(KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION, diagnostic, port.physical_port,
 					 "RSS RETA update failed");
 		}
-		const auto readback_status = verify_rss_readback(state_->api, port, diagnostic);
+		const auto readback_status =
+			verify_rss_readback(state_->api, port, state_->registers.get(), diagnostic);
 		if (readback_status != KINETUM_PROVIDER_STATUS_OK) {
 			rollback();
 			return readback_status;
@@ -1643,6 +1859,7 @@ kinetum_provider_status dpdk_io_driver::create(const kinetum_provider_factory_re
 			}
 			native_port.configuration.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
 			native_port.configuration.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
+			native_port.ipv4_transport_rss = attachment.kind == KINETUM_PROVIDER_ATTACHMENT_PCI;
 			native_port.rx_configuration = device_info.default_rxconf;
 			native_port.tx_configuration = device_info.default_txconf;
 			const auto rss_status = prepare_rss(facts, port, device_info, native_port, diagnostic);
@@ -1699,8 +1916,9 @@ kinetum_provider_status dpdk_io_driver::create(const kinetum_provider_factory_re
 				state->rx_operations[rx_position] = kinetum_packet_rx_burst_operations{
 					.state = &queue,
 					.receive_burst = receive_burst_,
-					.maximum_burst = MAX_BURST,
+					.maximum_burst = MAX_RX_BURST,
 					.logical_port = queue.logical_port,
+					.request_multiple = RX_REQUEST_MULTIPLE,
 					.padding = {0},
 					.receive_native = receive_native_,
 					.native_storage = &queue.storage->native_operations(),
@@ -1835,16 +2053,12 @@ const kinetum_provider_io_driver_operations &dpdk_io_driver::operations() const 
 kinetum_packet_rx_burst_result dpdk_io_driver::receive_burst_(void *state, kinetum_packet_record **records,
 							      uint16_t capacity) noexcept
 {
-	auto *queue = static_cast<implementation::rx_queue *>(state);
-	if (queue == nullptr || queue->storage == nullptr || records == nullptr || capacity == 0) {
+	const auto *queue = static_cast<const implementation::rx_queue *>(state);
+	if (queue == nullptr || queue->storage == nullptr || records == nullptr) {
 		return {};
 	}
-	const uint16_t requested = std::min(capacity, MAX_BURST);
-	std::array<rte_mbuf *, common::runtime_sizing::PACKET_MAX_BURST_SIZE> native;
-	const uint16_t received = rte_eth_rx_burst(queue->physical_port, queue->queue_id, native.data(), requested);
-	if (received > requested) {
-		std::terminate();
-	}
+	std::array<rte_mbuf *, MAX_RX_BURST> native;
+	const uint16_t received = queue->receive(native.data(), capacity);
 	uint16_t published = 0;
 	for (uint16_t index = 0; index < received; ++index) {
 		auto *mbuf = native[index];
@@ -1894,14 +2108,11 @@ kinetum_packet_rx_burst_result dpdk_io_driver::receive_native_(void *state, kine
 							       uint16_t capacity) noexcept
 {
 	const auto *queue = static_cast<const implementation::rx_queue *>(state);
-	if (queue == nullptr || queue->storage == nullptr || views == nullptr || capacity > MAX_BURST) {
+	if (queue == nullptr || queue->storage == nullptr || views == nullptr) {
 		std::terminate();
 	}
-	std::array<rte_mbuf *, MAX_BURST> native;
-	const auto count = rte_eth_rx_burst(queue->physical_port, queue->queue_id, native.data(), capacity);
-	if (count > capacity) {
-		std::terminate();
-	}
+	std::array<rte_mbuf *, MAX_RX_BURST> native;
+	const auto count = queue->receive(native.data(), capacity);
 	uint16_t transferred = 0u;
 	for (uint16_t index = 0u; index < count; ++index) {
 		auto *mbuf = native[index];

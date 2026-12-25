@@ -46,6 +46,7 @@
 #include "src/common/plan_buffer_budget.hpp"
 #include "src/common/runtime_sizing.hpp"
 #include "src/common/status_or.hpp"
+#include "src/provider/staging_progress.hpp"
 #include "src/gluon/gluon_planner.hpp"
 #include "src/provider/compiled_provider_topology.hpp"
 #include "src/provider/provider_component_abi.h"
@@ -836,6 +837,186 @@ void add_bounded_copy_transition(kinetum::gluon::v1::DeploymentPlan &plan)
 	transition->mutable_configuration()->PackFrom(configuration);
 	transition->set_staging_capacity(1024);
 	transition->set_staging_numa_node(0);
+}
+
+/** @brief Prove actual two-lane selector transfers have independent outgoing and incoming cuts. */
+TEST(transition_topology, reciprocal_worker_routes_preserve_all_incoming_cuts_and_have_no_seal_dependency)
+{
+	auto pipeline = make_module_compiler_pipeline();
+	pipeline.mutable_stages(1)->mutable_module()->set_context_selection(
+		kinetum::axiom::v1::MODULE_CONTEXT_SELECTION_MODULE);
+	kinetum::gluon::planner_options opts;
+	opts.regions = 1;
+	opts.reserved_cores = 1;
+	opts.deployment_bindings = make_dpdk_rss_bindings(pipeline);
+	for (uint32_t i = 0; i < 2u; ++i) {
+		kinetum::test::add_zero_copy_stage_transition_binding(
+			opts.deployment_bindings, "share" + std::to_string(i), "rx", "lane_" + std::to_string(i),
+			"module0", "lane_" + std::to_string(1u - i), "storage_dpdk_0");
+	}
+	auto *request = opts.deployment_bindings.add_receive_affinities();
+	request->set_logical_stage_id("module0");
+	request->set_reference_port("wan0");
+	auto plan = kinetum::gluon::plan(pipeline, make_dpdk_compiler_hardware(), opts);
+	ASSERT_TRUE(plan.is_ok()) << plan.error().message();
+	auto all = compile_provider_topology(plan.value());
+	ASSERT_TRUE(all.is_ok()) << all.error().message();
+	ASSERT_EQ(all->receive_affinities.size(), 1u);
+	for (const auto &stream : all->io_streams) {
+		if (stream.direction == compiled_io_stream_direction::RX) {
+			EXPECT_EQ(stream.admission_reserve, 64u);
+		}
+	}
+	const auto &inputs = all->receive_affinities.front().inputs;
+	ASSERT_EQ(inputs.size(), 1u);
+	ASSERT_EQ(inputs.front().locations.size(), 2u);
+	for (uint32_t i = 0; i < 2u; ++i) {
+		EXPECT_EQ(inputs.front().locations[i].context, i);
+		EXPECT_TRUE(inputs.front().locations[i].on_receiver);
+	}
+	auto bad = plan.value();
+	bad.mutable_receive_affinities(0)->set_reference_port("lan0");
+	EXPECT_FALSE(compile_provider_topology(bad).is_ok());
+	bad = plan.value();
+	*bad.add_receive_affinities() = plan.value().receive_affinities(0);
+	EXPECT_FALSE(compile_provider_topology(bad).is_ok());
+	bad = plan.value();
+	bad.mutable_receive_affinities(0)->set_logical_stage_id("rx");
+	EXPECT_FALSE(compile_provider_topology(bad).is_ok());
+
+	// Active re-entry makes each worker depend on its peer. The packet
+	// stages are still acyclic, but neither first CUT can now be sent.
+	bad = plan.value();
+	for (auto &stage : *bad.mutable_pipeline()->mutable_stages()) {
+		if (stage.stage_id() == "module0") {
+			stage.set_execution_mode(kinetum::axiom::v1::EXECUTION_MODE_ACTIVE);
+		}
+	}
+	for (auto &instance : *bad.mutable_stage_instances()) {
+		if (instance.logical_stage_id() == "module0") {
+			instance.set_active_origin_storage_domain_id("storage_dpdk_0");
+		}
+	}
+	const auto cyclic = kinetum::common::compile_transition_topology(bad);
+	ASSERT_FALSE(cyclic.is_ok());
+	EXPECT_NE(cyclic.error().message().find("cycle of CUT dependencies"), std::string::npos);
+	auto topology = kinetum::common::compile_transition_topology(plan.value());
+	ASSERT_TRUE(topology.is_ok()) << topology.error().message();
+	ASSERT_EQ(topology->boundaries.size(), 2u);
+	for (const auto &w : topology->workers) {
+		EXPECT_EQ(w.inbound_boundary_indices.size(), 1u);
+		EXPECT_EQ(w.outbound_boundary_indices.size(), 1u);
+		ASSERT_EQ(w.cut_groups.size(), 1u);
+		EXPECT_TRUE(w.cut_groups.front().inputs.empty());
+		EXPECT_EQ(w.cut_groups.front().outputs.size(), 1u);
+		const auto &owner = all->transition_topology.workers[w.worker_index];
+		for (const auto stream : owner.io_stream_indices) {
+			EXPECT_EQ(all->io_streams[stream].worker_index, w.worker_index);
+		}
+	}
+}
+
+/** @brief Each additional selected stateful stage has its own causally prior incoming sequence. */
+TEST(transition_topology, successive_selected_stages_get_different_output_dependencies)
+{
+	auto p = make_module_compiler_pipeline();
+	auto *a = p.mutable_stages(1);
+	a->mutable_module()->set_context_selection(kinetum::axiom::v1::MODULE_CONTEXT_SELECTION_MODULE);
+	auto second = *a;
+	second.set_stage_id("other");
+	second.mutable_module()->set_module_id("kinetum.test_other");
+	*p.add_stages() = std::move(second);
+	p.mutable_edges(1)->set_to_stage_id("other");
+	auto *last = p.add_edges();
+	last->set_from_stage_id("other");
+	last->set_to_stage_id("tx");
+	last->set_mode(kinetum::axiom::v1::EDGE_MODE_PUSH);
+	kinetum::gluon::planner_options opts;
+	opts.regions = 1;
+	opts.reserved_cores = 1;
+	opts.deployment_bindings = make_dpdk_rss_bindings(p);
+	opts.deployment_bindings.set_boundary_data_capacity(8);
+	opts.deployment_bindings.set_boundary_hold_capacity(8);
+	for (uint32_t i = 0; i < 2u; ++i) {
+		for (const auto &pair : {std::pair{"rx", "module0"}, std::pair{"module0", "other"}}) {
+			kinetum::test::add_zero_copy_stage_transition_binding(
+				opts.deployment_bindings, std::string(pair.first) + std::to_string(i), pair.first,
+				"lane_" + std::to_string(i), pair.second, "lane_" + std::to_string(1u - i),
+				"storage_dpdk_0");
+		}
+	}
+	auto plan = kinetum::gluon::plan(p, make_dpdk_compiler_hardware(), opts);
+	ASSERT_TRUE(plan.is_ok()) << plan.error().message();
+	auto topology = kinetum::common::compile_transition_topology(plan.value());
+	ASSERT_TRUE(topology.is_ok()) << topology.error().message();
+	ASSERT_EQ(topology->boundaries.size(), 4u);
+	for (const auto &w : topology->workers) {
+		ASSERT_EQ(w.cut_groups.size(), 2u);
+		EXPECT_TRUE(w.cut_groups[0].inputs.empty());
+		EXPECT_EQ(w.cut_groups[1].inputs.size(), 1u);
+	}
+
+	// Reordering protobuf rows must not change which packet stage gets progress credits.
+	auto shuffled = plan.value();
+	const int size = shuffled.stage_instances_size();
+	for (int rotation = 0; rotation < size; ++rotation) {
+		auto compiled = compile_provider_topology(shuffled);
+		ASSERT_TRUE(compiled.is_ok()) << compiled.error().message();
+		for (const auto &stage : compiled->stage_instances) {
+			const auto &id = stage.logical_stage_id;
+			const uint32_t wanted = id == "rx" ? 2u : id == "module0" ? 1u : 0u;
+			ASSERT_EQ(stage.admission_reserves.size(), 1u);
+			EXPECT_EQ(stage.admission_reserves.front(), wanted * 64u)
+				<< stage.stage_instance_id << " permutation " << rotation;
+		}
+		for (int j = 1; j < size; ++j) {
+			shuffled.mutable_stage_instances()->SwapElements(j - 1, j);
+		}
+	}
+}
+
+/** @brief The largest possible FIFO head protects sources on both long and short paths. */
+TEST(transition_topology, shared_head_preserves_the_longer_reserve)
+{
+	staging_progress graph;
+	const auto a = graph.add_resource();
+	const auto b = graph.add_resource();
+	const auto x = graph.add_position(a);
+	const auto y = graph.add_position(a);
+	const auto queue = graph.add_position(graph.add_resource());
+	const auto long_head = graph.add_position(b);
+	const auto short_head = graph.add_position(b);
+	const auto end = graph.add_position(a);
+	graph.link(x, queue, true);
+	graph.link(y, queue, true);
+	graph.link(queue, long_head, false);
+	graph.link(queue, short_head, false);
+	graph.link(long_head, end, true);
+	ASSERT_TRUE(graph.compile().is_ok());
+	uint32_t slots{};
+	EXPECT_FALSE(graph.reserve({x, 1, slots}));
+	EXPECT_FALSE(graph.reserve({x, 2, slots}));
+	ASSERT_TRUE(graph.reserve({x, 3, slots}));
+	EXPECT_EQ(slots, 2u);
+	ASSERT_TRUE(graph.reserve({y, 1024, slots}));
+	EXPECT_EQ(slots, 128u);
+	ASSERT_TRUE(graph.reserve({short_head, 1024, slots}));
+	EXPECT_EQ(slots, 0u);
+	ASSERT_TRUE(graph.reserve({long_head, 1024, slots}));
+	EXPECT_EQ(slots, 64u);
+}
+
+/** @brief A one-way transfer can use all staging slots in its source domain. */
+TEST(transition_topology, reserves_end_at_component_exits)
+{
+	staging_progress graph;
+	const auto first = graph.add_position(graph.add_resource());
+	const auto second = graph.add_position(graph.add_resource());
+	graph.link(first, second, true);
+	ASSERT_TRUE(graph.compile().is_ok());
+	uint32_t slots{};
+	ASSERT_TRUE(graph.reserve({first, 1, slots}));
+	EXPECT_EQ(slots, 0u);
 }
 
 /** @brief Verify complete exact provider facts compile into stable compact indices. */

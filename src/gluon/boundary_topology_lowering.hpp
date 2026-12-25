@@ -15,6 +15,7 @@
  * records rather than infer channels from logical regions.
  */
 
+#include "gen/kinetum/gluon/v1/bindings.pb.h"
 #include "gen/kinetum/gluon/v1/plan.pb.h"
 #include "src/common/status.hpp"
 
@@ -31,6 +32,7 @@ namespace kinetum::gluon
  * output. Multiple authored edges with the same directed executable endpoints
  * collapse to one SPSC boundary.
  *
+ * @param bindings Deployment input with optional per-boundary capacities.
  * @param plan Deployment plan with final executable and core placement facts.
  * @return OK after transactional publication; INVALID_ARGUMENT when any input
  *         fact is missing, duplicate, ambiguous, noncanonical, or prepopulated.
@@ -39,6 +41,8 @@ namespace kinetum::gluon
  * The caller must exclusively own plan. This function is cold-path planning
  * code and performs no synchronization.
  */
-[[nodiscard]] kinetum::common::status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan);
+[[nodiscard]] kinetum::common::status
+lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan,
+			const kinetum::gluon::v1::DeploymentBindings &bindings = {});
 
 }  // namespace kinetum::gluon

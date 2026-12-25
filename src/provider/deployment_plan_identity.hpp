@@ -14,10 +14,8 @@
  * clearing its self hash and declared timing volatility. Generic common code
  * therefore remains independent from provider semantics.
  *
- * Final plan arrays are order-contractual. This component never reorders those
- * arrays: changing their order changes plan identity. Facility references and
- * TX accepted-domain lists are sets, sorted after duplicate rejection. Only a
- * facility-reference set may be empty when its contract declares no dependency.
+ * Preserve order-contractual arrays. Normalize facility references, TX
+ * accepted domains and per-stage receive requests as duplicate-free sets.
  *
  * @par Thread Safety
  * Stateless and safe for concurrent calls on distinct messages. Callers must
@@ -55,13 +53,20 @@ namespace kinetum::provider
 [[nodiscard]] common::status canonicalize_tx_storage_binding(kinetum::gluon::v1::TxStorageBinding *binding);
 
 /**
+ * @brief Normalize requested inputs before compilation or identity calculation.
+ * @param plan Mutable deployment with requests in authored order.
+ * @return OK for exact, distinct stage IDs and nonempty reference inputs.
+ */
+[[nodiscard]] common::status canonicalize_receive_affinities(kinetum::gluon::v1::DeploymentPlan &plan);
+
+/**
  * @brief Canonicalize provider-owned fields in one mutable deployment plan.
  *
  * Every provider Any is decoded and repacked through its role-correct catalog
  * row. Every present facility reference must be a nonempty valid identity;
  * each set is duplicate-free and then sorted. Stream storage must match its
  * direction; TX admission uses the same nonempty-set normalizer as authoring.
- * Top-level plan arrays retain their exact order.
+ * Receive affinities form a set keyed by stage. Other top-level arrays retain their order.
  *
  * @param plan Mutable plan to canonicalize. Must not be null.
  * @return OK on success, or the exact unknown-field, contract, identity,

@@ -113,6 +113,8 @@ boundary_epoch_channel::boundary_epoch_channel(const common::compiled_transition
 	, receiver_slot_index_(receiver_slot_index)
 	, receiver_slot_(&receiver_slot)
 {
+	arrivals_ = &receiver_slab.arrivals_[receiver_slot_index / 64u];
+	arrival_bit_ = UINT64_C(1) << (receiver_slot_index % 64u);
 	if (data_ring_ == nullptr || !data_ring_->empty() || data_ring_->capacity() != facts.data_ring_capacity ||
 	    data_ring_->numa_node() != data_ring_numa_node_ || sender_slab_ == nullptr || sender_slot_ == nullptr ||
 	    receiver_slab_ == nullptr || receiver_slot_ == nullptr || !sender_slot_->pristine() ||
@@ -156,6 +158,9 @@ boundary_data_transfer_result boundary_epoch_channel::try_send_data(std::span<pa
 	}
 	if (KINETUM_UNLIKELY(transferred != 0u && !sender.data_enqueued.record_success(transferred))) {
 		std::terminate();
+	}
+	if (transferred != 0u) {
+		arrivals_->announced.fetch_or(arrival_bit_, std::memory_order_release);
 	}
 	return {transferred, false};
 }

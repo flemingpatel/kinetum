@@ -1539,6 +1539,81 @@ TEST(packet_runtime_construction, copied_boundary_records_use_the_destination_do
 	EXPECT_EQ(stats->engine.dropped_packets, 0u);
 }
 
+/** @brief Opposing copies release staging in both domains in either order without repeating a stage. */
+TEST(packet_runtime_construction, reciprocal_storage_copies_keep_their_original_credit_until_acceptance)
+{
+	for (const bool reverse : {false, true}) {
+		SCOPED_TRACE(reverse);
+		auto pipeline = kinetum::test::packet_runtime_fixture_detail::make_pipeline(std::nullopt);
+		auto bindings = kinetum::test::make_udp_test_deployment_bindings(pipeline);
+		const auto primary = bindings.packet_storage_domains(0);
+		auto *second = bindings.add_packet_storage_domains();
+		second->CopyFrom(primary);
+		second->set_storage_domain_id("storage_host_1");
+		const auto input = reverse ? second->storage_domain_id() : primary.storage_domain_id();
+		const auto other = reverse ? primary.storage_domain_id() : second->storage_domain_id();
+		for (auto &stream : *bindings.mutable_io_stream_bindings()) {
+			auto *queue = stream.mutable_queues(0);
+			if (stream.direction() == kinetum::gluon::v1::IO_STREAM_DIRECTION_RX) {
+				queue->set_rx_storage_domain_id(input);
+			} else {
+				queue->mutable_tx_storage()->set_storage_domain_ids(0, input);
+			}
+		}
+		for (const bool entering : {true, false}) {
+			auto *copy = bindings.add_storage_transition_bindings();
+			copy->set_transition_id(entering ? "enter" : "leave");
+			if (entering) {
+				auto *rx = copy->mutable_from_endpoint()->mutable_io();
+				rx->set_logical_name("wan0");
+				rx->set_direction(kinetum::gluon::v1::IO_STREAM_DIRECTION_RX);
+				rx->set_driver_queue_id(0u);
+			} else {
+				auto *from = copy->mutable_from_endpoint()->mutable_stage();
+				from->set_logical_stage_id("rx");
+				from->set_lane_id("lane_0");
+			}
+			auto *to = copy->mutable_to_endpoint()->mutable_stage();
+			to->set_logical_stage_id(entering ? "rx" : "parse");
+			to->set_lane_id("lane_0");
+			copy->set_from_storage_domain_id(entering ? input : other);
+			copy->set_to_storage_domain_id(entering ? other : input);
+			copy->set_staging_capacity(64u);
+			copy->set_staging_numa_node(0);
+			copy->mutable_configuration()->PackFrom(kinetum::transition::cpu::v1::BoundedCopyConfig{});
+		}
+
+		auto created = packet_runtime_test_owner::create_with_pipeline(std::move(pipeline), 1u, {}, &bindings);
+		ASSERT_TRUE(created.is_ok()) << created.error().message();
+		auto owner = std::move(created).value();
+		ASSERT_TRUE(owner->bootstrap().is_ok());
+		uint32_t delivered = 0u;
+		for (const uint32_t limit : {1792u, 1920u, 2048u}) {
+			while (delivered < limit) {
+				std::array<std::vector<uint8_t>, 32> packets;
+				for (auto &packet : packets) {
+					packet = build_eth_ipv4_udp(0x0a000001u, 0xc6336409u,
+								    static_cast<uint16_t>(10000u + delivered), 9999u,
+								    10u, {UINT8_C(0x51)});
+					ASSERT_TRUE(owner->send_packet_to_rx(packet).is_ok());
+					++delivered;
+				}
+				for (const auto &packet : packets) {
+					const auto returned =
+						owner->receive_packet_from_tx(2048u, TEST_PACKET_TIMEOUT_MS);
+					ASSERT_TRUE(returned.is_ok()) << returned.error().message();
+					EXPECT_EQ(returned.value(), packet);
+				}
+			}
+			const auto stats = await_packet_telemetry(owner->runtime(), limit, limit);
+			ASSERT_TRUE(stats.is_ok()) << stats.error().message();
+			EXPECT_EQ(stats->engine.rx_packets, limit);
+			EXPECT_EQ(stats->engine.tx_packets, limit);
+			EXPECT_EQ(stats->engine.dropped_packets, 0u);
+		}
+	}
+}
+
 /** @brief RX-to-stage and local-stage copies resume exact destination keys without repeating source execution. */
 TEST(packet_runtime_construction, rx_and_local_copies_bind_exact_execution_keys)
 {

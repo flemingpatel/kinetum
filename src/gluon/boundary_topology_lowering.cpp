@@ -9,6 +9,7 @@
 
 #include "src/gluon/boundary_topology_lowering.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -121,10 +122,26 @@ struct stage_owner {
 
 }  // namespace
 
-status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan)
+status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan,
+			       const kinetum::gluon::v1::DeploymentBindings &bindings)
 {
 	namespace topo = kinetum::common::execution_topology;
 	namespace sizing = kinetum::common::runtime_sizing;
+
+	const bool explicit_capacity = bindings.has_boundary_data_capacity();
+	if (explicit_capacity != bindings.has_boundary_hold_capacity()) {
+		return status::invalid_argument("boundary DATA and hold capacities must be specified together");
+	}
+	const uint32_t data_capacity = explicit_capacity ?
+					       bindings.boundary_data_capacity() :
+					       static_cast<uint32_t>(sizing::INTER_REGION_DATA_RING_CAPACITY);
+	const uint32_t hold_capacity = explicit_capacity ?
+					       bindings.boundary_hold_capacity() :
+					       static_cast<uint32_t>(sizing::BOUNDARY_FUTURE_OUTPUT_HOLD_CAPACITY);
+	if (data_capacity < 2 || hold_capacity < 2 || !std::has_single_bit(data_capacity) ||
+	    !std::has_single_bit(hold_capacity)) {
+		return status::invalid_argument("boundary capacities must be powers of two of at least two");
+	}
 
 	if (plan.boundaries_size() != 0) {
 		return status(
@@ -330,9 +347,9 @@ status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan)
 					const auto &existing = boundary_it->second;
 					if (existing.sender_worker_id() != source.worker->worker_id() ||
 					    existing.receiver_worker_id() != destination.worker->worker_id()) {
-						return status(
-							status_code::INVALID_ARGUMENT,
-							"duplicate executable endpoint pair resolves to different worker owners");
+						return status(status_code::INVALID_ARGUMENT,
+							      "duplicate executable endpoint pair "
+							      "resolves to different worker owners");
 					}
 					return status::ok();
 				}
@@ -348,10 +365,8 @@ status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan)
 				boundary.set_to_stage_instance_id(endpoints.second);
 				boundary.set_sender_worker_id(source.worker->worker_id());
 				boundary.set_receiver_worker_id(destination.worker->worker_id());
-				boundary.set_data_ring_capacity(
-					static_cast<uint32_t>(sizing::INTER_REGION_DATA_RING_CAPACITY));
-				boundary.set_future_output_hold_capacity(
-					static_cast<uint32_t>(sizing::BOUNDARY_FUTURE_OUTPUT_HOLD_CAPACITY));
+				boundary.set_data_ring_capacity(data_capacity);
+				boundary.set_future_output_hold_capacity(hold_capacity);
 				// DATA-ring memory is receiver-local because drain-through-cut and
 				// downstream admission are the ordered handoff's load-bearing side.
 				boundary.set_data_ring_numa_node(destination.numa_node);
@@ -369,6 +384,9 @@ status lower_boundary_topology(kinetum::gluon::v1::DeploymentPlan &plan)
 		}
 	}
 
+	if (explicit_capacity && boundaries_by_endpoint.empty()) {
+		return status::invalid_argument("explicit boundary capacities require a cross-worker route");
+	}
 	google::protobuf::RepeatedPtrField<kinetum::gluon::v1::BoundaryPlacement> emitted;
 	emitted.Reserve(static_cast<int>(boundaries_by_endpoint.size()));
 	for (const auto &[endpoints, boundary] : boundaries_by_endpoint) {

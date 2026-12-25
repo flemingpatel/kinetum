@@ -15,6 +15,7 @@
  */
 
 #include "src/axiom/axiom_contract.hpp"
+#include "src/modules/builtin_modules.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -219,11 +220,9 @@ struct validation_context {
 			if (stage.kind() == kinetum::axiom::v1::STAGE_KIND_PARSE_IPV4) {
 				parse_ipv4_stage_ids.insert(id);
 			}
-			// Built-in packet-policy modules consume parsed IPv4/L4 metadata.
 			if (stage.kind() == kinetum::axiom::v1::STAGE_KIND_MODULE) {
-				const std::string &module_id = stage.module().module_id();
-				if (module_id == "kinetum.acl" || module_id == "kinetum.nat44" ||
-				    module_id == "kinetum.qos") {
+				const auto *declaration = kinetum::modules::find_builtin(stage.module().module_id());
+				if (declaration != nullptr && declaration->requires_ipv4) {
 					ipv4_consumer_stage_ids.push_back(id);
 				}
 			}
@@ -597,12 +596,12 @@ canonical_topological_order_from_context(const validation_context &ctx)
 			}
 			if (parse_error == kinetum::algo::condition_parse_error::INVALID_FIELD ||
 			    parse_error == kinetum::algo::condition_parse_error::EMPTY_CONDITION) {
-				return status(
-					status_code::INVALID_ARGUMENT,
-					"Invalid edge condition field in '" + cond + "' for edge " +
-						edge.from_stage_id() + " -> " + edge.to_stage_id() +
-						". Valid fields: src_ip, dst_ip, src_port, dst_port, proto, dscp, flow_hash",
-					edge.from_stage_id());
+				return status(status_code::INVALID_ARGUMENT,
+					      "Invalid edge condition field in '" + cond + "' for edge " +
+						      edge.from_stage_id() + " -> " + edge.to_stage_id() +
+						      ". Valid fields: src_ip, dst_ip, src_port, "
+						      "dst_port, proto, dscp, flow_hash",
+					      edge.from_stage_id());
 			}
 			return status(status_code::INVALID_ARGUMENT,
 				      "Invalid edge condition operator in '" + cond + "' for edge " +
@@ -1154,10 +1153,10 @@ status_or<std::vector<std::string>> canonical_topological_order(const kinetum::a
 			if (control_triggered != control_fields_present ||
 			    (control_fields_present && !control_capacity_valid) ||
 			    control_triggered != (inbound_control_count[stage.stage_id()] != 0u)) {
-				return status(
-					status_code::INVALID_ARGUMENT,
-					"active stage '" + stage.stage_id() +
-						"' CONTROL trigger, mailbox/payload capacity, and inbound edge must be exact");
+				return status(status_code::INVALID_ARGUMENT,
+					      "active stage '" + stage.stage_id() +
+						      "' CONTROL trigger, mailbox/payload capacity, "
+						      "and inbound edge must be exact");
 			}
 
 			const bool pull_triggered = (stage.trigger_mask() & PULL_TRIGGER) != 0u;

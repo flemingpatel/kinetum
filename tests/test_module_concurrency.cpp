@@ -86,14 +86,24 @@ TEST(module_concurrency, tracked_async_epoch_work_is_exact_bit_two)
 	EXPECT_EQ(KINETUM_MOD_F_TRACKED_ASYNC_EPOCH_WORK, uint32_t{1} << 2);
 }
 
-/** @brief Verify the known mask contains exactly the four designed capabilities. */
+/** @brief Verify the known mask contains exactly the five designed capabilities. */
 TEST(module_concurrency, known_mask_is_complete_and_compact)
 {
-	constexpr uint32_t expected = (uint32_t{1} << 0) | (uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3);
-	EXPECT_EQ(KINETUM_MOD_F_KNOWN_MASK, expected);
+	constexpr uint32_t EXPECTED = (uint32_t{1} << 0) | (uint32_t{1} << 1) | (uint32_t{1} << 2) |
+				      (uint32_t{1} << 3) | (uint32_t{1} << 4);
+	EXPECT_EQ(KINETUM_MOD_F_KNOWN_MASK, EXPECTED);
 }
 
-/** @brief Verify every capability can be admitted independently. */
+/** @brief A receive view requires an admitted selector callback. */
+TEST(module_concurrency, receive_affinity_requires_selection)
+{
+	const auto invalid = valid_passive_descriptor(KINETUM_MOD_F_RECEIVE_AFFINITY);
+	EXPECT_FALSE(kinetum::dp::module::validate_module_descriptor(&invalid).is_ok());
+	const auto valid = valid_passive_descriptor(KINETUM_MOD_F_RECEIVE_AFFINITY | KINETUM_MOD_F_CONTEXT_SELECTION);
+	EXPECT_TRUE(kinetum::dp::module::validate_module_descriptor(&valid).is_ok());
+}
+
+/** @brief Verify each independent capability is admitted on its own. */
 TEST(module_concurrency, capabilities_are_independent_descriptor_claims)
 {
 	constexpr std::array<uint32_t, 4> flags{

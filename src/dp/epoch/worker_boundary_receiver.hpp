@@ -184,6 +184,11 @@ class worker_boundary_receiver final {
 	[[nodiscard]] bool transition_active() const noexcept;
 	/** @return true when all exact inbound CUTs are fully drained. */
 	[[nodiscard]] bool all_cuts_drained() const noexcept;
+	/**
+	 * @param ordinals Input dependencies of one output group, in receiver order.
+	 * @return True when all listed inputs have drained through their exact cuts.
+	 */
+	[[nodiscard]] bool cuts_drained(std::span<const uint32_t> ordinals) const noexcept;
 	/** @return true after all exact ACKs have transferred to channel ownership. */
 	[[nodiscard]] bool all_acks_published() const noexcept;
 	/** @return Number of exact inbound receiver endpoints. */
@@ -288,6 +293,14 @@ class worker_boundary_receiver final {
 		boundary_epoch_worker_slab::receiver_timing_state *timing{nullptr};  ///< Transition-only timing facts.
 		kinetum::algo::single_writer_snapshot<POLICY_PUBLICATION_FIELD_COUNT> *publication{
 			nullptr};  ///< One-shot coherent transition proof.
+
+		/** @return True after this exact sequence drains and before activation. */
+		[[nodiscard]] bool drained() const noexcept
+		{
+			return policy != nullptr && channel != nullptr &&
+			       policy->phase == boundary_epoch_receiver_phase::CUT_DRAINED &&
+			       policy->accepted_cut.valid() && !channel->has_pending_ack();
+		}
 	};
 
 	/**

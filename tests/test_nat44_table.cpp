@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <memory_resource>
 
 #include "src/modules/nat44/nat44_impl.hpp"
@@ -369,8 +371,8 @@ TEST(nat44_table_test, unsolicited_inbound_rejected)
 /** @brief Separate contexts cannot alias one public endpoint and each reply returns to its own session. */
 TEST(nat44_table_test, context_residues_preserve_independent_return_ownership)
 {
-	constexpr std::string_view CONFIG =
-		R"json({"pools":[{"public_ip_ranges":["203.0.113.1"],"port_min":10000,"port_max":10003}],"max_total_sessions":4})json";
+	constexpr std::string_view CONFIG = R"json({"pools":[{"public_ip_ranges":["203.0.113.1"],)json"
+					    R"json("port_min":10000,"port_max":10003}],"max_total_sessions":4})json";
 	const auto first_policy = kinetum::test::compile_nat_for_test(CONFIG, {0u, 2u});
 	const auto second_policy = kinetum::test::compile_nat_for_test(CONFIG, {1u, 2u});
 	ASSERT_NE(first_policy, nullptr);
@@ -406,12 +408,14 @@ TEST(nat44_table_test, context_residues_preserve_independent_return_ownership)
 /** @brief Pool updates preserve live endpoints, then expired sessions reuse only the same owner's ports. */
 TEST(nat44_table_test, pool_update_preserves_live_endpoints_and_residue_after_expiration)
 {
-	const auto original = kinetum::test::compile_nat_for_test(
-		R"({"pools":[{"public_ip_ranges":["203.0.113.1"],"port_min":10000,"port_max":10003}],"session_timeout_s":1})",
-		{1u, 2u});
-	const auto replacement = kinetum::test::compile_nat_for_test(
-		R"({"pools":[{"public_ip_ranges":["203.0.113.2"],"port_min":20000,"port_max":20003}],"session_timeout_s":1})",
-		{1u, 2u});
+	const auto original =
+		kinetum::test::compile_nat_for_test(R"({"pools":[{"public_ip_ranges":["203.0.113.1"],)"
+						    R"("port_min":10000,"port_max":10003}],"session_timeout_s":1})",
+						    {1u, 2u});
+	const auto replacement =
+		kinetum::test::compile_nat_for_test(R"({"pools":[{"public_ip_ranges":["203.0.113.2"],)"
+						    R"("port_min":20000,"port_max":20003}],"session_timeout_s":1})",
+						    {1u, 2u});
 	ASSERT_NE(original, nullptr);
 	ASSERT_NE(replacement, nullptr);
 	nat44_table table(4u, *std::pmr::get_default_resource(), {1u, 2u});
@@ -536,4 +540,74 @@ TEST(nat44_table_test, compile_blob_defaults_max_sessions_when_unset)
 	auto compiled = kinetum::test::compile_nat_for_test(blob, {0u, 1u});
 	ASSERT_NE(compiled, nullptr);
 	EXPECT_EQ(compiled->max_sessions, NAT_DEFAULT_MAX_SESSIONS);
+}
+
+/** @brief Successive new sessions may use available local ports beyond the preceding search window. */
+TEST(nat44_table_test, fresh_connections_advance_the_locality_search)
+{
+	auto pools = make_test_pools(512u);
+	nat44_table table(512u, *std::pmr::get_default_resource(), {0u, 1u});
+	kinetum_receive_affinity view{};
+	view.input_count = 2u;
+	view.locate = [](const void *, uint32_t input, const kinetum_flow_tuple4 *tuple) -> kinetum_receive_location {
+		return {0u, static_cast<uint32_t>(input == 0u || tuple->dst_port % 16u == 0u)};
+	};
+	for (uint16_t private_port = 10000u; private_port < 10128u; ++private_port) {
+		uint32_t public_ip = 0u, private_ip = 0u;
+		uint16_t public_port = 0u, recovered_port = 0u;
+		ASSERT_TRUE(table.translate(SEC_TO_NS, pools, true, 17u, 0x0a000001u, private_port, 0xc6336409u, 9999u,
+					    &public_ip, &public_port, &view));
+		ASSERT_EQ(public_port % 16u, 0u);
+		ASSERT_TRUE(table.translate(SEC_TO_NS, pools, false, 17u, 0xc6336409u, 9999u, public_ip, public_port,
+					    &private_ip, &recovered_port));
+		EXPECT_EQ(private_ip, 0x0a000001u);
+		EXPECT_EQ(recovered_port, private_port);
+	}
+}
+
+/** @brief A locality miss keeps the full port pool, including its end, and a policy change preserves live replies. */
+TEST(nat44_table_test, a_different_receive_owner_never_removes_a_legal_translation)
+{
+	const auto original = kinetum::test::compile_nat_for_test(
+		R"({"pools":[{"public_ip_ranges":["203.0.113.1"],"port_min":65472,"port_max":65535}]})", {0u, 1u});
+	const auto replacement = kinetum::test::compile_nat_for_test(
+		R"({"pools":[{"public_ip_ranges":["203.0.113.2"],"port_min":16000,"port_max":16063}]})", {0u, 1u});
+	ASSERT_NE(original, nullptr);
+	ASSERT_NE(replacement, nullptr);
+	kinetum_receive_affinity view{};
+	view.input_count = 2u;
+	view.locate = [](const void *, uint32_t input, const kinetum_flow_tuple4 *tuple) -> kinetum_receive_location {
+		if (input == 1u && tuple->protocol == 6u) {
+			return {UINT32_MAX, 0u};
+		}
+		return {0u, static_cast<uint32_t>(input == 0u)};
+	};
+	for (const uint8_t protocol : std::array<uint8_t, 2>{6u, 17u}) {
+		nat44_table table(256u, *std::pmr::get_default_resource(), {0u, 1u});
+		std::array<uint16_t, 128> translated{};
+		for (std::size_t i = 0; i < translated.size(); ++i) {
+			const auto &policy = i < 64u ? *original : *replacement;
+			uint32_t address = 0u;
+			ASSERT_TRUE(table.translate(SEC_TO_NS, policy, true, protocol, 0x0a000001u,
+						    static_cast<uint16_t>(10000u + i), 0xc6336409u, 9999u, &address,
+						    &translated[i], &view));
+			EXPECT_EQ(address, i < 64u ? 0xcb007101u : 0xcb007102u);
+			if (i == 63u) {
+				uint16_t port = 0u;
+				EXPECT_FALSE(table.translate(SEC_TO_NS, policy, true, protocol, 0x0a000002u, 20000u,
+							     0xc6336409u, 9999u, &address, &port, &view));
+			}
+		}
+		for (std::size_t i = 0; i < translated.size(); ++i) {
+			uint32_t address = 0u;
+			uint16_t port = 0u;
+			ASSERT_TRUE(table.translate(2u * SEC_TO_NS, *replacement, false, protocol, 0xc6336409u, 9999u,
+						    i < 64u ? 0xcb007101u : 0xcb007102u, translated[i], &address,
+						    &port));
+			EXPECT_EQ(address, 0x0a000001u);
+			EXPECT_EQ(port, 10000u + i);
+		}
+		EXPECT_EQ(table.get_stats().total_created, 128u);
+		EXPECT_EQ(table.get_stats().allocation_failures, 1u);
+	}
 }

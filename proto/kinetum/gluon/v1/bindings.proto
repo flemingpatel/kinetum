@@ -148,4 +148,11 @@ message DeploymentBindings {
   repeated StorageTransitionBinding storage_transition_bindings = 8;
   repeated ActiveOriginBinding active_origin_bindings = 9;
   repeated ModuleContextResourceBinding module_context_resource_bindings = 10;
+
+  // At most one requested reference input per selecting stage.
+  repeated ReceiveAffinity receive_affinities = 11;
+
+  // Supply both powers of two or neither. These apply to each DATA boundary.
+  optional uint32 boundary_data_capacity = 12;
+  optional uint32 boundary_hold_capacity = 13;
 }

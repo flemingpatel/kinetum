@@ -130,10 +130,15 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 				return queue.records;
 			}
 		}
+		/** @return Current depth of the live FIFO, including appends since the ready snapshot. */
+		[[nodiscard]] std::size_t size() const noexcept
+		{
+			return native_payload ? queue.slots.size() : queue.records.size();
+		}
 		/** @return Whether the live FIFO has retired every pointer. */
 		[[nodiscard]] bool empty() const noexcept
 		{
-			return native_payload ? queue.slots.empty() : queue.records.empty();
+			return size() == 0u;
 		}
 		queues queue;		    ///< One FIFO control block.
 		const bool native_payload;  ///< Immutable discriminator adjacent to ready membership.
@@ -209,28 +214,67 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 	{
 		return future_ != nullptr ? future_->capacity : 0u;
 	}
-	/** @return Active capacity available to new ownership. */
-	[[nodiscard]] std::size_t active_available() const noexcept
+	/**
+	 * @param protected_slots Positions needed for downstream progress in this role.
+	 * @return Active capacity available to this admission.
+	 */
+	[[nodiscard]] std::size_t active_available(std::size_t protected_slots = 0u) const noexcept
 	{
-		return available_(*active_);
+		return available_(*active_, protected_slots);
 	}
-	/** @return Future capacity available to RX, or zero when absent. */
-	[[nodiscard]] std::size_t future_available() const noexcept
+	/**
+	 * @param protected_slots Positions needed after this role rotates to active.
+	 * @return Available future RX capacity, or zero when no future role exists.
+	 */
+	[[nodiscard]] std::size_t future_available(std::size_t protected_slots = 0u) const noexcept
 	{
-		return future_ != nullptr ? available_(*future_) : 0u;
+		return future_ != nullptr ? available_(*future_, protected_slots) : 0u;
 	}
-	/** @param count Exact requested claims. @return True after reserving the complete active population. */
-	[[nodiscard]] bool reserve_active(std::size_t count = 1u) noexcept
+	/**
+	 * @brief Reserve active slots while preserving downstream capacity.
+	 * @param count Exact number of slots to claim. Zero changes no ownership.
+	 * @param protected_slots Minimum free capacity after a positive claim.
+	 * @return True on success. Refusal leaves the role unchanged.
+	 */
+	[[nodiscard]] bool reserve_active(std::size_t count = 1u, std::size_t protected_slots = 0u) noexcept
 	{
-		return reserve_(*active_, count);
+		return reserve_(*active_, count, protected_slots);
 	}
+
+	/**
+	 * @brief Reserve the leading compatible run within the active role's live allowance.
+	 * @param maximum Unconsumed FIFO prefix within the input allowance.
+	 * @param protected_slots Capacity unavailable to this admission.
+	 * @param measure Inspect up to the supplied limit without mutating staging. Return
+	 *        the exact nonempty run length, including the already validated head.
+	 * @return Reserved count, or zero without invoking the callback if no slot fits.
+	 */
+	template <typename measure_type>
+	[[nodiscard]] std::size_t reserve_active_prefix(std::size_t maximum, std::size_t protected_slots,
+							measure_type &&measure) noexcept
+		requires(std::is_nothrow_invocable_v<measure_type &, std::size_t> &&
+			 std::is_same_v<std::invoke_result_t<measure_type &, std::size_t>, std::size_t>)
+	{
+		auto &role = *active_;
+		const auto limit = std::min(maximum, available_(role, protected_slots));
+		if (limit == 0u) {
+			return 0u;
+		}
+		const auto count = measure(limit);
+		if (count == 0u || count > limit) {
+			std::terminate();
+		}
+		claim_(role, count);
+		return count;
+	}
+
 	/** @param count Exact requested claims. @return True after reserving the complete future population. */
 	[[nodiscard]] bool reserve_future(std::size_t count = 1u) noexcept
 	{
 		if (future_ == nullptr) {
 			std::terminate();
 		}
-		return reserve_(*future_, count);
+		return reserve_(*future_, count, 0u);
 	}
 
 	/**
@@ -294,7 +338,9 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 	 * @param scratch Initialized pointer scratch of at most the worker burst bound.
 	 * @param consume Resolves or retains every record's existing reservation; may enqueue.
 	 *
-	 * Each key is serviced at most once. Newly ready keys wait for another turn;
+	 * The first key may use the full budget. A later key that cannot fit
+	 * stays first for the next turn. Each key runs at most once.
+	 * Newly ready keys wait for another turn;
 	 * appends to an already waiting key retain FIFO order. A nonempty remainder
 	 * reserves its next ready position before callback-produced keys. Recursive service and
 	 * role rotation during a callback violate sole ownership and terminate.
@@ -347,12 +393,21 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 			return;
 		}
 		std::size_t remaining_keys = role.ready->size();
+		const auto initial_budget = budget;
 		while (remaining_keys && budget) {
-			uint32_t key = NO_SERVICE;
-			if (!role.ready->try_pop(key) || key >= role.keys.size()) {
+			const auto *head = role.ready->front();
+			if (head == nullptr || *head >= role.keys.size()) {
 				std::terminate();
 			}
-			auto &state = role.keys[key];
+			auto &state = role.keys[*head];
+			// An earlier callback may have appended to the waiting key.
+			if (budget < initial_budget && state.size() > budget) {
+				return;
+			}
+			uint32_t key = NO_SERVICE;
+			if (!role.ready->try_pop(key)) {
+				std::terminate();
+			}
 			service(state, [&](auto &queue, auto scratch, auto &consume) noexcept {
 				using pointer = typename decltype(scratch)::element_type;
 				using prefix_type = std::span<const pointer>;
@@ -436,26 +491,41 @@ class alignas(algo::CACHE_LINE_SIZE) packet_epoch_input_staging final {
 		, numa_node_(numa_node)
 	{
 	}
-	/** @param role Exact selected role. @return Remaining capacity after validating both ownership counts. */
-	[[nodiscard]] static std::size_t available_(const role_state &role) noexcept
+	/**
+	 * @param role Exact selected role.
+	 * @param protected_slots Unavailable to this admission, even in an otherwise empty role.
+	 * @return Remaining capacity after accounting for live ownership and downstream claims.
+	 */
+	[[nodiscard]] static std::size_t available_(const role_state &role, std::size_t protected_slots) noexcept
 	{
 		if (role.occupied > role.capacity || role.reservations > role.occupied) {
 			std::terminate();
 		}
-		return role.capacity - role.occupied;
+		const auto unused = role.capacity - role.occupied;
+		return unused > protected_slots ? unused - protected_slots : 0u;
 	}
 	/**
-	 * @param role Exact selected role.
-	 * @param count Exact requested population; zero changes no ownership.
-	 * @return True after retaining the complete unpublished population, false before mutation on full.
+	 * @param role Exact role whose protected space was checked.
+	 * @param count Slots proved available in this same owner operation.
 	 */
-	[[nodiscard]] static bool reserve_(role_state &role, std::size_t count) noexcept
+	static void claim_(role_state &role, std::size_t count) noexcept
 	{
-		if (count > available_(role)) {
-			return false;
-		}
 		role.occupied += count;
 		role.reservations += count;
+	}
+
+	/**
+	 * @param role Exact selected role.
+	 * @param count Exact number of slots to claim.
+	 * @param protected_slots Capacity unavailable to this admission.
+	 * @return True for a complete reservation or zero count, false before mutation otherwise.
+	 */
+	[[nodiscard]] static bool reserve_(role_state &role, std::size_t count, std::size_t protected_slots) noexcept
+	{
+		if (count > available_(role, protected_slots)) {
+			return false;
+		}
+		claim_(role, count);
 		return true;
 	}
 	/**

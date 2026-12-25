@@ -49,8 +49,8 @@ worker_boundary_receiver::create(uint32_t worker_index, uint64_t runtime_generat
 			    channel->runtime_generation() != runtime_generation ||
 			    channel->receiver_endpoint_numa_node() != numa_node || channel->sender_closed() ||
 			    !channel->empty() || channel->endpoint_storage_sealed()) {
-				return common::status::failed_precondition(
-					"boundary receiver endpoint does not equal one clean unsealed compiled ownership");
+				return common::status::failed_precondition("boundary receiver endpoint does not equal "
+									   "one clean unsealed compiled ownership");
 			}
 			const uint32_t boundary_index = channel->boundary_index();
 			if (have_previous && boundary_index <= previous_boundary) {
@@ -464,11 +464,16 @@ bool worker_boundary_receiver::all_cuts_drained() const noexcept
 	if (!transition_active_ || activation_acknowledged_) {
 		return false;
 	}
-	return std::all_of(endpoints_.begin(), endpoints_.end(), [](const endpoint &entry) {
-		return entry.policy != nullptr && entry.channel != nullptr &&
-		       entry.policy->phase == boundary_epoch_receiver_phase::CUT_DRAINED &&
-		       entry.policy->accepted_cut.valid() && !entry.channel->has_pending_ack();
-	});
+	return std::all_of(endpoints_.begin(), endpoints_.end(), [](const endpoint &entry) { return entry.drained(); });
+}
+
+bool worker_boundary_receiver::cuts_drained(std::span<const uint32_t> ordinals) const noexcept
+{
+	if (!transition_active_ || activation_acknowledged_) {
+		return false;
+	}
+	return std::all_of(ordinals.begin(), ordinals.end(),
+			   [this](uint32_t input) { return endpoint_(input).drained(); });
 }
 
 bool worker_boundary_receiver::all_acks_published() const noexcept

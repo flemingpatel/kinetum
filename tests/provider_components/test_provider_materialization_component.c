@@ -8,9 +8,9 @@
  *
  * This hardened test image implements seven contracts across the five provider
  * roles: DPDK process-facility, CPU execution, UDP and DPDK I/O, host and DPDK
- * storage, and same-domain transition. Factories publish complete inert
- * operation records, validate the production-shaped dependency handles, and
- * record their linear ownership events through one test-supplied descriptor.
+ * storage, and same-domain transition. The single-node facility runs one
+ * lifecycle executor. Packet I/O remains inert. Factories validate dependency
+ * handles and record ownership events through one test-supplied descriptor.
  * A single exact non-facility role may be selected to fail before publishing
  * ownership, allowing the real materializer's complete rollback and
  * post-facility fail-stop order to be observed without a second materializer.
@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 #include <unistd.h>
 
 #include "gen/kinetum/provider/provider_build_identity.h"
@@ -32,7 +33,7 @@
 /** Test-only inherited descriptor used for bounded ownership-event records. */
 #define KINETUM_TEST_MATERIALIZER_TRACE_FD "KINETUM_TEST_MATERIALIZER_TRACE_FD"
 
-/** Test-only role or A0/A1 driver index selected for factory/activation failure. */
+/** Test-only factory, receive-query or driver activation failure. */
 #define KINETUM_TEST_MATERIALIZER_FAIL_ROLE "KINETUM_TEST_MATERIALIZER_FAIL_ROLE"
 
 /** Test-only successful callback selected to return forbidden diagnostic residue. */
@@ -73,9 +74,37 @@ struct materialization_test_instance {
 	kinetum_provider_storage_transition_operations transition_operations;  ///< Transition role result.
 	kinetum_packet_rx_burst_operations *rx_operations;		       ///< Exact filtered RX operation rows.
 	kinetum_packet_tx_burst_operations *tx_operations;		       ///< Exact filtered TX operation rows.
-	uint32_t *port_indices;	 ///< Exact driver-local observation port order.
-	uint32_t port_count;	 ///< Complete port-index population.
+	uint32_t *port_indices;	  ///< Exact driver-local observation port order.
+	uint32_t port_count;	  ///< Complete port-index population.
+	uint32_t rx_port_index;	  ///< Sole input port of the two-port driver fixture.
+	thrd_t executor;	  ///< Facility-owned lifecycle thread until join.
+	uint32_t executor_index;  ///< Nonzero service index while the executor is live.
+	int32_t executor_core;	  ///< CPU identity supplied by the compiled service.
 };
+
+_Static_assert(_Alignof(struct materialization_test_instance) == _Alignof(kinetum_packet_rx_burst_operations) &&
+		       _Alignof(struct materialization_test_instance) == _Alignof(kinetum_packet_tx_burst_operations),
+	       "driver and queue operations must share an allocation alignment");
+
+/**
+ * @brief Allocate zeroed rows at the alignment required by their operation tables.
+ *
+ * @param count Positive number of rows.
+ * @param stride Size of one row, including its trailing padding.
+ * @return Storage released by free(), or null on overflow or allocation failure.
+ */
+static void *allocate_rows(size_t count, size_t stride)
+{
+	if (count == 0 || stride > SIZE_MAX / count) {
+		return NULL;
+	}
+	const size_t bytes = count * stride;
+	void *rows = aligned_alloc(_Alignof(struct materialization_test_instance), bytes);
+	if (rows != NULL) {
+		memset(rows, 0, bytes);
+	}
+	return rows;
+}
 
 /**
  * @brief Clear one optional caller-owned diagnostic.
@@ -127,7 +156,7 @@ static int record_event(int descriptor, char event)
 }
 
 /**
- * @brief Test whether one exact role is selected for factory failure.
+ * @brief Test whether one exact operation is selected for failure.
  *
  * @param role Stable role event byte.
  * @return Nonzero only when the injected failure selector equals @p role.
@@ -348,6 +377,47 @@ static kinetum_packet_rx_burst_result receive_no_packets(void *state, kinetum_pa
 }
 
 /**
+ * @brief The inert driver has no covered transport tuples.
+ * @param state Driver owning the query.
+ * @param src_ip Source IPv4 address.
+ * @param dst_ip Destination IPv4 address.
+ * @param src_port Source transport port.
+ * @param dst_port Destination transport port.
+ * @param protocol IPv4 protocol.
+ * @return The ABI's uncovered-queue sentinel.
+ */
+static uint32_t predict_no_queue(const void *state, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+				 uint16_t dst_port, uint8_t protocol)
+{
+	(void)state;
+	(void)src_ip;
+	(void)dst_ip;
+	(void)src_port;
+	(void)dst_port;
+	(void)protocol;
+	return UINT32_MAX;
+}
+
+/**
+ * @brief Record each cold receive query bound to the fixture's sole RX port.
+ * @param state Live I/O driver.
+ * @param port_index Compact index of the requested port.
+ * @param result Borrowed operation returned to the runtime.
+ * @return One on successful binding, zero for a foreign port or a live driver.
+ */
+static uint8_t bind_receive_query(void *state, uint32_t port_index, kinetum_provider_receive_query *result)
+{
+	struct materialization_test_instance *instance = state;
+	if (instance == NULL || result == NULL || instance->packet_io_active || port_index != instance->rx_port_index ||
+	    !record_event(instance->trace_fd, 'Q')) {
+		return 0u;
+	}
+	result->state = instance;
+	result->queue = predict_no_queue;
+	return 1u;
+}
+
+/**
  * @brief Consume no packet through one inert transmit queue.
  *
  * @param state Inert I/O-driver instance.
@@ -478,52 +548,57 @@ static kinetum_provider_status bind_inert_coordinator(void *state, uint32_t serv
 }
 
 /**
- * @brief Reject inert runtime-service launch without retaining callback storage.
+ * @brief Launch the sole lifecycle executor of the single-node fixture.
  *
  * @param state Exact process-facility instance.
  * @param service_index Candidate runtime-service index.
  * @param cpu_core_id Candidate runtime-service CPU identity.
- * @param entry Borrowed service entry point, never retained or invoked.
- * @param argument Borrowed service argument, never retained.
+ * @param entry Borrowed service entry point.
+ * @param argument Borrowed service argument retained through join.
  * @param diagnostic Mutable caller-owned diagnostic.
- * @return FAILED_PRECONDITION for the exact process-facility instance.
+ * @return OK only after the facility owns a live executor.
  */
-static kinetum_provider_status reject_runtime_service_launch(void *state, uint32_t service_index, int32_t cpu_core_id,
-							     kinetum_provider_runtime_service_entry_fn entry,
-							     void *argument, kinetum_provider_diagnostic *diagnostic)
+static kinetum_provider_status launch_runtime_service(void *state, uint32_t service_index, int32_t cpu_core_id,
+						      kinetum_provider_runtime_service_entry_fn entry, void *argument,
+						      kinetum_provider_diagnostic *diagnostic)
 {
 	struct materialization_test_instance *instance = (struct materialization_test_instance *)state;
-	(void)service_index;
-	(void)cpu_core_id;
-	(void)entry;
-	(void)argument;
 	clear_diagnostic(diagnostic);
-	if (instance == NULL || instance->role != KINETUM_PROVIDER_ROLE_PROCESS_FACILITY) {
+	if (instance == NULL || instance->role != KINETUM_PROVIDER_ROLE_PROCESS_FACILITY || service_index == 0u ||
+	    cpu_core_id < 0 || entry == NULL || argument == NULL || instance->executor_index != 0u) {
 		return KINETUM_PROVIDER_STATUS_INVALID_ARGUMENT;
 	}
-	return KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION;
+	if (thrd_create(&instance->executor, entry, argument) != thrd_success) {
+		return KINETUM_PROVIDER_STATUS_RESOURCE_EXHAUSTED;
+	}
+	instance->executor_index = service_index;
+	instance->executor_core = cpu_core_id;
+	return KINETUM_PROVIDER_STATUS_OK;
 }
 
 /**
- * @brief Reject inert runtime-service join because no launch can succeed.
+ * @brief Release the borrowed entry storage only after the exact executor joins.
  *
  * @param state Exact process-facility instance.
  * @param service_index Candidate runtime-service index.
  * @param cpu_core_id Candidate runtime-service CPU identity.
  * @param diagnostic Mutable caller-owned diagnostic.
- * @return FAILED_PRECONDITION for the exact process-facility instance.
+ * @return OK after join, retaining ownership on failure.
  */
-static kinetum_provider_status reject_runtime_service_join(void *state, uint32_t service_index, int32_t cpu_core_id,
-							   kinetum_provider_diagnostic *diagnostic)
+static kinetum_provider_status join_runtime_service(void *state, uint32_t service_index, int32_t cpu_core_id,
+						    kinetum_provider_diagnostic *diagnostic)
 {
 	struct materialization_test_instance *instance = (struct materialization_test_instance *)state;
-	(void)service_index;
-	(void)cpu_core_id;
 	clear_diagnostic(diagnostic);
-	if (instance == NULL || instance->role != KINETUM_PROVIDER_ROLE_PROCESS_FACILITY) {
+	if (instance == NULL || instance->role != KINETUM_PROVIDER_ROLE_PROCESS_FACILITY || service_index == 0u ||
+	    service_index != instance->executor_index || cpu_core_id != instance->executor_core) {
 		return KINETUM_PROVIDER_STATUS_INVALID_ARGUMENT;
 	}
-	return KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION;
+	if (thrd_join(instance->executor, NULL) != thrd_success) {
+		return KINETUM_PROVIDER_STATUS_IMPLEMENTATION_ERROR;
+	}
+	instance->executor_index = 0u;
+	return KINETUM_PROVIDER_STATUS_OK;
 }
 
 /**
@@ -617,7 +692,7 @@ static void destroy_instance(void *opaque)
 {
 	struct materialization_test_instance *instance = (struct materialization_test_instance *)opaque;
 	char event = '\0';
-	if (instance == NULL || instance->packet_io_active != 0) {
+	if (instance == NULL || instance->packet_io_active != 0 || instance->executor_index != 0u) {
 		abort();
 	}
 	switch (instance->role) {
@@ -691,7 +766,7 @@ static struct materialization_test_instance *begin_factory(kinetum_provider_role
 		*failure_status = KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION;
 		return NULL;
 	}
-	instance = (struct materialization_test_instance *)calloc(1u, sizeof(*instance));
+	instance = allocate_rows(1u, sizeof(*instance));
 	if (instance == NULL) {
 		*failure_status = KINETUM_PROVIDER_STATUS_RESOURCE_EXHAUSTED;
 		return NULL;
@@ -731,8 +806,8 @@ static kinetum_provider_status create_process_facility(const kinetum_provider_fa
 	instance->facility_operations.register_worker_thread = invalid_register_worker;
 	instance->facility_operations.unregister_worker_thread = record_unexpected_worker_unregister;
 	instance->facility_operations.bind_runtime_service_coordinator = bind_inert_coordinator;
-	instance->facility_operations.launch_runtime_service = reject_runtime_service_launch;
-	instance->facility_operations.join_runtime_service = reject_runtime_service_join;
+	instance->facility_operations.launch_runtime_service = launch_runtime_service;
+	instance->facility_operations.join_runtime_service = join_runtime_service;
 	instance->facility_operations.generation = request->runtime_generation;
 	instance->facility_operations.facility_index = facts->facility_index;
 	result->instance = instance;
@@ -872,12 +947,10 @@ static kinetum_provider_status create_io_driver(const kinetum_provider_factory_r
 		}
 	}
 	if (rx_count != 0) {
-		instance->rx_operations =
-			(kinetum_packet_rx_burst_operations *)calloc(rx_count, sizeof(*instance->rx_operations));
+		instance->rx_operations = allocate_rows(rx_count, sizeof(*instance->rx_operations));
 	}
 	if (tx_count != 0) {
-		instance->tx_operations =
-			(kinetum_packet_tx_burst_operations *)calloc(tx_count, sizeof(*instance->tx_operations));
+		instance->tx_operations = allocate_rows(tx_count, sizeof(*instance->tx_operations));
 	}
 	if ((rx_count != 0 && instance->rx_operations == NULL) || (tx_count != 0 && instance->tx_operations == NULL)) {
 		discard_instance(instance);
@@ -892,9 +965,11 @@ static kinetum_provider_status create_io_driver(const kinetum_provider_factory_r
 		}
 		if (stream->direction == KINETUM_PROVIDER_IO_DIRECTION_RX) {
 			kinetum_packet_rx_burst_operations *operations = &instance->rx_operations[rx_index++];
+			instance->rx_port_index = stream->port_index;
 			operations->state = instance;
 			operations->receive_burst = receive_no_packets;
 			operations->maximum_burst = UINT16_C(1);
+			operations->request_multiple = UINT16_C(1);
 			operations->logical_port = (uint16_t)port->logical_port_id;
 		} else {
 			kinetum_packet_tx_burst_operations *operations = &instance->tx_operations[tx_index++];
@@ -915,6 +990,9 @@ static kinetum_provider_status create_io_driver(const kinetum_provider_factory_r
 	instance->io_operations.rx_queue_count = rx_count;
 	instance->io_operations.tx_queue_count = tx_count;
 	instance->io_operations.io_driver_index = facts->io_driver_index;
+	if (is_dpdk_driver && rx_count != 0u && !role_must_fail('Q')) {
+		instance->io_operations.bind_receive_query = bind_receive_query;
+	}
 	result->instance = instance;
 	result->operations = &instance->io_operations;
 	result->destroy = destroy_instance;

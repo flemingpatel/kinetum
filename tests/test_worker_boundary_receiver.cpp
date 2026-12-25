@@ -287,10 +287,10 @@ void begin_transition_for_death(receiver_test_owner &owner)
 void receive_data(receiver_test_owner &owner, packet_record &record, bool retire)
 {
 	packet_record *received = nullptr;
-	const auto result = owner.channel->receive_data(1u, [&](packet_record *value) noexcept {
-		owner.ledger->acquire(value->metadata.epoch);
-		received = value;
-		return true;
+	const auto result = owner.channel->receive_data(1u, [&](const auto &prefix) noexcept {
+		received = prefix[0];
+		owner.ledger->acquire(received->metadata.epoch);
+		return prefix.size();
 	});
 	if (retire) {
 		if (received != nullptr) {
@@ -474,6 +474,45 @@ TEST(worker_boundary_receiver, policy_state_is_cacheline_exact_and_receiver_numa
 	activate_and_acknowledge(owner);
 }
 
+/** @brief Distinguish a drained inbound edge from activation of a worker with old local work. */
+TEST(worker_boundary_receiver, mixed_local_and_remote_retire_in_both_orders)
+{
+	const int32_t node = test_numa_node();
+	ASSERT_GE(node, 0);
+	for (const bool retire_local_first : {false, true}) {
+		auto owner = make_receiver(node);
+		ASSERT_TRUE(owner);
+		packet_record local{};
+		packet_record remote{};
+		local.metadata.epoch = TEST_ACTIVE_EPOCH;
+		remote.metadata.epoch = TEST_ACTIVE_EPOCH;
+		owner.ledger->acquire(local.metadata.epoch);
+		ASSERT_EQ(owner.channel->try_send_data(std::array{&remote}).transferred_count, 1u);
+		begin_transition(owner);
+		ASSERT_EQ(owner.channel->submit_cut({TEST_FUTURE_EPOCH, 1u}),
+			  boundary_control_publication_result::PUBLISHED);
+		owner.receiver->service_control();
+		constexpr std::array<uint32_t, 1> INPUT{0u};
+		EXPECT_FALSE(owner.receiver->cuts_drained(INPUT));
+		EXPECT_FALSE(owner.receiver->activation_ready());
+		if (retire_local_first) {
+			owner.ledger->retire(local.metadata.epoch);
+		}
+		EXPECT_FALSE(owner.receiver->activation_ready());
+		receive_data(owner, remote, false);
+		owner.receiver->refresh_cut_progress();
+		EXPECT_TRUE(owner.receiver->cuts_drained(INPUT));
+		EXPECT_FALSE(owner.receiver->activation_ready());
+		owner.ledger->retire(remote.metadata.epoch);
+		EXPECT_EQ(owner.receiver->activation_ready(), retire_local_first);
+		if (!retire_local_first) {
+			owner.ledger->retire(local.metadata.epoch);
+		}
+		EXPECT_TRUE(owner.receiver->activation_ready());
+		activate_and_acknowledge(owner);
+	}
+}
+
 /** @brief Classify pending, reached, duplicate, and contradictory cuts exactly. */
 TEST(worker_boundary_receiver, exact_cut_progress_duplicate_and_contradiction_are_sequence_defined)
 {
@@ -514,10 +553,10 @@ TEST(worker_boundary_receiver, exact_cut_progress_duplicate_and_contradiction_ar
 				std::_Exit(EXIT_SUCCESS);
 			}
 			packet_record *received = nullptr;
-			const auto result = owner.channel->receive_data(1u, [&](packet_record *value) noexcept {
-				owner.ledger->acquire(value->metadata.epoch);
-				received = value;
-				return true;
+			const auto result = owner.channel->receive_data(1u, [&](const auto &prefix) noexcept {
+				received = prefix[0];
+				owner.ledger->acquire(received->metadata.epoch);
+				return prefix.size();
 			});
 			if (result.sequence_exhausted || result.transferred_count != 1u || received != &record) {
 				std::_Exit(EXIT_SUCCESS);
@@ -692,8 +731,8 @@ TEST(worker_boundary_receiver, local_switch_waits_for_published_cut_and_acks_onl
 	ASSERT_TRUE(
 		owner.sender_claim->begin_transition(TEST_TRANSITION_GENERATION, TEST_ACTIVE_EPOCH, TEST_FUTURE_EPOCH));
 	owner.sender_ledger->advance_source_epoch(TEST_FUTURE_EPOCH);
-	ASSERT_TRUE(owner.sender_claim->try_seal_after_old_work_drained());
-	ASSERT_TRUE(owner.sender_claim->outbound_sealed());
+	worker_boundary_sender::cut_batch batch;
+	owner.sender_claim->publish_cuts(std::array{0u}, true, batch);
 	ASSERT_TRUE(owner.sender_claim->all_cuts_published());
 	ASSERT_FALSE(owner.channel->control_empty());
 	ASSERT_TRUE(owner.receiver->preflight_begin_transition(TEST_TRANSITION_GENERATION, TEST_ACTIVE_EPOCH,
@@ -729,7 +768,7 @@ TEST(worker_boundary_receiver, local_switch_waits_for_published_cut_and_acks_onl
 	EXPECT_GE(completed.cut_drained_monotonic_ns, completed.cut_observed_monotonic_ns);
 	EXPECT_GE(completed.activation_monotonic_ns, completed.cut_drained_monotonic_ns);
 	EXPECT_GE(completed.ack_published_monotonic_ns, completed.activation_monotonic_ns);
-	owner.sender_claim->service_control();
+	owner.sender_claim->service_acks();
 	EXPECT_TRUE(owner.sender_claim->all_gates_open());
 	EXPECT_EQ(owner.sender_claim->open_epoch(0u), TEST_FUTURE_EPOCH);
 	owner.receiver->complete_receiver_transition(TEST_TRANSITION_GENERATION);
