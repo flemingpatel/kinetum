@@ -7,7 +7,7 @@ separate exact TRex traffic driver.
 
 from __future__ import annotations
 
-from ..config.logger import log_info
+from ..logger import log_info
 from .base import Backend
 
 

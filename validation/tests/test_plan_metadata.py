@@ -5,10 +5,7 @@ import unittest
 from pathlib import Path
 from textwrap import dedent, indent
 
-from kinetum_validation.engine.plan_metadata import (
-    PlanTopologyMetadata,
-    parse_plan_topology,
-)
+from kinetum_validation.plan_metadata import PlanTopologyMetadata, parse_plan_topology
 
 
 _RECORD_MEMBERS = {

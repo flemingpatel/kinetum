@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 from typing import Iterable, List
 
-from ..config.types import BackendProfile, DeploymentSpec, ProcessConfig
+from ..config.profiles import BackendProfile, DeploymentSpec
+from ..config.run import ProcessConfig
 
 
 RUNTIME_EXECUTABLES = (

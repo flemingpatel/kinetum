@@ -12,13 +12,8 @@ import csv
 import sys
 from pathlib import Path
 
-from kinetum_validation.engine.json_contract import (
-    parse_exact_json_object,
-    require_exact_keys,
-    require_object,
-)
-
-from .contracts import validate_benchmark_summary_identity
+from kinetum_validation.json_fields import require_exact_keys, require_object
+from .aggregator import read_aggregate
 
 
 def export_csv(input_dir: Path) -> None:
@@ -30,20 +25,7 @@ def export_csv(input_dir: Path) -> None:
     input_dir : Path
         Benchmark root directory containing benchmark_summary.json.
     """
-    summary_path = input_dir / "benchmark_summary.json"
-    if not summary_path.is_file() or summary_path.is_symlink():
-        raise ValueError(f"benchmark_summary.json not found in {input_dir}")
-
-    with open(summary_path, encoding="utf-8") as f:
-        summary = parse_exact_json_object(f.read(), "benchmark summary")
-    manifest_path = input_dir / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ValueError(f"manifest.json not found in {input_dir}")
-    with open(manifest_path, encoding="utf-8") as manifest_file:
-        manifest = parse_exact_json_object(
-            manifest_file.read(), "benchmark manifest"
-        )
-    validate_benchmark_summary_identity(summary, manifest)
+    _, summary = read_aggregate(input_dir)
 
     for filename in ("benchmark_scenario.csv", "benchmark_transitions.csv"):
         output = input_dir / filename

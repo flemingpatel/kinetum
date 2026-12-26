@@ -8,9 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from kinetum_validation.config.types import PacketConfig, PacketStats
-from kinetum_validation.engine import native_sender as native_sender_module
-from kinetum_validation.engine.native_sender import NativeSender
+from kinetum_validation.config.run import PacketConfig
+from kinetum_validation.results import PacketStats
+from kinetum_validation.traffic.tap import sender as native_sender_module
+from kinetum_validation.traffic.tap.sender import NativeSender
 
 
 class _HungSenderProcess:

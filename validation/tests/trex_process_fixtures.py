@@ -7,7 +7,7 @@ import time
 import types
 from unittest.mock import Mock
 
-from kinetum_validation.traffic.trex_remote_script import REMOTE_TREX_SCRIPT
+from kinetum_validation.traffic.trex.transport import endpoint_source
 from tests.traffic_fixtures import complete_trex_identity, native_trex_port_info
 
 
@@ -168,4 +168,5 @@ def run_endpoint(root: Path, mode: str) -> None:
         'trex': types.ModuleType('trex'), 'trex.common': types.ModuleType('trex.common'),
         'trex.common.trex_types': result_types,
     })
-    exec(compile(REMOTE_TREX_SCRIPT, '<trex-endpoint>', 'exec'), {})  # pylint: disable=exec-used
+    program = compile(endpoint_source(), '<trex-endpoint>', 'exec')
+    exec(program, {"__name__": "__main__"})  # pylint: disable=exec-used

@@ -25,7 +25,6 @@ from kinetum_benchmark.__main__ import cmd_report
 from kinetum_benchmark.aggregator import (
     _compute_scenario_metrics,
     _compute_transition_metrics,
-    _selected_trex_identity,
     aggregate as aggregate_benchmark,
 )
 from kinetum_benchmark.contracts import (
@@ -36,32 +35,33 @@ from kinetum_benchmark.contracts import (
     validate_benchmark_summary_identity,
     validate_benchmark_transition_multiset,
 )
+from kinetum_benchmark.evidence import selected_trex_identity
 from kinetum_benchmark.exporter import export_csv
-from kinetum_validation.config.types import (
+from kinetum_validation.results import (
     AnalysisResult,
+    EpochTestResult,
+    GuardrailsTestResult,
+    StatsValidationResult,
+    TestResult as ValidationResult,
+    TestSuiteResult as ValidationSuiteResult,
+)
+from kinetum_validation.config.run import (
     BackendConfig,
+    ProcessConfig,
+    TestConfig as ValidationConfig,
+    TrafficEndpointConfig,
+)
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    EpochTestResult,
-    GuardrailsTestResult,
-    ProcessConfig,
-    StatsValidationResult,
-    TestConfig as ValidationConfig,
-    TestResult as ValidationResult,
-    TestSuiteResult as ValidationSuiteResult,
     TestType as ValidationTestType,
-    TrafficEndpointConfig,
     TransitionType,
 )
-from kinetum_validation.engine.json_contract import (
-    EXPECTED_BUILD_FEATURES,
-    EXPECTED_PLATFORM_CAPABILITIES,
-    JsonContractError,
-    require_object,
-    validate_transition_metric_record,
-    validate_test_suite_result,
-)
+from kinetum_validation.evidence.metadata import EXPECTED_BUILD_FEATURES, EXPECTED_PLATFORM_CAPABILITIES
+from kinetum_validation.json_fields import JsonContractError, require_object
+from kinetum_validation.evidence.transitions import validate_transition_metric_record
+from kinetum_validation.evidence.suite import validate_test_suite_result
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
 
 from kinetum_validation.report.console import ConsoleReporter
@@ -123,6 +123,7 @@ def _epoch_benchmark_summary() -> dict:
             "trex_ports": [],
         },
         "epoch_pps": 1000,
+        "epoch_traffic": "ordinary",
         "total_runs": 1,
         "passed_runs": 1,
         "failed_runs": 0,
@@ -156,6 +157,7 @@ def _epoch_benchmark_manifest() -> dict:
             "epoch_pps": summary["epoch_pps"],
             "epoch_initial_duration": 5.0,
             "epoch_overlap_ms": 500,
+            "epoch_traffic": "ordinary",
             "runtime_root": "/opt/kinetum",
             "validation_root": "/var/tmp/kinetum-validation",
         },
@@ -453,7 +455,8 @@ def _epoch_benchmark_case(inclusion_policy: str):
             orchestrator = ValidationOrchestrator(config, release_metadata=manifest["runtime_release"])
             bundle = run_root / "runtime_bundle"
             with redirect_stdout(io.StringIO()):
-                orchestrator._save_run_metadata(  # pylint: disable=protected-access
+                orchestrator.artifacts.save_run_metadata(
+                    orchestrator.config, orchestrator._release_metadata,  # pylint: disable=protected-access
                     bundle / "configs/plan.pbtxt", bundle, copy.deepcopy(TREX_IDENTITY)
                 )
             result = _as_trex_latency_unavailable(_epoch_test_result_artifact())
@@ -484,6 +487,41 @@ def _epoch_benchmark_case(inclusion_policy: str):
 
 class TestBenchmarkAggregation(unittest.TestCase):
     """Aggregation and reporting preserve strict per-run evidence and provenance."""
+
+    def test_exports_replay_the_original_run_after_aggregation(self):
+        """Reject a replaced load proof, a changed summary or an incomplete ledger before opening any output."""
+        for changed in ("run_001/epoch_load.json", "benchmark_summary.json", "merged_transitions.jsonl"):
+            with self.subTest(changed=changed), _epoch_benchmark_case("passed_only") as root:
+                with redirect_stderr(io.StringIO()):
+                    aggregate_benchmark(root)
+                artifact = root / changed
+                if changed.endswith(".jsonl"):
+                    lines = artifact.read_text(encoding="utf-8").splitlines(keepends=True)
+                    artifact.write_text(lines[0], encoding="utf-8")
+                else:
+                    data = json.loads(artifact.read_text(encoding="utf-8"))
+                    if changed.startswith("run_"):
+                        data["run_root"] = str(root / "run_002")
+                    else:
+                        data["scenario_metrics"]["epoch_test"]["total_received"] = _distribution(4499)
+                    artifact.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    export_csv(root)
+                with self.assertRaises(ValueError), redirect_stderr(io.StringIO()):
+                    cmd_report(Namespace(input_dir=root, inclusion_policy="passed-only"))
+                self.assertFalse((root / "benchmark_scenario.csv").exists())
+                self.assertFalse((root / "benchmark_transitions.csv").exists())
+                self.assertFalse((root / "artifacts").exists())
+
+    def test_failed_run_without_results_still_checks_present_metadata(self):
+        """An interrupted attempt cannot borrow its sibling's retained worker and bundle identities."""
+        with _epoch_benchmark_case("passed_only") as root:
+            failed = root / "run_002"
+            (failed / "test_results.json").unlink()
+            original = root / "run_001" / "run_metadata.json"
+            (failed / "run_metadata.json").write_bytes(original.read_bytes())
+            with self.assertRaisesRegex(ValueError, "lifecycle identity"):
+                aggregate_benchmark(root)
 
     def test_epoch_load_proof_must_match_the_manifest_workload(self):
         """A valid proof for another rate cannot qualify the benchmark's requested load."""
@@ -1179,17 +1217,17 @@ class TestTransitionSummaryPerType(unittest.TestCase):
             "run_002": copy.deepcopy(TREX_IDENTITY),
         }
         self.assertEqual(
-            _selected_trex_identity(selected_runs, identities, False, "trex"),
+            selected_trex_identity(selected_runs, identities, False, "trex"),
             TREX_IDENTITY,
         )
         identities["run_002"] = complete_trex_identity(version="v3.07")
         with self.assertRaisesRegex(ValueError, "different TRex identities"):
-            _selected_trex_identity(selected_runs, identities, False, "trex")
+            selected_trex_identity(selected_runs, identities, False, "trex")
         identities["run_002"] = complete_trex_identity(counters=256, filter_mode="fetch all")
         with self.assertRaisesRegex(ValueError, "different TRex identities"):
-            _selected_trex_identity(selected_runs, identities, False, "trex")
+            selected_trex_identity(selected_runs, identities, False, "trex")
         self.assertIsNone(
-            _selected_trex_identity(
+            selected_trex_identity(
                 {"run_001": {"all_passed": False, "setup_failed": True}},
                 {},
                 True,
@@ -1223,7 +1261,7 @@ class TestTransitionSummaryPerType(unittest.TestCase):
                 run_root / "missing-test-results"
             )
             with redirect_stderr(io.StringIO()), self.assertRaisesRegex(
-                ValueError, "test results are indirect"
+                ValueError, r"^missing or indirect observation test_results\.json$"
             ):
                 aggregate_benchmark(benchmark_root)
             self.assertFalse(

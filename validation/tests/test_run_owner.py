@@ -23,7 +23,14 @@ class TestValidationRunOwner(unittest.TestCase):
                 with run_owner.ValidationRunOwner.acquire(output) as owner:
                     self.assertTrue(owner.owns_directory(output))
                     child = owner.create_artifact_directory("run_001")
+                    with self.assertRaisesRegex(RuntimeError, "already exists"):
+                        owner.create_artifact_directory("run_001")
                     self.assertTrue(owner.owns_directory(child))
+                    foreign = output / "run_002"
+                    foreign.mkdir()
+                    with self.assertRaisesRegex(RuntimeError, "already exists"):
+                        owner.create_artifact_directory("run_002")
+                    self.assertFalse(owner.owns_directory(foreign))
                     with self.assertRaisesRegex(RuntimeError, "global lock"):
                         run_owner.ValidationRunOwner.acquire(parent / "peer")
                 self.assertTrue(output.is_dir())

@@ -13,9 +13,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from kinetum_validation.config.types import ProcessConfig
+from kinetum_validation.config.run import ProcessConfig
 from kinetum_validation.process.supervisor import AsyncProcessSupervisor, _private_directory
-from kinetum_validation.process.kinetumctl import parse_health_ready
+from kinetum_validation.control.mutations import parse_health_ready
 from tests.process_signal_fixtures import fixture_command
 
 

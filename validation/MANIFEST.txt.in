@@ -23,11 +23,15 @@ Harness:
 
 Harness authorities:
   kinetum_benchmark/contracts.py
-  kinetum_validation/engine/json_contract.py
-  kinetum_validation/engine/runtime_release.py
+  kinetum_benchmark/evidence.py
+  kinetum_validation/config/profiles.py
+  kinetum_validation/evidence/suite.py
+  kinetum_validation/json_fields.py
+  kinetum_validation/process/runtime_release.py
   kinetum_validation/process/run_owner.py
   kinetum_validation/process/system_tools.py
-  kinetum_validation/traffic/trex_remote_script.py
+  kinetum_validation/traffic/trex/endpoint.py
+  kinetum_validation/traffic/trex/protocol.py
   kinetum_validation/version_contract.py
 
 Packaging policy:

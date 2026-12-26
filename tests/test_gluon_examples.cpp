@@ -28,7 +28,9 @@
 #include "src/common/pbtxt.hpp"
 #include "src/gluon/gluon_planner.hpp"
 #include "src/provider/compiled_provider_topology.hpp"
+#include "src/provider/deployment_plan_identity.hpp"
 #include "src/provider/provider_contract_catalog.hpp"
+#include "tests/gluon_test_deployment.hpp"
 
 #ifndef KINETUM_TEST_SOURCE_ROOT
 #error "KINETUM_TEST_SOURCE_ROOT must identify the repository source root"
@@ -64,6 +66,16 @@ constexpr std::array<example_spec, 4> SINGLE_QUEUE_EXAMPLES{{
 	{"fan_in_edge_gateway", "fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt", D430_HARDWARE, 3, 2, 2048u, 2048u,
 	 16384u},
 }};
+
+/** @brief Six-lane placement with one original storage domain. */
+constexpr example_spec RSS_EXAMPLE{"fan_in_edge_gateway",
+				   "fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt",
+				   D430_HARDWARE,
+				   1,
+				   60,
+				   2048u,
+				   2048u,
+				   81856u};
 
 /** @brief Parsed inputs retained while planning or removing an authored handoff. */
 struct example_inputs {
@@ -199,9 +211,29 @@ void expect_i40e_rss_profile(const kinetum::gluon::v1::DeploymentPlan &planned,
 		EXPECT_EQ(profile.hash_key().size(), 52u);
 		EXPECT_NE(std::string_view(profile.hash_key()), native_default);
 		EXPECT_EQ(profile.hash_key(), planned.traffic_steering_profiles(0).hash_key());
-		ASSERT_EQ(profile.hash_fields_size(), 2);
+		ASSERT_EQ(profile.hash_fields_size(), 3);
 		EXPECT_EQ(profile.hash_fields(0), "ipv4");
 		EXPECT_EQ(profile.hash_fields(1), "udp");
+		EXPECT_EQ(profile.hash_fields(2), "tcp");
+	}
+	ASSERT_EQ(planned.receive_affinities_size(), 1);
+	EXPECT_EQ(planned.receive_affinities(0).reference_port(), "wan0");
+	ASSERT_EQ(compiled.receive_affinities.size(), 1u);
+	EXPECT_EQ(compiled.receive_affinities[0].inputs.size(), 2u);
+	for (const auto &boundary : planned.boundaries()) {
+		EXPECT_EQ(boundary.data_ring_capacity(), 256u);
+		EXPECT_EQ(boundary.future_output_hold_capacity(), 256u);
+	}
+	for (const auto &worker : compiled.transition_topology.workers) {
+		ASSERT_EQ(worker.cut_groups.size(), 1u);
+		EXPECT_TRUE(worker.cut_groups.front().inputs.empty());
+		EXPECT_EQ(worker.cut_groups.front().outputs.size(), 10u);
+		EXPECT_EQ(worker.inbound_boundary_indices.size(), 10u);
+	}
+	const bool shared = compiled.storage_domains.size() == 1u;
+	for (const auto &stream : compiled.io_streams) {
+		const bool rx = stream.direction == kinetum::provider::compiled_io_stream_direction::RX;
+		EXPECT_EQ(stream.admission_reserve, rx && shared ? 64u : 0u);
 	}
 	ASSERT_EQ(compiled.steering_profiles.size(), 2u);
 	for (const auto &profile : compiled.steering_profiles) {
@@ -265,31 +297,23 @@ TEST(gluon_examples, missing_single_queue_handoff_rejects)
 	}
 }
 
-/** @brief Every RSS ingress context can reach both NAT owners on the exact eight-core inventory. */
+/** @brief Every RSS ingress context can reach all six NAT owners on the exact eight-core inventory. */
 TEST(gluon_examples, rss_bindings_plan_complete_context_selection_handoffs)
 {
-	constexpr example_spec RSS_EXAMPLE{"fan_in_edge_gateway",
-					   "fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt",
-					   D430_HARDWARE,
-					   3,
-					   8,
-					   2048u,
-					   2048u,
-					   40896u};
 	auto inputs_or = load_example(RSS_EXAMPLE);
 	ASSERT_TRUE(inputs_or.is_ok()) << inputs_or.error().message();
 	const auto &inputs = inputs_or.value();
 	const auto planned = plan(inputs.pipeline, inputs.hardware, inputs.options);
 	ASSERT_TRUE(planned.is_ok()) << planned.error().message();
-	EXPECT_EQ(planned.value().execution_lanes_size(), 2);
+	EXPECT_EQ(planned.value().execution_lanes_size(), 6);
 	EXPECT_EQ(planned.value().worker_placements_size(), 6);
 	EXPECT_EQ(planned->pipeline().stages_size(), 9);
-	EXPECT_EQ(planned->stage_instances_size(), 18);
+	EXPECT_EQ(planned->stage_instances_size(), 54);
 	ASSERT_EQ(planned->module_context_domains_size(), 3);
 	EXPECT_EQ(planned->module_context_domains(0).module_id(), "kinetum.acl");
-	EXPECT_EQ(planned->module_context_domains(0).context_instance_ids_size(), 4);
+	EXPECT_EQ(planned->module_context_domains(0).context_instance_ids_size(), 12);
 	EXPECT_EQ(planned->module_context_domains(1).module_id(), "kinetum.nat44");
-	EXPECT_EQ(planned->module_context_domains(1).context_instance_ids_size(), 2);
+	EXPECT_EQ(planned->module_context_domains(1).context_instance_ids_size(), 6);
 	const auto compiled = kinetum::provider::compile_provider_topology(planned.value());
 	ASSERT_TRUE(compiled.is_ok()) << compiled.error().message();
 	expect_i40e_rss_profile(planned.value(), compiled.value());
@@ -303,6 +327,142 @@ TEST(gluon_examples, rss_bindings_plan_complete_context_selection_handoffs)
 	const auto rejected = kinetum::provider::compile_provider_topology(incomplete);
 	ASSERT_FALSE(rejected.is_ok());
 	EXPECT_NE(rejected.error().message().find("boundaries[] missing executable edge"), std::string::npos);
+}
+
+/** @brief Matching lane numbers in different regions still require remote ownership and no cyclic reserve. */
+TEST(gluon_examples, a_split_placement_keeps_every_directed_fan_in_channel)
+{
+	auto inputs = load_example(RSS_EXAMPLE);
+	ASSERT_TRUE(inputs.is_ok()) << inputs.error().message();
+	inputs->options.regions = 3;
+	auto &bindings = inputs->options.deployment_bindings;
+	for (auto &stream : *bindings.mutable_io_stream_bindings()) {
+		ASSERT_EQ(stream.queues_size(), 6);
+		stream.mutable_queues()->DeleteSubrange(2, 4);
+	}
+	auto *resources = bindings.mutable_module_context_resource_bindings();
+	for (int i = resources->size(); i-- > 0;) {
+		const auto &lane = resources->Get(i).lane_id();
+		if (lane != "lane_0" && lane != "lane_1") {
+			resources->DeleteSubrange(i, 1);
+		}
+	}
+	bindings.clear_boundary_data_capacity();
+	bindings.clear_boundary_hold_capacity();
+	bindings.clear_storage_transition_bindings();
+	for (const std::string source : {"acl0", "acl1"}) {
+		for (const std::string from : {"lane_0", "lane_1"}) {
+			for (const std::string to : {"lane_0", "lane_1"}) {
+				auto id = source;
+				id.append("_").append(from).append("_").append(to);
+				kinetum::test::add_zero_copy_stage_transition_binding(bindings, id, source, from, "nat",
+										      to, "storage_dpdk_0");
+			}
+		}
+	}
+	const auto planned = plan(inputs->pipeline, inputs->hardware, inputs->options);
+	ASSERT_TRUE(planned.is_ok()) << planned.error().message();
+	ASSERT_EQ(planned->worker_placements_size(), 6);
+	expect_shared_pool_handoffs(planned.value(), 8);
+	const auto compiled = provider::compile_provider_topology(planned.value());
+	ASSERT_TRUE(compiled.is_ok()) << compiled.error().message();
+	ASSERT_EQ(compiled->receive_affinities.size(), 1u);
+	for (const auto &input : compiled->receive_affinities.front().inputs) {
+		ASSERT_EQ(input.locations.size(), 2u);
+		for (const auto &location : input.locations) {
+			EXPECT_FALSE(location.on_receiver);
+		}
+	}
+	for (const auto &stream : compiled->io_streams) {
+		EXPECT_EQ(stream.admission_reserve, 0u);
+	}
+	for (const auto &instance : compiled->stage_instances) {
+		for (const auto limit : instance.admission_reserves) {
+			EXPECT_EQ(limit, 0u);
+		}
+	}
+}
+
+/** @brief Steering, reference choice and queue bounds participate in the sealed deployment identity. */
+TEST(gluon_examples, receive_inputs_and_boundary_limits_change_plan_identity)
+{
+	auto inputs = load_example(RSS_EXAMPLE);
+	ASSERT_TRUE(inputs.is_ok()) << inputs.error().message();
+	const auto initial = plan(inputs->pipeline, inputs->hardware, inputs->options);
+	ASSERT_TRUE(initial.is_ok()) << initial.error().message();
+	ASSERT_EQ(initial->receive_affinities_size(), 1);
+	ASSERT_EQ(initial->traffic_steering_profiles_size(), 2);
+	ASSERT_FALSE(initial->traffic_steering_profiles(0).hash_key().empty());
+	const auto changed = [&](const auto &edit) {
+		auto candidate = initial.value();
+		edit(candidate);
+		const auto digest = provider::compute_deployment_plan_content_hash(candidate);
+		ASSERT_TRUE(digest.is_ok()) << digest.error().message();
+		EXPECT_NE(digest.value(), initial->content_hash());
+		EXPECT_FALSE(provider::verify_deployment_plan_content_hash(candidate).is_ok());
+	};
+	changed([](auto &p) { p.mutable_receive_affinities(0)->set_reference_port("wan1"); });
+	changed([](auto &p) { p.mutable_boundaries(0)->set_data_ring_capacity(128u); });
+	changed([](auto &p) { p.mutable_boundaries(0)->set_future_output_hold_capacity(128u); });
+	changed([](auto &p) { (*p.mutable_traffic_steering_profiles(0)->mutable_hash_key())[0] ^= 1; });
+	changed([](auto &p) { p.mutable_traffic_steering_profiles(0)->mutable_hash_fields()->RemoveLast(); });
+}
+
+/** @brief A second selector adds 30 outputs that each wait for ten upstream CUTs, even at minimal queue depth. */
+TEST(gluon_examples, successive_selectors_compile_exact_revisit_dependencies)
+{
+	auto inputs_or = load_example(RSS_EXAMPLE);
+	ASSERT_TRUE(inputs_or.is_ok()) << inputs_or.error().message();
+	auto &inputs = inputs_or.value();
+	for (auto &stage : *inputs.pipeline.mutable_stages()) {
+		if (stage.stage_id() == "qos") {
+			stage.mutable_module()->set_module_id("kinetum.test_second_selector");
+			stage.mutable_module()->set_context_selection(
+				kinetum::axiom::v1::MODULE_CONTEXT_SELECTION_MODULE);
+		}
+	}
+	auto &bindings = inputs.options.deployment_bindings;
+	bindings.set_boundary_data_capacity(8u);
+	bindings.set_boundary_hold_capacity(8u);
+	for (uint32_t source = 0u; source < 6u; ++source) {
+		for (uint32_t target = 0u; target < 6u; ++target) {
+			if (source == target) {
+				continue;
+			}
+			const auto from = "lane_" + std::to_string(source);
+			const auto to = "lane_" + std::to_string(target);
+			std::string id{"share_"};
+			id.append(from).append("_").append(to);
+			kinetum::test::add_zero_copy_stage_transition_binding(bindings, id, "nat", from, "qos", to,
+									      "storage_dpdk_0");
+		}
+	}
+	const auto result = plan(inputs.pipeline, inputs.hardware, inputs.options);
+	ASSERT_TRUE(result.is_ok()) << result.error().message();
+	const auto compiled = kinetum::provider::compile_provider_topology(result.value());
+	ASSERT_TRUE(compiled.is_ok()) << compiled.error().message();
+	const auto &transition = compiled->transition_topology;
+	ASSERT_EQ(transition.boundaries.size(), 90u);
+	std::size_t dependencies = 0u;
+	for (const auto &worker : transition.workers) {
+		ASSERT_EQ(worker.cut_groups.size(), 2u);
+		EXPECT_TRUE(worker.cut_groups.front().inputs.empty());
+		EXPECT_EQ(worker.cut_groups.front().outputs.size(), 10u);
+		const auto &later = worker.cut_groups.back();
+		EXPECT_EQ(later.outputs.size(), 5u);
+		EXPECT_EQ(later.inputs.size(), 10u);
+		dependencies += later.outputs.size() * later.inputs.size();
+		for (const auto input : later.inputs) {
+			const auto &edge = transition.boundaries[worker.inbound_boundary_indices[input]];
+			EXPECT_EQ(compiled->stage_instances[edge.to_stage_instance_index].logical_stage_id, "nat");
+		}
+	}
+	EXPECT_EQ(dependencies, 300u);
+	for (const auto &stream : compiled->io_streams) {
+		if (stream.direction == kinetum::provider::compiled_io_stream_direction::RX) {
+			EXPECT_EQ(stream.admission_reserve, 128u);
+		}
+	}
 }
 
 /** @brief Both shipped separate-storage fixtures compile through the strict readers and real planner. */
@@ -321,11 +481,11 @@ TEST(gluon_examples, per_queue_storage_bindings_plan_original_domains)
 		 2,
 		 1,
 		 65535u},
-		{{"fan_in_edge_gateway", "fan_in_edge_gateway_cloudlab_d430_rx_rss_2_per_rx_queue_bindings.pbtxt",
-		  D430_HARDWARE, 3, 8, 2048u, 2048u, 15360u},
-		 4,
-		 2,
-		 32767u},
+		{{"fan_in_edge_gateway", "fan_in_edge_gateway_cloudlab_d430_rx_rss_6_per_rx_queue_bindings.pbtxt",
+		  D430_HARDWARE, 1, 60, 2048u, 2048u, 26048u},
+		 12,
+		 6,
+		 26048u},
 	}};
 	for (const auto &spec : EXAMPLES) {
 		SCOPED_TRACE(spec.source.bindings);
@@ -336,13 +496,13 @@ TEST(gluon_examples, per_queue_storage_bindings_plan_original_domains)
 		ASSERT_TRUE(planned.is_ok()) << planned.error().message();
 		ASSERT_EQ(planned->packet_storage_domains_size(), spec.pool_count);
 		EXPECT_EQ(planned->execution_lanes_size(), spec.lane_count);
-		EXPECT_EQ(planned->worker_placements_size(), 3 * spec.lane_count);
+		EXPECT_EQ(planned->worker_placements_size(), spec.source.regions * spec.lane_count);
 		EXPECT_EQ(planned->boundaries_size(), spec.source.expected_handoffs);
 		ASSERT_EQ(planned->storage_transitions_size(), spec.source.expected_handoffs);
 		expect_snapshots_match(planned.value(), spec.source);
 		const auto compiled = kinetum::provider::compile_provider_topology(planned.value());
 		ASSERT_TRUE(compiled.is_ok()) << compiled.error().message();
-		if (spec.lane_count == 2) {
+		if (spec.lane_count == 6) {
 			expect_i40e_rss_profile(planned.value(), compiled.value());
 		}
 		expect_storage_budget(planned.value(), compiled.value(), spec.source);

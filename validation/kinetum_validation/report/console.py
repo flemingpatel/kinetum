@@ -7,18 +7,17 @@ from datetime import datetime
 from typing import Optional
 
 from ..statistics import format_number
-
-from ..config.types import (
+from ..results import (
     CommitConfirmedTestResult,
     EpochTestResult,
     GuardrailsTestResult,
     NatExchangeResult,
     RollbackTestResult,
-    TestConfig,
     TestResult,
     TestSuiteResult,
-    TestType,
 )
+from ..config.run import TestConfig
+from ..config.profiles import TestType
 
 
 _SCENARIO_NAMES = {

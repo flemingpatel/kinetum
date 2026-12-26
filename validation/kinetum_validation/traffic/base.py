@@ -14,12 +14,9 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol, Tuple
 
-from ..config.types import (
-    AnalysisResult,
-    PacketConfig,
-    PacketStats,
-    TestConfig,
-)
+from ..results import AnalysisResult, PacketStats
+from ..config.run import PacketConfig, TestConfig
+
 
 EXCHANGE_PACKET_LIMIT = 64
 EXCHANGE_PACKET_BYTES = 256

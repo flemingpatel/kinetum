@@ -18,19 +18,17 @@ from unittest import mock
 
 from kinetum_benchmark import __main__ as benchmark_cli
 from kinetum_benchmark import runner as benchmark_runner
-from kinetum_benchmark.config.types import (
-    BenchmarkConfig,
-    BenchmarkScenarioConfig,
-)
+from kinetum_benchmark.config import BenchmarkConfig, BenchmarkScenarioConfig
 from kinetum_validation import __main__ as validation_cli
 from kinetum_validation import orchestrator as validation_orchestrator
-from kinetum_validation.config.types import (
-    CONSTANTS, DEPLOYMENT_SPECS, DeploymentMode,
-    ProcessConfig,
+from kinetum_validation.config.limits import CONSTANTS
+from kinetum_validation.config.profiles import (
+    DEPLOYMENT_SPECS,
+    DeploymentMode,
     StorageProfile,
-    TestConfig as ValidationConfig,
     TestType as ValidationTestType,
 )
+from kinetum_validation.config.run import ProcessConfig, TestConfig as ValidationConfig
 
 
 def _validation_args(runtime_root, validation_root, *extra_args):
@@ -130,11 +128,11 @@ class TestEpochOverlapCLI(unittest.TestCase):
         """Both entry points select explicit per-queue bindings independently of RSS."""
         with tempfile.TemporaryDirectory() as tmpdir:
             roots = _installed_roots(tmpdir)
-            for topology in ("default", "rx-rss-2"):
+            for topology in ("default", "rx-rss-6"):
                 options = (
                     "--storage-profile", "per-rx-queue",
                     "--stream-topology", topology,
-                    "--num-flows", str(CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS),
+                    "--num-flows", str(CONSTANTS.RSS_MIN_NUM_FLOWS),
                 )
                 with self.subTest(topology=topology), contextlib.redirect_stderr(io.StringIO()):
                     validation_args = _validation_args(*roots, *options)
@@ -295,6 +293,23 @@ class TestEpochOverlapCLI(unittest.TestCase):
                     )
                 )
             self.assertIn("distinct from bootstrap", stderr.getvalue())
+
+    def test_parser_qos_minimum_frame_requires_a_distinct_target_before_capture(self):
+        """Both commands reject a missing or reused policy before starting the first measurement."""
+        mode = DeploymentMode.PARSER_QOS
+        spec = DEPLOYMENT_SPECS[mode]
+        select = ("--deployment", "parser-qos", "--test-type", "minimum-frame")
+        with tempfile.TemporaryDirectory() as directory:
+            roots = _installed_roots(directory)
+            for target in (None, spec.config_snapshot):
+                with (self.subTest(target=target),
+                      mock.patch.dict(DEPLOYMENT_SPECS, {mode: replace(spec, config_snapshot_v2=target)}),
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                    self.assertFalse(validation_cli.validate_args(_validation_args(*roots, *select)))
+                    self.assertIn("transition snapshot", errors.getvalue())
+                    with contextlib.redirect_stderr(io.StringIO()) as benchmark_errors:
+                        self.assertFalse(benchmark_cli.validate_run_args(_benchmark_args(*select)))
+                    self.assertIn("transition snapshot", benchmark_errors.getvalue())
 
     def test_guardrails_requires_an_explicit_degradation_fixture_fact(self):
         """Every CLI/library entry rejects a missing degradation fixture."""
@@ -542,7 +557,7 @@ class TestEpochOverlapCLI(unittest.TestCase):
                 "kinetum_validation",
                 "--deployment", "fan-in-edge-gateway",
                 "--backend", "dpdk-tap",
-                "--stream-topology", "rx-rss-2",
+                "--stream-topology", "rx-rss-6",
                 "--runtime-root", str(runtime_root),
                 "--validation-root", str(validation_root),
             ]
@@ -554,13 +569,13 @@ class TestEpochOverlapCLI(unittest.TestCase):
             ):
                 self.assertFalse(validation_cli.validate_args(args))
 
-    def test_validation_cli_rejects_rx_rss_2_without_flow_diversity(self):
+    def test_validation_cli_rejects_rx_rss_6_without_flow_diversity(self):
         """RSS topology should require enough generated flows for balance."""
         with tempfile.TemporaryDirectory() as tmpdir:
             args = _validation_args(
                 *_installed_roots(tmpdir),
-                "--stream-topology", "rx-rss-2",
-                "--num-flows", str(CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS - 1),
+                "--stream-topology", "rx-rss-6",
+                "--num-flows", str(CONSTANTS.RSS_MIN_NUM_FLOWS - 1),
             )
 
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
@@ -568,13 +583,37 @@ class TestEpochOverlapCLI(unittest.TestCase):
             ):
                 self.assertFalse(validation_cli.validate_args(args))
 
-    def test_validation_cli_accepts_rx_rss_2_with_flow_diversity(self):
+    def test_occupied_requires_one_explicit_gateway_epoch(self):
+        """Both commands admit either storage, while direct calls enforce the same packet population."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            roots = _installed_roots(directory)
+            for storage in ("shared", "per-rx-queue"):
+                options = ("--stream-topology", "rx-rss-6", "--num-flows", "64",
+                           "--storage-profile", storage, "--epoch-traffic", "occupied")
+                args = _validation_args(*roots, *options)
+                self.assertTrue(validation_cli.validate_args(args))
+                config = validation_cli.build_config(args)
+                self.assertFalse(config.workload_errors())
+                self.assertEqual(config.binding.regions, 1)
+                self.assertEqual(config.binding.queues, 6)
+                self.assertEqual(config.epoch.traffic, "occupied")
+                self.assertTrue(benchmark_cli.validate_run_args(_benchmark_args(*options)))
+                for change in ({"num_flows": 65}, {"all_sizes": True}, {"src_ip": "192.0.2.9"},
+                               {"base_dport": 0}, {"count": True}, {"pps": True}):
+                    damaged = replace(config, packet=replace(config.packet, **change))
+                    self.assertTrue(damaged.workload_errors(), change)
+                for change in (("--stream-topology", "rx-rss-2"), ("--stream-topology", "default"),
+                               ("--num-flows", "65"), ("--test-type", "full"), ("--test-type", "standard")):
+                    self.assertFalse(validation_cli.validate_args(_validation_args(*roots, *options, *change)))
+                    self.assertFalse(benchmark_cli.validate_run_args(_benchmark_args(*options, *change)))
+
+    def test_validation_cli_accepts_rx_rss_6_with_flow_diversity(self):
         """RSS topology should accept the explicit balance-proof workload."""
         with tempfile.TemporaryDirectory() as tmpdir:
             args = _validation_args(
                 *_installed_roots(tmpdir),
-                "--stream-topology", "rx-rss-2",
-                "--num-flows", str(CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS),
+                "--stream-topology", "rx-rss-6",
+                "--num-flows", str(CONSTANTS.RSS_MIN_NUM_FLOWS),
             )
 
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
@@ -837,7 +876,7 @@ class TestEpochOverlapCLI(unittest.TestCase):
             "--runtime-root", "/opt/kinetum",
             "--deployment", "fan-in-edge-gateway",
             "--backend", "dpdk-tap",
-            "--stream-topology", "rx-rss-2",
+            "--stream-topology", "rx-rss-6",
         ]
         with mock.patch.object(sys, "argv", argv):
             args = benchmark_cli.parse_args()
@@ -845,21 +884,21 @@ class TestEpochOverlapCLI(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(benchmark_cli.validate_run_args(args))
 
-    def test_benchmark_cli_rejects_rx_rss_2_without_flow_diversity(self):
+    def test_benchmark_cli_rejects_rx_rss_6_without_flow_diversity(self):
         """RSS benchmark topology should require balance-proof flow diversity."""
         args = _benchmark_args(
-            "--stream-topology", "rx-rss-2",
-            "--num-flows", str(CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS - 1),
+            "--stream-topology", "rx-rss-6",
+            "--num-flows", str(CONSTANTS.RSS_MIN_NUM_FLOWS - 1),
         )
 
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(benchmark_cli.validate_run_args(args))
 
-    def test_benchmark_cli_accepts_rx_rss_2_with_flow_diversity(self):
+    def test_benchmark_cli_accepts_rx_rss_6_with_flow_diversity(self):
         """RSS benchmark topology should admit the balance-proof workload."""
         args = _benchmark_args(
-            "--stream-topology", "rx-rss-2",
-            "--num-flows", str(CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS),
+            "--stream-topology", "rx-rss-6",
+            "--num-flows", str(CONSTANTS.RSS_MIN_NUM_FLOWS),
         )
 
         with contextlib.redirect_stderr(io.StringIO()):

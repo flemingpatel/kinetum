@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from kinetum_validation.config.types import AnalysisResult, StreamAnalysisResult
+from kinetum_validation.results import AnalysisResult, StreamAnalysisResult
 
 
 def complete_trex_identity(

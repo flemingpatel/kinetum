@@ -1,28 +1,21 @@
 """Configuration module for the Kinetum physical-I/O validation framework."""
 
-from .types import (
-    CONSTANTS,
-    BackendConfig,
+from .limits import CONSTANTS
+from .run import BackendConfig, EpochConfig, PacketConfig, ProcessConfig, TestConfig
+from .profiles import (
     BackendProfile,
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
     DeploymentSpec,
-    EpochConfig,
-    PacketConfig,
     PortSpec,
-    ProcessConfig,
     StreamTopologyProfile,
     StorageProfile,
-    TestConfig,
     TestType,
-    TestResult,
-    EpochTestResult,
-    TestSuiteResult,
     TrafficDriverType,
-    PacketStats,
-    AnalysisResult,
 )
+from ..results import TestResult, EpochTestResult, TestSuiteResult, PacketStats, AnalysisResult
+
 
 __all__ = [
     "CONSTANTS",

@@ -9,28 +9,23 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from kinetum_validation.config.types import (
-    BackendConfig,
+from kinetum_validation.config.run import BackendConfig, EpochConfig, PacketConfig, ProcessConfig, TestConfig
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    EpochConfig,
-    PacketConfig,
-    ProcessConfig,
     StreamTopologyProfile,
     StorageProfile,
-    TestConfig,
     TestType,
     required_scenario_example_files,
 )
-from kinetum_validation.engine.runtime_release import collect_runtime_release_metadata
-from kinetum_validation.engine.json_contract import parse_exact_json_object
+from kinetum_validation.process.runtime_release import collect_runtime_release_metadata
+from kinetum_validation.evidence.metadata import read_run_object
 from kinetum_validation.orchestrator import run_test_suite
 from kinetum_validation.process.installation import installed_input_errors, installed_root_errors
 from kinetum_validation.process.run_owner import ValidationRunOwner
-
-from .contracts import validate_benchmark_manifest
-from .config.types import BenchmarkConfig, BenchmarkResult, RunResult
+from .contracts import require_benchmark_request, validate_benchmark_manifest
+from .config import BenchmarkConfig, BenchmarkResult, RunResult
 
 
 def _system_info() -> dict:
@@ -84,6 +79,7 @@ def write_manifest(config: BenchmarkConfig, output_dir: Path) -> None:
             "epoch_pps": config.epoch_pps,
             "epoch_initial_duration": config.epoch_initial_duration,
             "epoch_overlap_ms": config.epoch_overlap_ms,
+            "epoch_traffic": config.epoch_traffic,
             "runtime_root": str(config.runtime_root),
             "validation_root": str(config.validation_root),
         },
@@ -123,6 +119,7 @@ def _build_test_config(config: BenchmarkConfig, run_dir: Path) -> TestConfig:
             pps=config.epoch_pps,
             initial_duration_s=config.epoch_initial_duration,
             overlap_window_ms=config.epoch_overlap_ms,
+            traffic=config.epoch_traffic,
         ),
         backend=BackendConfig(
             backend_type=backend_type,
@@ -138,6 +135,10 @@ def _build_test_config(config: BenchmarkConfig, run_dir: Path) -> TestConfig:
 
 def admit_benchmark_inputs(config: BenchmarkConfig) -> None:
     """Admit scenario and installed paths before run-root ownership."""
+    try:
+        require_benchmark_request(config.variant, config.runs, config.inclusion_policy)
+    except ValueError as error:
+        raise RuntimeError(f"benchmark request rejected: {error}") from error
     try:
         deployment = DEPLOYMENT_SPECS[
             DeploymentMode(config.scenario.deployment)
@@ -304,11 +305,7 @@ async def _run_benchmark_owned(
 def _update_manifest_with_results(output_dir: Path, result: BenchmarkResult) -> None:
     """Finalize manifest.json with the exact attempted prefix after the batch stops."""
     manifest_path = output_dir / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise RuntimeError("benchmark manifest disappeared before completion")
-
-    with open(manifest_path, encoding="utf-8") as f:
-        manifest = parse_exact_json_object(f.read(), "benchmark manifest")
+    manifest = read_run_object(manifest_path)
     validate_benchmark_manifest(manifest, completed=False)
 
     manifest["completed"] = datetime.now(timezone.utc).isoformat()

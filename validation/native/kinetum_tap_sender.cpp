@@ -54,7 +54,7 @@
 #include "validation/native/tap_packet_profile.hpp"
 
 // =============================================================================
-// Constants (must match Python CONSTANTS in config/types.py)
+// Constants (must match Python CONSTANTS in config/limits.py)
 // =============================================================================
 
 using kinetum::validation::tap::ETH_HDR_LEN;

@@ -12,11 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from kinetum_validation.engine.runtime_release import (
-    EXPECTED_BUILD_FEATURES,
-    EXPECTED_PLATFORM_CAPABILITIES,
-    collect_runtime_release_metadata,
-)
+from kinetum_validation.evidence.metadata import EXPECTED_BUILD_FEATURES, EXPECTED_PLATFORM_CAPABILITIES
+from kinetum_validation.process.runtime_release import collect_runtime_release_metadata
 from kinetum_validation.process.system_tools import exact_subprocess_environment
 from kinetum_validation.version_contract import read_product_version_file
 
@@ -243,8 +240,8 @@ class RuntimeReleaseMetadataTest(unittest.TestCase):
 
                     with (
                         mock.patch.object(Path, "stat", root_stat),
-                        mock.patch("kinetum_validation.engine.runtime_release.os.geteuid", return_value=1000),
-                        mock.patch("kinetum_validation.engine.runtime_release.os.fstat", side_effect=image_fstat),
+                        mock.patch("kinetum_validation.process.runtime_release.os.geteuid", return_value=1000),
+                        mock.patch("kinetum_validation.process.runtime_release.os.fstat", side_effect=image_fstat),
                     ):
                         if image_owner == 0:
                             result = collect_runtime_release_metadata(runtime_root, validation_root)

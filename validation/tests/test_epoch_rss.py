@@ -7,11 +7,18 @@ import copy
 import struct
 import unittest
 
-from kinetum_validation import epoch_rss
-from kinetum_validation.config.types import (
-    DeploymentMode, StreamTopologyProfile, TestType as Workload, packet_shape_errors,
+from kinetum_validation.evidence import parser_qos as epoch_rss
+from kinetum_validation.evidence.epoch_load import check_epoch_counts
+from kinetum_validation.evidence.metadata import recorded_trex_ports
+from kinetum_validation.config.profiles import (
+    BackendType,
+    DeploymentMode,
+    StorageProfile,
+    StreamTopologyProfile,
+    TestType as Workload,
 )
-from kinetum_validation.traffic.trex_protocol import generation_pgid_layout
+from kinetum_validation.config.run import EpochConfig, PacketConfig, workload_errors
+from kinetum_validation.traffic.trex.protocol import generation_pgid_layout
 from kinetum_validation.traffic.udp import ipv4_udp
 
 
@@ -111,6 +118,28 @@ class TestEpochRss(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 epoch_rss.checked_flow_map(damaged, receivers)
 
+    def test_replay_uses_the_assigned_ports_and_both_tag_counts(self):
+        """A port override and the split between traffic tags must survive replay independently of the totals."""
+        metadata = {"ports": [{"logical_name": "uplink", "traffic_port_id": 0},
+                              {"logical_name": "return", "traffic_port_id": 1}],
+                    "traffic_endpoint": {"trex_ports": [7, 4]}}
+        self.assertEqual(recorded_trex_ports(metadata), {"uplink": 7, "return": 4})
+        metadata["traffic_endpoint"]["trex_ports"] = []
+        self.assertEqual(recorded_trex_ports(metadata), {"uplink": 0, "return": 1})
+
+        offer = _scored_offer()
+        counts = {
+            "total_sent": 256, "total_received": 256, "initial_generation_sent": 128, "next_generation_sent": 128,
+            "initial_generation_received": 128, "next_generation_received": 128,
+        }
+        check_epoch_counts(counts, offer)
+        for direction in ("sent", "received"):
+            with self.subTest(direction=direction), self.assertRaises(ValueError):
+                changed = dict(counts)
+                changed[f"initial_generation_{direction}"] -= 1
+                changed[f"next_generation_{direction}"] += 1
+                check_epoch_counts(changed, offer)
+
     def test_scoring_reconciles_absolute_counters_timing_tags_and_source_ports(self):
         """An unchanged packet total cannot hide discrepancies in independent tester observations."""
         lanes = epoch_rss.checked_flow_map(_probes(), {"a", "b"})
@@ -138,11 +167,15 @@ class TestEpochRss(unittest.TestCase):
                 epoch_rss.scored_lane_counts(damaged, 64, lanes, ingress, [1])
 
     def test_rss_epoch_flow_admission_is_specific_to_its_population(self):
-        """The exact two-lane population and the gateway's minimum are admitted before opening the tester."""
-        for deployment, flows, valid in (
-                (DeploymentMode.PARSER_QOS, 63, False), (DeploymentMode.PARSER_QOS, 64, True),
-                (DeploymentMode.PARSER_QOS, 65, False), (DeploymentMode.FAN_IN_EDGE_GATEWAY, 65, True)):
-            with self.subTest(deployment=deployment, flows=flows):
-                errors = packet_shape_errors(deployment, StreamTopologyProfile.RX_RSS_2, Workload.EPOCH,
-                                             1514, flows, False)
-                self.assertEqual(not errors, valid)
+        """Parser-QoS RSS2 requires exactly 64 flows. Ordinary gateway RSS6 admits 64 or more."""
+        for deployment, topology, accepted in (
+            (DeploymentMode.PARSER_QOS, StreamTopologyProfile.RX_RSS_2, {64}),
+            (DeploymentMode.FAN_IN_EDGE_GATEWAY, StreamTopologyProfile.RX_RSS_6, {64, 65}),
+        ):
+            for flows in (63, 64, 65):
+                with self.subTest(deployment=deployment, topology=topology, flows=flows):
+                    errors = workload_errors(
+                        deployment, BackendType.DPDK_PCI, topology, StorageProfile.SHARED, Workload.EPOCH,
+                        PacketConfig(packet_size=1514, num_flows=flows), EpochConfig(),
+                    )
+                    self.assertEqual(not errors, flows in accepted, errors)

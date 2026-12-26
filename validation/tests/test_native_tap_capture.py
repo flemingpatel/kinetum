@@ -8,17 +8,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from kinetum_validation.config.types import (
-    AnalysisResult,
-    BackendConfig,
-    BackendType,
-    DEPLOYMENT_SPECS,
-    DeploymentMode,
-    PacketConfig,
-    ProcessConfig,
-    TestConfig as ValidationConfig,
-)
-from kinetum_validation.traffic.native_tap import NativeTapTrafficDriver
+from kinetum_validation.results import AnalysisResult
+from kinetum_validation.config.run import BackendConfig, PacketConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import BackendType, DEPLOYMENT_SPECS, DeploymentMode
+from kinetum_validation.traffic.tap.driver import NativeTapTrafficDriver
 
 
 class _CaptureProcess:
@@ -94,9 +87,9 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
         driver = _driver()
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump"),
+            patch("kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump"),
             patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn,
-            patch("kinetum_validation.traffic.native_tap.PacketAnalyzer") as analyzer,
+            patch("kinetum_validation.traffic.tap.driver.PacketAnalyzer") as analyzer,
         ):
             capture = Path(directory) / "capture.pcap"
             analyzer.return_value.analyze.return_value = AnalysisResult(total_rx=100)
@@ -139,7 +132,7 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(packet=packet), tempfile.TemporaryDirectory() as directory,
                 patch(
-                    "kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump",
+                    "kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump",
                 ),
                 patch(
                     "asyncio.create_subprocess_exec", new=AsyncMock(return_value=_CaptureProcess(_statistics())),
@@ -163,7 +156,7 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
         driver.config = replace(driver.config, packet=PacketConfig(packet_size=0))
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump"),
+            patch("kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump"),
             patch("asyncio.create_subprocess_exec") as spawn,
         ):
             with self.assertRaisesRegex(RuntimeError, "positive frame-size bound"):
@@ -190,7 +183,7 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(statistics=statistics), tempfile.TemporaryDirectory() as directory,
                 patch(
-                    "kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump",
+                    "kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump",
                 ),
             ):
                 driver = _driver()
@@ -223,10 +216,10 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(saved_count=saved_count), tempfile.TemporaryDirectory() as directory,
                 patch(
-                    "kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump",
+                    "kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump",
                 ),
                 patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_CaptureProcess(_statistics()))),
-                patch("kinetum_validation.traffic.native_tap.PacketAnalyzer") as analyzer,
+                patch("kinetum_validation.traffic.tap.driver.PacketAnalyzer") as analyzer,
             ):
                 driver = _driver()
                 capture = Path(directory) / "capture.pcap"
@@ -249,7 +242,7 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
         driver = _driver()
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump"),
+            patch("kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump"),
             patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
         ):
             capture = Path(directory) / "capture.pcap"
@@ -291,9 +284,9 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(premature=premature), tempfile.TemporaryDirectory() as directory,
                 patch(
-                    "kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump",
+                    "kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump",
                 ),
-                patch("kinetum_validation.traffic.native_tap._CAPTURE_RETIRE_TIMEOUT_S", 0.01),
+                patch("kinetum_validation.traffic.tap.driver._CAPTURE_RETIRE_TIMEOUT_S", 0.01),
                 patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
             ):
                 driver = _driver()
@@ -319,7 +312,7 @@ class TestNativeTapCapture(unittest.IsolatedAsyncioTestCase):
         """A raced output name cannot publish completion or erase another owner's evidence."""
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("kinetum_validation.traffic.native_tap.require_system_executable", return_value="/usr/bin/tcpdump"),
+            patch("kinetum_validation.traffic.tap.driver.require_system_executable", return_value="/usr/bin/tcpdump"),
             patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_CaptureProcess(_statistics()))),
         ):
             driver = _driver()

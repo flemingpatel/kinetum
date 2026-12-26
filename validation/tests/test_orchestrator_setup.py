@@ -12,38 +12,44 @@ from pathlib import Path
 from textwrap import dedent
 from unittest.mock import AsyncMock, patch
 
-from kinetum_validation.config.types import (
-    AnalysisResult,
+from kinetum_validation.results import AnalysisResult, PacketStats
+from kinetum_validation.config.run import (
     BackendConfig,
+    EpochConfig,
+    PacketConfig,
+    ProcessConfig,
+    TestConfig as ValidationConfig,
+)
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    EpochConfig,
-    PacketConfig,
-    PacketStats,
     PortSpec,
-    ProcessConfig,
     StreamTopologyProfile,
     StorageProfile,
-    TestConfig as ValidationConfig,
 )
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
-from kinetum_validation.scenario_context import ScenarioContext
-from kinetum_validation.process.telemetry_validation import (
-    boundary_transition_is_complete, execution_transition_is_complete, require_boundary_owners,
+from kinetum_validation.control.telemetry_validation import (
+    require_active_snapshot_observation,
+    boundary_transition_is_complete,
+    execution_transition_is_complete,
+    require_boundary_owners,
 )
-from kinetum_validation.scenarios import (
-    run_epoch_test,
+from kinetum_validation.scenarios.epoch import run_epoch_test
+from kinetum_validation.evidence.transitions import PROTOCOL_FAULT_CODE_ORDER
+from kinetum_validation.plan_metadata import (
+    PlanBoundaryPlacement,
+    PlanStorageTransitionMetadata,
+    PlanWorkerPlacement,
 )
-from kinetum_validation.engine.json_contract import PROTOCOL_FAULT_CODE_ORDER
-from kinetum_validation.engine.plan_metadata import (
-    PlanBoundaryPlacement, PlanStorageTransitionMetadata, PlanWorkerPlacement,
-)
-from kinetum_validation.engine.qos_accounting import qos_accounting_complete
-from kinetum_validation.process.kinetumctl import ApplyConfigResult
-from kinetum_validation.process.telemetry import (
+from kinetum_validation.evidence.qos_accounting import qos_accounting_complete
+from kinetum_validation.control.mutations import ApplyConfigResult
+from kinetum_validation.control.telemetry import (
     BoundaryEpochStatsResult,
-    EpochCertificateStatsResult, EpochGraceStatsResult, EpochTransactionStatsResult, WorkerEpochStatsResult,
+    EpochCertificateStatsResult,
+    EpochGraceStatsResult,
+    EpochTransactionStatsResult,
+    WorkerEpochStatsResult,
     ModuleContextDomainResult,
     ModuleCounterStatsResult,
     PortStatsResult,
@@ -364,7 +370,8 @@ def _bind_epoch_fixture(orchestrator, traffic, *, complete_boundary=True, baseli
     orchestrator._traffic = traffic  # pylint: disable=protected-access
     orchestrator._plan_topology = replace(  # pylint: disable=protected-access
         load_topology(), workers=tuple(PlanWorkerPlacement(f"w{i}", i, i, i) for i in range(3)),
-        boundaries=tuple(PlanBoundaryPlacement(f"b{i}", f"w{i}", "w2") for i in range(2)),
+        boundaries=tuple(PlanBoundaryPlacement(f"b{i}", f"w{i}", "w2", data_capacity=1024, hold_capacity=1024)
+                         for i in range(2)),
     )
     orchestrator._kinetumctl = _FakeEpochKinetumCtl(  # pylint: disable=protected-access
         traffic.sender, complete_boundary=complete_boundary, baseline_epoch=baseline_epoch,
@@ -435,13 +442,13 @@ class TestCanonicalBundleConstruction(unittest.IsolatedAsyncioTestCase):
         for dry_run in (False, True):
             for topology, storage in (
                 (StreamTopologyProfile.DEFAULT, StorageProfile.SHARED),
-                (StreamTopologyProfile.RX_RSS_2, StorageProfile.PER_RX_QUEUE),
+                (StreamTopologyProfile.RX_RSS_6, StorageProfile.PER_RX_QUEUE),
             ):
                 with self.subTest(dry_run=dry_run, topology=topology, storage=storage):
                     with tempfile.TemporaryDirectory() as tmpdir:
                         root = Path(tmpdir)
                         fixture = TestStreamTopologyStatsValidation
-                        orch = fixture._rx_rss_2_orchestrator(root)  # pylint: disable=protected-access
+                        orch = fixture._rx_rss_6_orchestrator(root)  # pylint: disable=protected-access
                         orch.config = replace(
                             orch.config, dry_run=dry_run,
                             stream_topology=topology, storage_profile=storage,
@@ -518,7 +525,7 @@ class TestCanonicalBundleConstruction(unittest.IsolatedAsyncioTestCase):
                     "--bootstrap-snapshot",
                     str(deployment / config.spec.config_snapshot),
                     "--out", str(bundle_root),
-                    "--regions", str(config.spec.regions),
+                    "--regions", str(config.binding.regions),
                     "--modules-dir", str(config.process.module_dir),
                 ),
             )
@@ -572,9 +579,9 @@ def _epoch_scenario_case():
         traffic = _FakeEpochTraffic(_FakeEpochSender(clock.monotonic))
         owner = ValidationOrchestrator(config)
         _bind_epoch_fixture(owner, traffic)
-        with patch("kinetum_validation.scenario_context.time", new=clock), patch(
-            "kinetum_validation.scenarios.time", new=clock,
-        ), patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep):
+        with patch("kinetum_validation.scenarios.context.time", new=clock), patch(
+            "kinetum_validation.scenarios.epoch.time", new=clock,
+        ), patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep):
             yield config, clock, traffic, owner
 
 
@@ -700,7 +707,7 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
 
             context.control.apply_config = late_apply
             traffic.sender.abort = abort_source
-            with patch("kinetum_validation.scenarios.asyncio.wait", side_effect=expired_wait):
+            with patch("kinetum_validation.scenarios.epoch.asyncio.wait", side_effect=expired_wait):
                 result = await run_epoch_test(context)
             self.assertFalse(result.passed)
             self.assertIn("Apply exceeded", result.message)
@@ -836,9 +843,9 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
                 orchestrator = ValidationOrchestrator(config)
                 _bind_epoch_fixture(orchestrator, traffic)
                 context = orchestrator.scenario_context()
-                with patch("kinetum_validation.scenario_context.time", new=clock), patch(
-                    "kinetum_validation.scenarios.time", new=clock,
-                ), patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep):
+                with patch("kinetum_validation.scenarios.context.time", new=clock), patch(
+                    "kinetum_validation.scenarios.epoch.time", new=clock,
+                ), patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep):
                     result = await run_epoch_test(context)
                 self.assertTrue(result.boundary_ordering_validated, result.message)
                 self.assertTrue(result.load_qualified, result.message)
@@ -897,11 +904,11 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
                     _bind_epoch_fixture(orch, traffic)
 
                     with patch.object(traffic, "make_sender", wraps=traffic.make_sender) as make_sender, patch(
-                        "kinetum_validation.scenario_context.time", new=clock,
+                        "kinetum_validation.scenarios.context.time", new=clock,
                     ), patch(
-                        "kinetum_validation.scenarios.time", new=clock,
+                        "kinetum_validation.scenarios.epoch.time", new=clock,
                     ), patch(
-                        "kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep,
+                        "kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep,
                     ):
                         result = await run_epoch_test(orch.scenario_context())
 
@@ -934,9 +941,9 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
                 traffic.tag_fault = fault
                 orchestrator = ValidationOrchestrator(config)
                 _bind_epoch_fixture(orchestrator, traffic)
-                with patch("kinetum_validation.scenario_context.time", new=clock), patch(
-                    "kinetum_validation.scenarios.time", new=clock,
-                ), patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep):
+                with patch("kinetum_validation.scenarios.context.time", new=clock), patch(
+                    "kinetum_validation.scenarios.epoch.time", new=clock,
+                ), patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep):
                     result = await run_epoch_test(orchestrator.scenario_context())
                 self.assertFalse(result.passed)
                 self.assertTrue(result.boundary_ordering_validated, result.message)
@@ -992,13 +999,13 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
             _bind_epoch_fixture(orch, _FakeEpochTraffic(sender))
 
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenarios.time",
+                "kinetum_validation.scenarios.epoch.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 side_effect=fake_sleep,
             ):
                 result = await run_epoch_test(orch.scenario_context())  # pylint: disable=protected-access
@@ -1080,13 +1087,13 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
             _bind_epoch_fixture(orch, _FakeEpochTraffic(sender), complete_boundary=False)
 
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenarios.time",
+                "kinetum_validation.scenarios.epoch.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 side_effect=fake_sleep,
             ):
                 result = await run_epoch_test(orch.scenario_context())  # pylint: disable=protected-access
@@ -1144,13 +1151,13 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
             _bind_epoch_fixture(orch, _FakeEpochTraffic(sender), complete_boundary=False)
 
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenarios.time",
+                "kinetum_validation.scenarios.epoch.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 side_effect=fake_sleep,
             ):
                 result = await run_epoch_test(orch.scenario_context())  # pylint: disable=protected-access
@@ -1204,13 +1211,13 @@ class TestEpochTiming(unittest.IsolatedAsyncioTestCase):
             _bind_epoch_fixture(orch, _FakeEpochTraffic(sender, sustained_overlap=False), complete_boundary=False)
 
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenarios.time",
+                "kinetum_validation.scenarios.epoch.time",
                 new=_FakeTime,
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 side_effect=fake_sleep,
             ):
                 result = await run_epoch_test(orch.scenario_context())  # pylint: disable=protected-access
@@ -1246,7 +1253,7 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _final_observation(published: int, collected: int) -> StatsResult:
         """Build a complete stream observation over the authored RSS fixture."""
-        stats = TestStreamTopologyStatsValidation._clean_rx_rss_2_stats()  # pylint: disable=protected-access
+        stats = TestStreamTopologyStatsValidation._clean_rx_rss_6_stats()  # pylint: disable=protected-access
         stats.collection_monotonic_ns = collected
         stats.latest_bank_publication_monotonic_ns = published
         stats.worker_counters = [
@@ -1260,7 +1267,7 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _final_orchestrator(root: Path) -> ValidationOrchestrator:
         """Reuse the exact authored plan for final-publication membership checks."""
-        return TestStreamTopologyStatsValidation._rx_rss_2_orchestrator(root)  # pylint: disable=protected-access
+        return TestStreamTopologyStatsValidation._rx_rss_6_orchestrator(root)  # pylint: disable=protected-access
 
     async def test_final_snapshot_waits_for_every_owner_after_the_barrier(self):
         """Equal-time and partially fresh rows cannot qualify the final observation."""
@@ -1279,10 +1286,10 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             client = _SequenceStatsKinetumCtl([baseline, equal, partial, fresh])
             orch._kinetumctl = client  # pylint: disable=protected-access
             clock = _ObservationClock()
-            with patch("kinetum_validation.scenario_context.time", clock), patch(
-                "kinetum_validation.scenarios.time", clock
+            with patch("kinetum_validation.scenarios.context.time", clock), patch(
+                "kinetum_validation.scenarios.epoch.time", clock
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep", clock.sleep
+                "kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep
             ):
                 observed = await orch.scenario_context().get_final_stats_snapshot()  # pylint: disable=protected-access
             self.assertIs(observed, fresh)
@@ -1297,10 +1304,10 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             fresh = self._final_observation(401, 500)
             # Each RX stream advances once; worker/stage banks publish before QoS.
             for stats in (lagging, fresh):
-                stats.rx_packets += 4
-                stats.tx_packets += 4
-                stats.rx_bytes += 256
-                stats.tx_bytes += 256
+                stats.rx_packets += 12
+                stats.tx_packets += 12
+                stats.rx_bytes += 768
+                stats.tx_bytes += 768
                 stats.worker_counters = [
                     replace(row, rx_packets=202, tx_packets=202, rx_bytes=12928, tx_bytes=12928)
                     for row in stats.worker_counters
@@ -1310,8 +1317,8 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
                     row.packets += increment
                     row.bytes += increment * 64
                 stats.stage_stats[0] = StageStatsResult(
-                    stage_id="qos", in_packets=404, out_packets=404,
-                    in_bytes=25856, out_bytes=25856,
+                    stage_id="qos", in_packets=1212, out_packets=1212,
+                    in_bytes=77568, out_bytes=77568,
                 )
             for row in fresh.module_counter_stats:
                 if row.name == "qos.packets_allowed":
@@ -1321,8 +1328,8 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             client = _SequenceStatsKinetumCtl([baseline, lagging, fresh])
             orch._kinetumctl = client  # pylint: disable=protected-access
             clock = _ObservationClock()
-            with patch("kinetum_validation.scenario_context.time", clock), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep", clock.sleep
+            with patch("kinetum_validation.scenarios.context.time", clock), patch(
+                "kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep
             ):
                 observed = await orch.scenario_context().get_final_stats_snapshot()
             self.assertIs(observed, fresh)
@@ -1352,10 +1359,10 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             ])
             orch._kinetumctl = client  # pylint: disable=protected-access
             clock = _ObservationClock()
-            with patch("kinetum_validation.scenario_context.time", clock), patch(
-                "kinetum_validation.scenarios.time", clock
+            with patch("kinetum_validation.scenarios.context.time", clock), patch(
+                "kinetum_validation.scenarios.epoch.time", clock
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep", clock.sleep
+                "kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep
             ), self.assertRaisesRegex(RuntimeError, "observation failed"):
                 await orch.scenario_context().get_final_stats_snapshot()  # pylint: disable=protected-access
             self.assertEqual(client.calls, 2)
@@ -1384,10 +1391,10 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
                 client = _SequenceStatsKinetumCtl([baseline, candidate])
                 orch._kinetumctl = client  # pylint: disable=protected-access
                 clock = _ObservationClock()
-                with patch("kinetum_validation.scenario_context.time", clock), patch(
-                    "kinetum_validation.scenarios.time", clock
+                with patch("kinetum_validation.scenarios.context.time", clock), patch(
+                    "kinetum_validation.scenarios.epoch.time", clock
                 ), patch(
-                    "kinetum_validation.scenario_context.asyncio.sleep", clock.sleep
+                    "kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep
                 ), self.assertRaises(RuntimeError):
                     await orch.scenario_context().get_final_stats_snapshot()  # pylint: disable=protected-access
                 self.assertEqual(client.calls, 2)
@@ -1399,11 +1406,11 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             client = _SequenceStatsKinetumCtl([self._final_observation(100, 200)])
             orch._kinetumctl = client  # pylint: disable=protected-access
             clock = _ObservationClock()
-            with patch("kinetum_validation.scenario_context.time", clock), patch(
-                "kinetum_validation.scenarios.time", clock
+            with patch("kinetum_validation.scenarios.context.time", clock), patch(
+                "kinetum_validation.scenarios.epoch.time", clock
             ), patch(
-                "kinetum_validation.scenario_context.asyncio.sleep", clock.sleep
-            ), patch("kinetum_validation.scenario_context.CONTROL_OBSERVATION_TIMEOUT_S", 0.3), self.assertRaisesRegex(
+                "kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep
+            ), patch("kinetum_validation.scenarios.context.CONTROL_OBSERVATION_TIMEOUT_S", 0.3), self.assertRaisesRegex(
                 RuntimeError, "observation window"
             ):
                 await orch.scenario_context().get_final_stats_snapshot()  # pylint: disable=protected-access
@@ -1437,10 +1444,10 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             clock = _ObservationClock()
             query = AsyncMock(side_effect=[self._final_observation(100, 200), asyncio.CancelledError()])
             with patch.object(client, "get_stats", query), patch(
-                "kinetum_validation.scenario_context.time", clock
+                "kinetum_validation.scenarios.context.time", clock
             ), patch(
-                "kinetum_validation.scenarios.time", clock
-            ), patch("kinetum_validation.scenario_context.asyncio.sleep", clock.sleep), self.assertRaises(
+                "kinetum_validation.scenarios.epoch.time", clock
+            ), patch("kinetum_validation.scenarios.context.asyncio.sleep", clock.sleep), self.assertRaises(
                 asyncio.CancelledError
             ):
                 await orch.scenario_context().get_final_stats_snapshot()  # pylint: disable=protected-access
@@ -1495,7 +1502,7 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stats.diagnostic, "application unavailable")
             self.assertEqual(orch._kinetumctl.calls, 1)  # pylint: disable=protected-access
             with self.assertRaisesRegex(RuntimeError, "required observation"):
-                ScenarioContext.require_active_snapshot_observation(stats, "required observation")
+                require_active_snapshot_observation(stats, "required observation")
 
             for malformed in (
                 StatsResult(success=True, active_snapshot_id="", active_epoch=7),
@@ -1505,7 +1512,7 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
                     RuntimeError,
                     "omitted active snapshot identity",
                 ):
-                    ScenarioContext.require_active_snapshot_observation(malformed, "required observation")
+                    require_active_snapshot_observation(malformed, "required observation")
 
             admitted = StatsResult(
                 success=True,
@@ -1513,18 +1520,18 @@ class TestStatsSnapshot(unittest.IsolatedAsyncioTestCase):
                 active_epoch=7,
             )
             self.assertEqual(
-                ScenarioContext.require_active_snapshot_observation(admitted, "required observation"),
+                require_active_snapshot_observation(admitted, "required observation"),
                 ("snapshot-a", 7),
             )
             with self.assertRaisesRegex(RuntimeError, "disagrees with snapshot-b"):
-                ScenarioContext.require_active_snapshot_observation(admitted, "required observation", "snapshot-b")
+                require_active_snapshot_observation(admitted, "required observation", "snapshot-b")
 
 
 class TestStreamTopologyStatsValidation(unittest.TestCase):
     """Stream-topology evidence gates should fail closed."""
 
     @staticmethod
-    def _rx_rss_2_config(root: Path) -> ValidationConfig:
+    def _rx_rss_6_config(root: Path) -> ValidationConfig:
         """Build a d430-style RX/RSS config for stats validation tests."""
         return replace(
             _config_with_example_dir(root),
@@ -1536,17 +1543,15 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     PortSpec("lan0", "", "tx"),
                 ),
             ),
-            stream_topology=StreamTopologyProfile.RX_RSS_2,
+            stream_topology=StreamTopologyProfile.RX_RSS_6,
         )
 
     @classmethod
-    def _rx_rss_2_orchestrator(cls, root: Path) -> ValidationOrchestrator:
+    def _rx_rss_6_orchestrator(cls, root: Path) -> ValidationOrchestrator:
         """Build an orchestrator whose evidence identities come from a plan."""
         plan_file = root / "configs" / "plan.pbtxt"
         plan_file.parent.mkdir(parents=True, exist_ok=True)
-        plan_file.write_text(
-            dedent(
-                """
+        parts = [dedent("""
                 packet_storage_domains {
                   storage_domain_id: "storage_fixture_primary"
                   buffer_count: 131071
@@ -1575,106 +1580,78 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                   direction: PORT_DIRECTION_TX_ONLY
                   resolved_mac_address: "<\\375\\376\\005\\304\\202"
                 }
-                io_streams {
-                  io_stream_id: "wan0.rx.lane_0"
-                  direction: IO_STREAM_DIRECTION_RX
-                  lane_id: "lane_0"
-                  steering_profile_id: "steering_rss_wan0"
-                  rx_storage_domain_id: "storage_fixture_primary"
-                }
-                io_streams {
-                  io_stream_id: "wan0.rx.lane_1"
-                  direction: IO_STREAM_DIRECTION_RX
-                  lane_id: "lane_1"
-                  steering_profile_id: "steering_rss_wan0"
-                  driver_queue_id: 1
-                  rx_storage_domain_id: "storage_fixture_primary"
-                }
-                io_streams {
-                  io_stream_id: "wan1.rx.lane_0"
-                  logical_port_id: 1
-                  direction: IO_STREAM_DIRECTION_RX
-                  lane_id: "lane_0"
-                  steering_profile_id: "steering_rss_wan1"
-                  rx_storage_domain_id: "storage_fixture_primary"
-                }
-                io_streams {
-                  io_stream_id: "wan1.rx.lane_1"
-                  logical_port_id: 1
-                  direction: IO_STREAM_DIRECTION_RX
-                  lane_id: "lane_1"
-                  steering_profile_id: "steering_rss_wan1"
-                  driver_queue_id: 1
-                  rx_storage_domain_id: "storage_fixture_primary"
-                }
-                io_streams {
-                  io_stream_id: "lan0.tx.lane_0"
-                  logical_port_id: 2
-                  direction: IO_STREAM_DIRECTION_TX
-                  lane_id: "lane_0"
-                  tx_storage {
-                    storage_domain_ids: "storage_fixture_primary"
-                  }
-                }
-                io_streams {
-                  io_stream_id: "lan0.tx.lane_1"
-                  logical_port_id: 2
-                  direction: IO_STREAM_DIRECTION_TX
-                  lane_id: "lane_1"
-                  driver_queue_id: 1
-                  tx_storage {
-                    storage_domain_ids: "storage_fixture_primary"
-                  }
-                }
-                traffic_steering_profiles {
-                  steering_profile_id: "steering_rss_wan0"
-                  kind: TRAFFIC_STEERING_KIND_RSS
-                  stream_ids: "wan0.rx.lane_0"
-                  stream_ids: "wan0.rx.lane_1"
-                }
-                traffic_steering_profiles {
-                  steering_profile_id: "steering_rss_wan1"
-                  kind: TRAFFIC_STEERING_KIND_RSS
-                  stream_ids: "wan1.rx.lane_0"
-                  stream_ids: "wan1.rx.lane_1"
-                }
-                module_context_domains {
-                  module_id: "kinetum.acl"
-                  context_instance_ids: "acl0@lane_0"
-                  context_instance_ids: "acl0@lane_1"
-                  context_instance_ids: "acl1@lane_0"
-                  context_instance_ids: "acl1@lane_1"
-                }
-                module_context_domains {
-                  module_id: "kinetum.nat44"
-                  context_instance_ids: "nat@lane_0"
-                  context_instance_ids: "nat@lane_1"
-                }
-                module_context_domains {
-                  module_id: "kinetum.qos"
-                  context_instance_ids: "qos@lane_0"
-                  context_instance_ids: "qos@lane_1"
-                }
-                stage_instances {
-                  logical_stage_id: "qos"
-                  context_instance_id: "qos@lane_0"
-                }
-                stage_instances {
-                  logical_stage_id: "qos"
-                  context_instance_id: "qos@lane_1"
-                }
-                """
-            ),
-            encoding="utf-8",
-        )
-        orchestrator = ValidationOrchestrator(cls._rx_rss_2_config(root))
+                    """)]
+        for lane in range(6):
+            parts.append(f"""
+worker_placements {{
+  worker_id: "w{lane}"
+  worker_index: {lane}
+  cpu_core_ids: {lane + 1}
+}}
+""")
+            for stage in ("acl0", "acl1", "nat", "qos"):
+                parts.append(f"""
+stage_instances {{
+  stage_instance_id: "{lane}.{stage}"
+  lane_id: "lane_{lane}"
+  logical_stage_id: "{stage}"
+  context_instance_id: "{stage}@lane_{lane}"
+}}
+""")
+        for port_id, port in enumerate(("wan0", "wan1", "lan0")):
+            direction = "rx" if port_id < 2 else "tx"
+            streams = []
+            for lane in range(6):
+                stream = f"{port}.{direction}.lane_{lane}"
+                streams.append(f'  stream_ids: "{stream}"')
+                storage = (f'  steering_profile_id: "steering_rss_{port}"\n'
+                           '  rx_storage_domain_id: "storage_fixture_primary"' if direction == "rx"
+                           else '  tx_storage {\n    storage_domain_ids: "storage_fixture_primary"\n  }')
+                parts.append(f"""
+io_streams {{
+  io_stream_id: "{stream}"
+  logical_port_id: {port_id}
+  direction: IO_STREAM_DIRECTION_{direction.upper()}
+  lane_id: "lane_{lane}"
+  driver_queue_id: {lane}
+  owning_worker_id: "w{lane}"
+  descriptor_count: 2048
+{storage}
+}}
+""")
+            if direction == "tx":
+                continue
+            parts.extend(["traffic_steering_profiles {", f'  steering_profile_id: "steering_rss_{port}"',
+                          "  kind: TRAFFIC_STEERING_KIND_RSS", *streams,
+                          '  hash_fields: "ipv4"', '  hash_fields: "udp"', '  hash_fields: "tcp"', "}"])
+            for sender in range(6):
+                for receiver in range(6):
+                    if sender != receiver:
+                        parts.append(f"""
+boundaries {{
+  boundary_id: "edge{port_id}.{sender}.{receiver}"
+  from_stage_instance_id: "{sender}.acl{port_id}"
+  to_stage_instance_id: "{receiver}.nat"
+  sender_worker_id: "w{sender}"
+  receiver_worker_id: "w{receiver}"
+  data_ring_capacity: 256
+  future_output_hold_capacity: 256
+}}
+""")
+        for module, stages in (("acl", ("acl0", "acl1")), ("nat44", ("nat",)), ("qos", ("qos",))):
+            parts.extend(["module_context_domains {", f'  module_id: "kinetum.{module}"'])
+            parts.extend(f'  context_instance_ids: "{stage}@lane_{lane}"' for stage in stages for lane in range(6))
+            parts.append("}")
+        parts.extend(["receive_affinities {", '  logical_stage_id: "nat"', '  reference_port: "wan0"', "}"])
+        plan_file.write_text("\n".join(parts) + "\n", encoding="utf-8")
+        orchestrator = ValidationOrchestrator(cls._rx_rss_6_config(root))
         orchestrator._apply_resolved_plan_ports(  # pylint: disable=protected-access
             plan_file
         )
         return orchestrator
 
     @staticmethod
-    def _clean_rx_rss_2_stats() -> StatsResult:
+    def _clean_rx_rss_6_stats() -> StatsResult:
         """Return a complete successful RX/RSS stats snapshot."""
         return StatsResult(
             success=True,
@@ -1682,19 +1659,19 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
             transition_plan_content_hash=base64.b64encode(b"1" * 32).decode("ascii"),
             collection_monotonic_ns=200,
             latest_bank_publication_monotonic_ns=100,
-            rx_packets=400,
-            rx_bytes=25600,
-            tx_packets=400,
-            tx_bytes=25600,
-            expected_workers=2,
-            execution_participant_count=2,
+            rx_packets=1200,
+            rx_bytes=76800,
+            tx_packets=1200,
+            tx_bytes=76800,
+            expected_workers=6,
+            execution_participant_count=6,
             region_count=1,
             allocated_epoch_high_watermark=1,
             worker_counters=[WorkerCounterStatsResult(
                 worker_index=lane, observation_epoch=1, publication_generation=1, published_monotonic_ns=100,
                 rx_packets=200, tx_packets=200, dropped_packets=0,
                 rx_bytes=12800, tx_bytes=12800, fanout_overflow=0,
-            ) for lane in (0, 1)],
+            ) for lane in range(6)],
             stream_stats=[
                 StreamStatsResult(
                     io_stream_id=f"{port}.rx.lane_{lane}",
@@ -1709,7 +1686,7 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     rejected_packets=0,
                 )
                 for port_id, port in enumerate(("wan0", "wan1"))
-                for lane in (0, 1)
+                for lane in range(6)
             ] + [
                 StreamStatsResult(
                     io_stream_id=f"lan0.tx.lane_{lane}",
@@ -1723,23 +1700,20 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     bytes=12800,
                     rejected_packets=0,
                 )
-                for lane in (0, 1)
+                for lane in range(6)
             ],
             traffic_steering_stats=[
                 TrafficSteeringStatsResult(
                     steering_profile_id=f"steering_rss_{port}",
                     kind="rss",
-                    io_stream_ids=[
-                        f"{port}.rx.lane_0",
-                        f"{port}.rx.lane_1",
-                    ],
+                    io_stream_ids=[f"{port}.rx.lane_{i}" for i in range(6)],
                 )
                 for port in ("wan0", "wan1")
             ],
             module_context_domains=[
                 ModuleContextDomainResult(
                     module_id=module,
-                    context_instance_ids=[f"{stage}@lane_{lane}" for stage in stages for lane in (0, 1)],
+                    context_instance_ids=[f"{stage}@lane_{lane}" for stage in stages for lane in range(6)],
                 )
                 for module, stages in (
                     ("kinetum.acl", ("acl0", "acl1")),
@@ -1747,14 +1721,14 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     ("kinetum.qos", ("qos",)),
                 )
             ],
-            module_context_count=8,
+            module_context_count=24,
             active_epoch=1,
             module_counter_stats=[
                 ModuleCounterStatsResult(
                     module_id="kinetum.qos", context_instance_id=f"qos@lane_{lane}",
-                    context_index=6 + lane, worker_index=lane, epoch=1, name=name, value=value,
+                    context_index=18 + lane, worker_index=lane, epoch=1, name=name, value=value,
                 )
-                for lane in (0, 1)
+                for lane in range(6)
                 for name, value in (
                     ("qos.packets_allowed", 200), ("qos.packets_dropped", 0),
                     ("qos.bytes_allowed", 12800), ("qos.bytes_dropped", 0), ("qos.active_flows", 1),
@@ -1763,8 +1737,8 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                 )
             ],
             stage_stats=[StageStatsResult(
-                stage_id="qos", in_packets=400, out_packets=400, dropped_packets=0,
-                in_bytes=25600, out_bytes=25600,
+                stage_id="qos", in_packets=1200, out_packets=1200, dropped_packets=0,
+                in_bytes=76800, out_bytes=76800,
             )],
             storage_domain_stats=[
                 StorageDomainStatsResult(
@@ -1789,9 +1763,9 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     observation_state=(
                         "PROVIDER_OBSERVATION_STATE_AVAILABLE_EXACT"
                     ),
-                    rx_packets=200,
+                    rx_packets=600,
                     tx_packets=0,
-                    rx_bytes=12800,
+                    rx_bytes=38400,
                     tx_bytes=0,
                     rx_missed=0,
                     rx_errors=0,
@@ -1805,9 +1779,9 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
     def test_qos_accounting_requires_complete_canonical_context_evidence(self):
         """Missing, repeated, foreign, and contradictory cause rows never become zeros."""
         with tempfile.TemporaryDirectory() as directory:
-            orch = self._rx_rss_2_orchestrator(Path(directory))
+            orch = self._rx_rss_6_orchestrator(Path(directory))
             topology = orch.scenario_context().plan_topology
-            clean = self._clean_rx_rss_2_stats()
+            clean = self._clean_rx_rss_6_stats()
             self.assertTrue(qos_accounting_complete(clean, topology))
             for fault in (
                 "missing", "duplicate", "foreign", "module", "negative", "boolean", "epoch", "owner", "cause",
@@ -1842,6 +1816,9 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
             absent.module_counter_stats = []
             with self.assertRaises(RuntimeError):
                 qos_accounting_complete(absent, topology)
+            qos, = (domain for domain in topology.module_context_domains if domain.module_id == "kinetum.qos")
+            drops = len(qos.context_instance_ids)
+            packet_bytes = 64
             for cause in ("unconfigured", "rate_limit", "flow_capacity", "invalid_input"):
                 with self.subTest(cause=cause):
                     stats = copy.deepcopy(clean)
@@ -1849,18 +1826,22 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                         if row.name in (f"qos.{cause}_drops", "qos.packets_dropped"):
                             row.value = 1
                         elif row.name == "qos.bytes_dropped":
-                            row.value = 64
-                    stats.stage_stats[0].in_packets += 2
-                    stats.stage_stats[0].dropped_packets += 2
-                    stats.stage_stats[0].in_bytes += 128
+                            row.value = packet_bytes
+                    self.assertFalse(qos_accounting_complete(stats, topology))
+                    # The stage publication must include one drop per planned QoS context.
+                    stage, = stats.stage_stats
+                    stage.in_packets += drops
+                    stage.dropped_packets += drops
+                    stage.in_bytes += drops * packet_bytes
                     self.assertTrue(qos_accounting_complete(stats, topology))
 
     def test_default_topology_does_not_require_stream_stats(self):
         """The default topology needs no additional RSS evidence predicate."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = ValidationOrchestrator(_config_with_example_dir(Path(tmpdir)))
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            orch.config = _config_with_example_dir(Path(tmpdir))
 
-            result = orch._validate_stream_topology_stats(  # pylint: disable=protected-access
+            result = orch.streams.validate(
                 StatsResult(success=True),
             )
 
@@ -1871,11 +1852,11 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
         """Per-queue storage requires complete evidence with either queue topology."""
         for rss in (False, True):
             with self.subTest(rss=rss), tempfile.TemporaryDirectory() as tmpdir:
-                orch = self._rx_rss_2_orchestrator(Path(tmpdir))
+                orch = self._rx_rss_6_orchestrator(Path(tmpdir))
                 orch.config = replace(
                     orch.config,
                     storage_profile=StorageProfile.PER_RX_QUEUE,
-                    stream_topology=(StreamTopologyProfile.RX_RSS_2 if rss else StreamTopologyProfile.DEFAULT),
+                    stream_topology=(StreamTopologyProfile.RX_RSS_6 if rss else StreamTopologyProfile.DEFAULT),
                 )
                 topology = orch._plan_topology  # pylint: disable=protected-access
                 self.assertIsNotNone(topology)
@@ -1892,7 +1873,8 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     for stream in retained if stream.direction == "IO_STREAM_DIRECTION_TX"
                 )
                 domains = tuple(
-                    replace(topology.storage_domains[0], storage_domain_id=stream.rx_storage_domain_id)
+                    replace(topology.storage_domains[0], storage_domain_id=stream.rx_storage_domain_id,
+                            buffer_count=26048)
                     for stream in rx
                 )
                 profiles = tuple(replace(
@@ -1903,21 +1885,22 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                 ) for profile in topology.steering_profiles)
                 exact = replace(topology, io_streams=rx + tx, storage_domains=domains, steering_profiles=profiles)
                 orch._plan_topology = exact  # pylint: disable=protected-access
-                stats = self._clean_rx_rss_2_stats()
+                stats = self._clean_rx_rss_6_stats()
                 stats.stream_stats = [stream for stream in stats.stream_stats if rss or stream.driver_queue_id == 0]
                 stats.rx_packets = sum(stream.packets for stream in stats.stream_stats if stream.direction == "rx")
                 stats.rx_bytes = sum(stream.bytes for stream in stats.stream_stats if stream.direction == "rx")
                 stats.tx_packets = sum(stream.packets for stream in stats.stream_stats if stream.direction == "tx")
                 stats.tx_bytes = sum(stream.bytes for stream in stats.stream_stats if stream.direction == "tx")
                 stats.storage_domain_stats = [
-                    replace(stats.storage_domain_stats[0], storage_domain_id=domain.storage_domain_id)
+                    replace(stats.storage_domain_stats[0], storage_domain_id=domain.storage_domain_id,
+                            buffer_count=26048, available=26048)
                     for domain in domains
                 ]
-                result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+                result = orch.streams.validate(stats)
                 self.assertTrue(result.required)
                 self.assertTrue(result.passed, result.message)
                 stats.storage_domain_stats.pop()
-                rejected = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+                rejected = orch.streams.validate(stats)
                 self.assertFalse(rejected.passed)
 
                 malformed = (
@@ -1933,105 +1916,127 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                     ),)),
                 )
                 for changed in malformed:
-                    orch._plan_topology = changed  # pylint: disable=protected-access
                     with self.assertRaises(RuntimeError):
-                        orch._validate_storage_profile_topology()  # pylint: disable=protected-access
+                        changed.check_storage(orch.config.storage_profile)
 
-    def test_rx_rss_2_requires_all_rx_streams_and_rss_profiles(self):
+    def test_rx_rss_6_requires_all_rx_streams_and_rss_profiles(self):
         """The RX/RSS topology should pass only with complete clean evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
 
-            result = orch._validate_stream_topology_stats(  # pylint: disable=protected-access
-                self._clean_rx_rss_2_stats(),
+            result = orch.streams.validate(
+                self._clean_rx_rss_6_stats(),
             )
 
             self.assertTrue(result.required)
             self.assertTrue(result.passed)
-            self.assertIn("validated 4 RX streams", result.message)
-            self.assertIn("2 TX streams", result.message)
+            self.assertIn("validated 12 RX streams", result.message)
+            self.assertIn("6 TX streams", result.message)
             self.assertIn("3 module-context domains", result.message)
             self.assertIn("stream-balance", result.message)
             self.assertIn("storage-domain pressure", result.message)
             self.assertIn("port counters", result.message)
 
-            foreign = self._clean_rx_rss_2_stats()
+            foreign = self._clean_rx_rss_6_stats()
             foreign.module_context_domains.append(
                 ModuleContextDomainResult(
                     module_id="foreign_domain"
                 )
             )
-            rejected = orch._validate_stream_topology_stats(  # pylint: disable=protected-access
+            rejected = orch.streams.validate(
                 foreign
             )
             self.assertFalse(rejected.passed)
             self.assertIn("module-context domains differ from plan", rejected.message)
 
-    def test_rx_rss_2_rejects_missing_stream_stats(self):
+    def test_rx_rss_6_rejects_foreign_placement_even_with_complete_sets(self):
+        """A queue permutation on one WAN must not pass a check of the per-port sets alone."""
+        with tempfile.TemporaryDirectory() as directory:
+            orch = self._rx_rss_6_orchestrator(Path(directory))
+            plan = orch.streams.topology
+            other = next(p.logical_port_id for p in plan.ports if p.logical_name == "wan1")
+            changed = tuple(
+                replace(s, driver_queue_id=(s.driver_queue_id + 1) % 6) if s.logical_port_id == other else s
+                for s in plan.io_streams
+            )
+            for invalid in (
+                replace(plan, io_streams=changed),
+                replace(plan, workers=(replace(plan.workers[0], region_id=1), *plan.workers[1:])),
+                replace(plan, workers=(replace(plan.workers[0], cpu=plan.workers[1].cpu), *plan.workers[1:])),
+                replace(plan, module_contexts=plan.module_contexts + plan.module_contexts[:1]),
+            ):
+                with self.subTest(plan=invalid), self.assertRaises(ValueError):
+                    replace(orch.streams, topology=invalid).plan_facts()
+
+    def test_rx_rss_6_rejects_missing_stream_stats(self):
         """Every planned RX and TX stream must have an observation."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
             for index in (0, -1):
                 with self.subTest(stream_index=index):
-                    stats = self._clean_rx_rss_2_stats()
+                    stats = self._clean_rx_rss_6_stats()
                     stats.stream_stats.pop(index)
-                    result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+                    result = orch.streams.validate(stats)
                     self.assertTrue(result.required)
                     self.assertFalse(result.passed)
                     self.assertIn("missing expected stream stats", result.message)
 
-    def test_rx_rss_2_rejects_unclean_stream_stats(self):
+    def test_rx_rss_6_rejects_unclean_stream_stats(self):
         """Software stream rejections invalidate multi-stream evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
             for index in (0, -1):
                 with self.subTest(stream_index=index):
-                    stats = self._clean_rx_rss_2_stats()
+                    stats = self._clean_rx_rss_6_stats()
                     stats.stream_stats[index].rejected_packets = 1
-                    result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+                    result = orch.streams.validate(stats)
                     self.assertTrue(result.required)
                     self.assertFalse(result.passed)
                     self.assertIn("rejected_packets=1", result.message)
 
-    def test_rx_rss_2_rejects_unbalanced_stream_distribution(self):
-        """RSS rejects a lane below one quarter even beyond float integer precision."""
+    def test_rx_rss_6_rejects_unbalanced_stream_distribution(self):
+        """RSS6 accepts one twelfth of a port's packets and rejects one packet less."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            for first, second in ((399, 1), ((1 << 55) - 1, 3 * (1 << 55) + 1)):
-                with self.subTest(first=first, second=second):
-                    stats = self._clean_rx_rss_2_stats()
-                    for row, packets in zip(stats.stream_stats[:2], (first, second)):
-                        row.packets = packets
-                        row.bytes = packets * 64
-                    stats.rx_packets = sum(row.packets for row in stats.stream_stats if row.direction == "rx")
-                    stats.rx_bytes = stats.rx_packets * 64
-                    result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
-                    self.assertTrue(result.required)
-                    self.assertFalse(result.passed)
-                    self.assertIn("unbalanced RX stream distribution", result.message)
-                    self.assertIn("min_share=0.250", result.message)
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            # Keep the port total fixed. At the larger scale both shares round to the same float.
+            for minimum in (50, 1 << 54):
+                for delta in (1, 0, -1):
+                    with self.subTest(minimum=minimum, delta=delta):
+                        stats = self._clean_rx_rss_6_stats()
+                        counts = (minimum + delta, 3 * minimum - delta) + (2 * minimum,) * 4
+                        for row, packets in zip(stats.stream_stats[:6], counts, strict=True):
+                            row.packets = packets
+                            row.bytes = packets * 64
+                        stats.rx_packets = sum(row.packets for row in stats.stream_stats if row.direction == "rx")
+                        stats.rx_bytes = stats.rx_packets * 64
+                        result = orch.streams.validate(stats)
+                        self.assertTrue(result.required)
+                        self.assertEqual(result.passed, delta >= 0, result.message)
+                        if delta < 0:
+                            self.assertIn("unbalanced RX stream distribution: wan0.rx.lane_0 ", result.message)
+                            self.assertIn("min_share=0.083", result.message)
 
-    def test_rx_rss_2_rejects_missing_rss_steering_evidence(self):
+    def test_rx_rss_6_rejects_missing_rss_steering_evidence(self):
         """Multi-stream RX must be backed by admitted RSS steering profiles."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.traffic_steering_stats.pop()
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
             self.assertIn("expected 2 RSS steering profiles", result.message)
 
-    def test_rx_rss_2_rejects_missing_storage_domain_evidence(self):
+    def test_rx_rss_6_rejects_missing_storage_domain_evidence(self):
         """Multi-stream RX must carry packet-storage pressure evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.storage_domain_stats.clear()
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
@@ -2040,11 +2045,11 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                 result.message,
             )
 
-    def test_rx_rss_2_rejects_unexpected_storage_domain_shape(self):
+    def test_rx_rss_6_rejects_unexpected_storage_domain_shape(self):
         """The selected shared-storage RSS fixture owns exactly one domain."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.storage_domain_stats.append(
                 StorageDomainStatsResult(
                     storage_domain_id="storage_dpdk_1",
@@ -2056,7 +2061,7 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                 ),
             )
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
@@ -2065,56 +2070,56 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
                 result.message,
             )
 
-    def test_rx_rss_2_rejects_incomplete_storage_domain_metadata(self):
+    def test_rx_rss_6_rejects_incomplete_storage_domain_metadata(self):
         """NUMA and sizing facts are part of compiled storage evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.storage_domain_stats[0].host_numa_node = None
             stats.storage_domain_stats[0].required_min_buffers = 0
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
             self.assertIn("host_numa_node=None", result.message)
             self.assertIn("required_min_buffers=0", result.message)
 
-    def test_rx_rss_2_rejects_unavailable_storage_observation(self):
+    def test_rx_rss_6_rejects_unavailable_storage_observation(self):
         """A failed native occupancy read invalidates required evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.storage_domain_stats[0].observation_state = (
                 "PROVIDER_OBSERVATION_STATE_READ_FAILED"
             )
             stats.storage_domain_stats[0].in_use = None
             stats.storage_domain_stats[0].available = None
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
             self.assertIn("observation_state=PROVIDER_OBSERVATION_STATE_READ_FAILED", result.message)
 
-    def test_rx_rss_2_rejects_missing_port_evidence(self):
+    def test_rx_rss_6_rejects_missing_port_evidence(self):
         """Multi-stream RX must expose exact logical-port provider counters."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.port_stats.pop()
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
             self.assertIn("missing expected RX port stats", result.message)
 
-    def test_rx_rss_2_rejects_unclean_port_evidence(self):
+    def test_rx_rss_6_rejects_unclean_port_evidence(self):
         """Port-level misses or read failures invalidate physical RX evidence."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.port_stats[0].io_driver_instance_id = "wrong_driver"
             stats.port_stats[0].rx_missed = 1
             stats.port_stats[1].observation_state = (
@@ -2122,7 +2127,7 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
             )
             stats.port_stats[1].rx_packets = None
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)
@@ -2130,14 +2135,14 @@ class TestStreamTopologyStatsValidation(unittest.TestCase):
             self.assertIn("rx_missed=1", result.message)
             self.assertIn("PROVIDER_OBSERVATION_STATE_READ_FAILED", result.message)
 
-    def test_rx_rss_2_rejects_missing_module_context_domain_evidence(self):
+    def test_rx_rss_6_rejects_missing_module_context_domain_evidence(self):
         """Observed module populations must equal the complete compiled populations."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            orch = self._rx_rss_2_orchestrator(Path(tmpdir))
-            stats = self._clean_rx_rss_2_stats()
+            orch = self._rx_rss_6_orchestrator(Path(tmpdir))
+            stats = self._clean_rx_rss_6_stats()
             stats.module_context_domains.pop()
 
-            result = orch._validate_stream_topology_stats(stats)  # pylint: disable=protected-access
+            result = orch.streams.validate(stats)
 
             self.assertTrue(result.required)
             self.assertFalse(result.passed)

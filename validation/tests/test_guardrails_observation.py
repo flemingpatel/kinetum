@@ -4,7 +4,7 @@ import copy
 import json
 import unittest
 
-from kinetum_validation.process.guardrails_observation import parse_guardrails_json
+from kinetum_validation.control.guardrails_observation import parse_guardrails_json
 
 from .guardrails_fixtures import armed_guardrails_payload, rollback_guardrails_payload
 

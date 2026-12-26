@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import io
 import itertools
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import tempfile
@@ -11,7 +12,7 @@ import unittest
 from unittest import mock
 
 from kinetum_benchmark import runner
-from kinetum_benchmark.config.types import BenchmarkConfig
+from kinetum_benchmark.config import BenchmarkConfig
 
 
 class TestBenchmarkRunner(unittest.IsolatedAsyncioTestCase):
@@ -61,6 +62,14 @@ class TestBenchmarkRunner(unittest.IsolatedAsyncioTestCase):
             runner, "_update_manifest_with_results", side_effect=publish,
         ), contextlib.redirect_stderr(io.StringIO()):
             return await runner._run_benchmark_owned(self.config, self.owner)  # pylint: disable=protected-access
+
+    async def test_direct_calls_reject_invalid_parameters_before_ownership(self):
+        """Public benchmark admission rejects malformed counts, policies and labels without taking the lock."""
+        with mock.patch.object(runner.ValidationRunOwner, "acquire") as acquire:
+            for fields in ({"runs": True}, {"runs": 1000}, {"variant": ""}, {"inclusion_policy": "unknown"}):
+                with self.subTest(fields=fields), self.assertRaisesRegex(RuntimeError, "benchmark request"):
+                    await runner.run_benchmark(replace(self.config, **fields))
+            acquire.assert_not_called()
 
     async def test_failed_verdict_keeps_the_remaining_iterations(self):
         """A returned failed verdict has completed cleanup and does not end the batch."""

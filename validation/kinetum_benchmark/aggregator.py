@@ -16,17 +16,12 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
-from kinetum_validation.engine.json_contract import parse_exact_json_object, validate_transition_metric_record
+from kinetum_validation.evidence.metadata import read_run_object
+from kinetum_validation.json_fields import MAX_JSON_DOCUMENT_CHARACTERS
+from kinetum_validation.evidence.transitions import validate_transition_metric_record
 from kinetum_validation.statistics import nearest_rank_percentile
-
-from .contracts import (
-    validate_benchmark_result_identity,
-    validate_benchmark_epoch_load,
-    validate_benchmark_run_artifacts,
-    validate_benchmark_manifest,
-    validate_benchmark_summary_identity,
-    validate_benchmark_transition_multiset,
-)
+from .contracts import validate_benchmark_summary_identity
+from .evidence import BenchmarkEvidence, read_evidence
 
 
 def _distribution(values: List[float]) -> dict:
@@ -43,258 +38,61 @@ def _distribution(values: List[float]) -> dict:
     }
 
 
-def _selected_trex_identity(
-    results_by_run: Dict[str, dict],
-    identities_by_run: Dict[str, dict],
-    include_all: bool,
-    traffic_driver: str,
-) -> dict | None:
-    """Return one homogeneous TRex identity for the selected run population."""
-    if traffic_driver != "trex":
-        return None
-    identities = []
-    for run_name, result in results_by_run.items():
-        if not include_all and not result["all_passed"]:
-            continue
-        identity = identities_by_run.get(run_name)
-        if identity is None:
-            if result["setup_failed"]:
-                continue
-            raise ValueError("selected TRex run omitted its observed identity")
-        identities.append(identity)
-    if not identities:
-        return None
-    if any(identity != identities[0] for identity in identities[1:]):
-        raise ValueError("selected benchmark runs used different TRex identities")
-    return dict(identities[0])
+def _summarize(evidence: BenchmarkEvidence) -> dict:
+    """Compute the distributions for precisely the manifest's selected runs."""
+    manifest = evidence.manifest
+    results = manifest["results"]
+    failed = {f"run_{r['run_id']:03d}": r["error"] for r in results["runs"] if not r["passed"]}
+    selected = [row for name, row in evidence.results.items() if name in evidence.included]
+    summary = {
+        "variant": manifest["variant"],
+        "inclusion_policy": manifest["inclusion_policy"],
+        "scenario": manifest["scenario"],
+        "epoch_pps": manifest["config"]["epoch_pps"],
+        "epoch_traffic": manifest["config"]["epoch_traffic"],
+        "total_runs": results["total_runs"],
+        "passed_runs": results["passed_runs"],
+        "failed_runs": results["failed_runs"],
+        "failed_run_ids": list(failed),
+        "failure_reasons": failed,
+        "trex_identity": evidence.trex_identity,
+        "scenario_metrics": _compute_scenario_metrics(selected, include_all=manifest["inclusion_policy"] == "all_runs"),
+        "transition_metrics": _compute_transition_metrics([r for _, r in evidence.selected_transitions()]),
+    }
+    validate_benchmark_summary_identity(summary, manifest)
+    return summary
+
+
+def read_aggregate(root: Path, policy: str | None = None) -> tuple[BenchmarkEvidence, dict]:
+    """Require published metrics and all raw transitions to agree with the same checked run population."""
+    evidence = read_evidence(root, policy)
+    evidence.verify_ledger(root)
+    summary = read_run_object(root / "benchmark_summary.json")
+    validate_benchmark_summary_identity(summary, evidence.manifest)
+    if summary != _summarize(evidence):
+        raise ValueError("benchmark summary differs from the recorded measurements")
+    return evidence, summary
 
 
 def aggregate(input_dir: Path, inclusion_policy: str = "passed_only") -> None:
-    """
-    Aggregate benchmark results from per-run directories.
-
-    Reads all run_NNN/ subdirectories, merges their transition_metrics.jsonl
-    and test_results.json, and writes:
-      - merged_transitions.jsonl
-      - benchmark_summary.json
-
-    Parameters
-    ----------
-    input_dir : Path
-        Benchmark root directory containing run_NNN/ subdirectories.
-    inclusion_policy : str
-        ``passed_only`` or ``all_runs``; must match the terminal manifest.
-    """
-    if inclusion_policy not in {"passed_only", "all_runs"}:
-        raise ValueError("benchmark inclusion policy is undeclared")
-
-    manifest_path = input_dir / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ValueError("benchmark manifest is unavailable")
-    with open(manifest_path, encoding="utf-8") as manifest_file:
-        manifest = parse_exact_json_object(
-            manifest_file.read(), "benchmark manifest"
-        )
-    validate_benchmark_manifest(manifest, completed=True)
-    if inclusion_policy != manifest["inclusion_policy"]:
-        raise ValueError(
-            "aggregate inclusion policy disagrees with the terminal manifest"
-        )
-    expected_run_dirs = [
-        f"run_{row['run_id']:03d}" for row in manifest["results"]["runs"]
-    ]
-    run_dirs = sorted(
-        path for path in input_dir.iterdir() if path.name.startswith("run_")
-    )
-    if (
-        not run_dirs
-        or [path.name for path in run_dirs] != expected_run_dirs
-        or any(not path.is_dir() or path.is_symlink() for path in run_dirs)
-    ):
-        raise ValueError("benchmark run-directory membership disagrees with manifest")
-    manifest_rows = {
-        f"run_{row['run_id']:03d}": row for row in manifest["results"]["runs"]
-    }
-
-    print(f"Aggregating {len(run_dirs)} runs from {input_dir}", file=sys.stderr)
-
-    # Step 1: identify passed vs failed runs from test_results.json.
-    results_by_run: Dict[str, dict] = {}
-    passed_run_names: set = set()
-    failed_runs: List[str] = []
-    failure_reasons: Dict[str, str] = {}
-    trex_identities_by_run: Dict[str, dict] = {}
-
-    for run_dir in run_dirs:
-        results_path = run_dir / "test_results.json"
-        if results_path.is_symlink():
-            raise ValueError(f"{run_dir.name} test results are indirect")
-        if not results_path.exists():
-            if manifest_rows[run_dir.name]["passed"]:
-                raise ValueError(
-                    f"{run_dir.name} manifest success has no test results"
-                )
-            failed_runs.append(run_dir.name)
-            failure_reasons[run_dir.name] = manifest_rows[run_dir.name]["error"]
-            continue
-        if not results_path.is_file():
-            raise ValueError(f"{run_dir.name} test results are indirect")
-        with open(results_path, encoding="utf-8") as f:
-            result = parse_exact_json_object(
-                f.read(), f"{run_dir.name} test results"
-            )
-        validate_benchmark_result_identity(result, manifest)
-        validate_benchmark_epoch_load(result, manifest, run_dir)
-        if manifest_rows[run_dir.name]["passed"] != result["all_passed"]:
-            raise ValueError(
-                f"{run_dir.name} manifest and test result disagree"
-            )
-        metadata_path = run_dir / "run_metadata.json"
-        if metadata_path.is_symlink():
-            raise ValueError(f"{run_dir.name} run metadata is indirect")
-        if metadata_path.exists():
-            if not metadata_path.is_file():
-                raise ValueError(f"{run_dir.name} run metadata is indirect")
-            with open(metadata_path, encoding="utf-8") as metadata_file:
-                metadata = parse_exact_json_object(
-                    metadata_file.read(), f"{run_dir.name} run metadata"
-                )
-            validate_benchmark_run_artifacts(
-                result,
-                metadata,
-                manifest,
-                str(run_dir),
-            )
-            trex_identity = metadata["traffic_endpoint"]["trex_identity"]
-            if trex_identity is not None:
-                trex_identities_by_run[run_dir.name] = trex_identity
-        elif not result["setup_failed"]:
-            raise ValueError(f"{run_dir.name} omitted run metadata")
-        results_by_run[run_dir.name] = result
-        if result["all_passed"]:
-            passed_run_names.add(run_dir.name)
-        else:
-            failed_runs.append(run_dir.name)
-            failure_reasons[run_dir.name] = manifest_rows[run_dir.name]["error"]
-
-    print(
-        f"  {len(passed_run_names)} passed, {len(failed_runs)} failed",
-        file=sys.stderr,
-    )
-
-    # Step 2: merge transition_metrics.jsonl. The raw ledger contains
-    # all runs; distributions use passed runs unless policy says otherwise.
-    transitions_by_run: Dict[str, List[dict]] = {
-        run_dir.name: [] for run_dir in run_dirs
-    }
+    """Publish a complete ledger and the requested distributions in a fresh benchmark root."""
+    evidence = read_evidence(input_dir, inclusion_policy)
+    summary = _summarize(evidence)
     merged_path = input_dir / "merged_transitions.jsonl"
     summary_path = input_dir / "benchmark_summary.json"
-    if (
-        merged_path.exists()
-        or merged_path.is_symlink()
-        or summary_path.exists()
-        or summary_path.is_symlink()
-    ):
+    if any(path.exists() or path.is_symlink() for path in (merged_path, summary_path)):
         raise ValueError("benchmark aggregate outputs already exist")
 
-    for run_dir in run_dirs:
-        jsonl_path = run_dir / "transition_metrics.jsonl"
-        if jsonl_path.is_symlink():
-            raise ValueError(f"{run_dir.name} transition metrics are indirect")
-        if not jsonl_path.exists():
-            continue
-        if not jsonl_path.is_file():
-            raise ValueError(f"{run_dir.name} transition metrics are indirect")
-        with open(jsonl_path, encoding="utf-8") as transition_file:
-            for line in transition_file:
-                if not line.endswith("\n") or not line[:-1]:
-                    raise ValueError(
-                        f"{run_dir.name} transition record boundary is malformed"
-                    )
-                record = parse_exact_json_object(
-                    line[:-1], f"{run_dir.name} transition metric"
-                )
-                validate_transition_metric_record(record)
-                transitions_by_run[run_dir.name].append(record)
-
-    test_type = manifest["scenario"]["test_type"]
-    for run_name, records in transitions_by_run.items():
-        validate_benchmark_transition_multiset(
-            [record["transition_type"] for record in records],
-            test_type,
-            complete=manifest_rows[run_name]["passed"],
-        )
-
-    # Step 3: compute scenario_metrics.
-    include_all = inclusion_policy == "all_runs"
-    trex_identity = _selected_trex_identity(
-        results_by_run,
-        trex_identities_by_run,
-        include_all,
-        manifest["scenario"]["traffic_driver"],
-    )
-    scenario_metrics = _compute_scenario_metrics(
-        list(results_by_run.values()), include_all=include_all
-    )
-
-    # Step 4: compute transition_metrics.
-    selected_transitions = [
-        record
-        for run_name, records in transitions_by_run.items()
-        if include_all or run_name in passed_run_names
-        for record in records
-    ]
-    transition_metrics = _compute_transition_metrics(selected_transitions)
-
-    # Step 5: write benchmark_summary.json.
-    variant = manifest["variant"]
-    config = manifest["config"]
-    if not isinstance(config, dict) or "epoch_pps" not in config:
-        raise ValueError("benchmark manifest omitted epoch PPS")
-    epoch_pps = config["epoch_pps"]
-
-    summary = {
-        "variant": variant,
-        "inclusion_policy": inclusion_policy,
-        "scenario": manifest["scenario"],
-        "epoch_pps": epoch_pps,
-        "total_runs": len(run_dirs),
-        "passed_runs": len(passed_run_names),
-        "failed_runs": len(failed_runs),
-        "failed_run_ids": failed_runs,
-        "failure_reasons": failure_reasons,
-        "trex_identity": trex_identity,
-        "scenario_metrics": scenario_metrics,
-        "transition_metrics": transition_metrics,
-    }
-    validate_benchmark_summary_identity(summary, manifest)
-
-    merged_bytes = "".join(
-        json.dumps({**record, "_run": run_name}, allow_nan=False, sort_keys=True) + "\n"
-        for run_name, records in transitions_by_run.items()
-        for record in records
-    )
-    summary_bytes = json.dumps(
-        summary, allow_nan=False, indent=2, sort_keys=True
-    ) + "\n"
-
-    with open(merged_path, "x", encoding="utf-8") as merged_file:
-        merged_file.write(merged_bytes)
-    transition_count = sum(len(records) for records in transitions_by_run.values())
-    passed_transition_count = sum(
-        len(records) for run_name, records in transitions_by_run.items()
-        if run_name in passed_run_names
-    )
-    print(
-        f"  Merged {transition_count} transition records "
-        f"({passed_transition_count} from passed runs) "
-        f"into {merged_path.name}",
-        file=sys.stderr,
-    )
-
-    with open(summary_path, "x", encoding="utf-8") as f:
-        f.write(summary_bytes)
-
+    lines = [json.dumps(row, allow_nan=False, sort_keys=True) for row in evidence.ledger()]
+    encoded = json.dumps(summary, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    if max(map(len, lines), default=0) > MAX_JSON_DOCUMENT_CHARACTERS or len(encoded) > MAX_JSON_DOCUMENT_CHARACTERS:
+        raise ValueError("benchmark aggregate exceeds its JSON bound")
+    with merged_path.open("x", encoding="utf-8") as output:
+        for line in lines:
+            output.write(line + "\n")
+    with summary_path.open("x", encoding="utf-8") as output:
+        output.write(encoded)
+    print(f"  Merged {len(lines)} transition records into {merged_path.name}", file=sys.stderr)
     print(f"  Summary written to {summary_path.name}", file=sys.stderr)
 
 
@@ -380,17 +178,6 @@ def _compute_transition_metrics(transitions: List[dict]) -> dict:
     for record in transitions:
         validate_transition_metric_record(record)
         fault_deltas = record["protocol_fault_deltas"]
-        if not isinstance(fault_deltas, dict) or not fault_deltas or any(
-            not isinstance(code, str)
-            or not code
-            or not isinstance(count, int)
-            or isinstance(count, bool)
-            or count < 0
-            for code, count in fault_deltas.items()
-        ):
-            raise ValueError(
-                "transition aggregate contains malformed protocol-fault deltas"
-            )
         boundary_identities = [
             (row["boundary_id"], row["boundary_index"])
             for row in record["boundary_epoch_stats"]
@@ -399,29 +186,6 @@ def _compute_transition_metrics(transitions: List[dict]) -> dict:
             row["region_id"] for row in record["region_epoch_stats"]
         ]
         stage_ids = [row["stage_id"] for row in record["stage_stats"]]
-        malformed_identity = (
-            any(
-                not isinstance(value, str)
-                or not value
-                or not isinstance(index, int)
-                or isinstance(index, bool)
-                for value, index in boundary_identities
-            )
-            or any(
-                not isinstance(value, int) or isinstance(value, bool)
-                for value in region_ids
-            )
-            or any(not isinstance(value, str) or not value for value in stage_ids)
-        )
-        duplicate_identity = (
-            len(boundary_identities) != len(set(boundary_identities))
-            or len(region_ids) != len(set(region_ids))
-            or len(stage_ids) != len(set(stage_ids))
-        )
-        if malformed_identity or duplicate_identity:
-            raise ValueError(
-                "transition aggregate contains duplicate or malformed row identity"
-            )
         membership = (
             tuple(sorted(fault_deltas)),
             tuple(sorted(boundary_identities)),
@@ -439,8 +203,6 @@ def _compute_transition_metrics(transitions: List[dict]) -> dict:
     by_type: Dict[str, List[dict]] = {}
     for rec in transitions:
         ttype = rec["transition_type"]
-        if not isinstance(ttype, str) or not ttype:
-            raise ValueError("transition aggregate contains no transition type")
         by_type.setdefault(ttype, []).append(rec)
 
     # Compute per-type distributions.
