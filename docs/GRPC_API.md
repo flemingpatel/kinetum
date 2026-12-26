@@ -1373,23 +1373,52 @@ classified before this CAS.
 
 #### 9.3 Exact transition lifecycle
 
-The compact CP-DP contract carries one identity through startup restoration,
-preparation, activation, pre-commit abort, and status reconciliation:
+Bootstrap restores active epoch *E* and both allocation high watermarks.
+For a live update, CP retains the target epoch *N*, canonical snapshot
+hash *H*, idempotency key *K*, and mutation sequence *M*. CP advances
+*N* and *M* from their respective high watermarks. An abort leaves *E*
+active but consumes both allocations.
 
-```
-CP                                                                      DP
- |                                                                      |
- |-- Bootstrap(snapshot, E, epoch/sequence HWMs, plan hash) ----------->|
- |<-- {restored_epoch=E, hash, state, restored HWMs} -------------------|
- |                                                                      |
- |-- Prepare(snapshot, target=E+1, key, mutation=N) ------------------->|
- | {status, PREPARED, ACTIVE_EXACT, NONE,                               |
- |<-- prepared_epoch=E+1, hash=H, lease, mutation=N} -------------------|
- |                                                                      |
- |-- Activate(E+1, H, key, N) ----------------------------------------->|
- |-- GetEpochTransitionStatus(E+1, H, key, N) ------------------------->|
- | {status, state, resolution, failure_code,                            |
- |<-- from/to, durations, diagnostic, mutation=N} ----------------------|
+The sequence shows selected fields for startup and two alternative live
+cases. [Section 5.1](#51-exact-configuration-transition-lifecycle) lists
+the complete requests and responses.
+
+```{uml}
+@startuml
+    hide footbox
+    participant "Control plane" as CP
+    participant "DataplaneService" as DP
+
+    == Restore epoch E at CONTROL_READY ==
+    CP->DP: BootstrapConfigSnapshot\nActive snapshot, E, both high watermarks,\nplan hash and bootstrap key
+    DP-->CP: COMPLETE, restored E, validation hash\nand both high watermarks
+
+    == Live transition ==
+    alt Apply a new snapshot
+        CP->CP: Persist ALLOCATED with N, H, K and M
+        CP->DP: GetEpochTransitionStatus(N, H, K, M)
+        DP-->CP: Application NOT_FOUND, UNKNOWN_FUTURE
+        CP->DP: PrepareConfigSnapshot(snapshot, N, K, M)
+        DP-->CP: ACTIVE_EXACT, PREPARED, NONE\nN, H, lease deadline and M
+        CP->CP: Persist PREPARED, then COMPLETION_PENDING
+        CP->DP: ActivateConfigSnapshot(N, H, K, M)
+        alt Activate returns COMPLETE
+            DP-->CP: TERMINAL_EXACT, COMPLETE, N and M
+        else Activate reply lost, Status finds COMPLETE
+            CP->DP: GetEpochTransitionStatus(N, H, K, M)
+            DP-->CP: TERMINAL_EXACT, COMPLETE, NONE\nE to N, H, plan hash, durations and M
+        end
+        CP->CP: Persist COMPLETE and promote the snapshot at N
+    else Resolve ABORT_PENDING before commit
+        CP->DP: GetEpochTransitionStatus(N, H, K, M)
+        DP-->CP: ACTIVE_EXACT, PREPARED
+        CP->DP: AbortPreparedConfigSnapshot(N, H, K, M)
+        DP-->CP: TERMINAL_EXACT, ABORTED\nEXPLICIT_ABORT and M
+        CP->DP: GetEpochTransitionStatus(N, H, K, M)
+        DP-->CP: TERMINAL_EXACT, ABORTED\nEXPLICIT_ABORT, M and diagnostic
+        CP->CP: Persist ABORTED and keep E active
+    end
+@enduml
 ```
 
 Properties:
@@ -1401,8 +1430,9 @@ Properties:
 - **Bounded identity.** Snapshot input is at most 10 MiB, lifecycle hashes are
   exactly 32 raw bytes, and lifecycle idempotency keys are 1..256 printable
   ASCII bytes. Supplied hashes are claims verified against canonical content.
-- **Status-driven convergence.** An Activate deadline is not rollback. CP queries
-  the same transaction until it reaches a terminal state.
+- **Status-driven convergence.** An Activate deadline leaves the outcome
+  unresolved. CP polls the same identity during COMMITTING and RETIRING.
+  A retirement-grace timeout freezes updates and requires recovery.
 - **Pre-commit-only abort.** Abort addresses the same exact identity and cannot
   represent rollback after commit.
 - **Durable intent is not remote proof.** CP writes COMPLETION_PENDING before

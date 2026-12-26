@@ -42,50 +42,63 @@ files consumed by that same installer.
 
 ## What You Will Build
 
+Gluon groups the gateway's nine **stages** into three **regions**. This TAP
+deployment has one lane, so each region has one packet worker. The transition
+coordinator and lifecycle executor run on separate cores.
+
 ```{uml}
 @startuml
 skinparam linetype ortho
-skinparam ranksep 30
-left to right direction
-queue "wan0 / RX queue 0" as WAN0
-queue "wan1 / RX queue 0" as WAN1
-node "Worker W0 / region 0" as W0 {
-    component "rx0\nReceive" as RX0
-    component "parse0\nIPv4 headers" as PARSE0
-    component "acl0\nFirewall" as ACL0
-    RX0 -left-> PARSE0
-    PARSE0 -left-> ACL0
-}
-node "Worker W1 / region 1" as W1 {
-    component "rx1\nReceive" as RX1
-    component "parse1\nIPv4 headers" as PARSE1
-    component "acl1\nFirewall" as ACL1
-    RX1 -left-> PARSE1
-    PARSE1 -left-> ACL1
-}
-node "Worker W2 / region 2" as W2 {
-    component "nat\nNAT44 translation" as NAT
-    component "qos\nPer-flow rate limiting" as QOS
-    component "tx\nTransmit" as TX
-    NAT -left-> QOS
-    QOS -left-> TX
-}
-queue "lan0 / TX queue 0" as LAN
+skinparam ranksep 24
 
-WAN0 --> RX0
-WAN1 --> RX1
-ACL0 --> NAT
-ACL1 --> NAT
-TX -left-> LAN
-RX0 -[hidden]right-> RX1
+node "W0 / region 0 / lane_0" as W0 {
+    queue "**wan0** / RX queue 0\nTAP neb_rx0" as WAN0
+    component "**rx0** / Receive" as RX0
+    component "**parse0** / Parse IPv4 headers" as PARSE0
+    component "**acl0** / Filter packets" as ACL0
+
+    WAN0 --> RX0
+    RX0 --> PARSE0
+    PARSE0 --> ACL0
+}
+
+node "W1 / region 1 / lane_0" as W1 {
+    queue "**wan1** / RX queue 0\nTAP neb_rx1" as WAN1
+    component "**rx1** / Receive" as RX1
+    component "**parse1** / Parse IPv4 headers" as PARSE1
+    component "**acl1** / Filter packets" as ACL1
+
+    WAN1 --> RX1
+    RX1 --> PARSE1
+    PARSE1 --> ACL1
+}
+
+queue "DATA B0" as B0
+queue "DATA B1" as B1
+
+node "W2 / region 2 / lane_0" as W2 {
+    component "**nat** / Apply NAT44" as NAT
+    component "**qos** / Rate-limit each flow" as QOS
+    component "**tx** / Transmit" as TX
+    queue "**lan0** / TX queue 0\nTAP neb_tx" as LAN
+
+    NAT --> QOS
+    QOS --> TX
+    TX --> LAN
+}
+
+ACL0 --> B0
+ACL1 --> B1
+B0 -right-> NAT
+B1 -left-> NAT
 @enduml
 ```
 
-The components inside each worker are **stages**. Logical **regions** group them;
-Gluon lowers each region/lane slice into an explicit packet worker and places
-the required control services on separate cores. Configuration snapshots (new
-ACL rules, new NAT pool, new QoS profile) are assigned monotonically increasing
-**epochs**.
+W2 can forward packets from either DATA queue while the other is idle.
+When you [update the ACL, NAT44, or QoS policy](#7-apply-a-live-snapshot),
+the control plane assigns a higher **epoch**. The
+[End-to-End Overview](diagrams/platform_architecture.md#1-end-to-end-overview)
+shows how W2 drains old packets from both inputs before switching epochs.
 
 ## Day 0-4: Deployment Lifecycle
 
@@ -235,7 +248,8 @@ because Quark intersects machine NUMA facts with the current process's allowed
 memory-node mask before accepting host-backed storage.
 
 Lifecycle-memory page advice follows effective host/process THP policy,
-including per-size settings; ordinary-page backing remains valid.
+including per-size settings. Ordinary-page backing remains valid.
+With an effective `always` policy, Linux may promote eligible worker and staging mappings during forwarding.
 
 ## 1. Build
 
@@ -392,6 +406,11 @@ the join region. The portable fan-in inventory has five process cores: three
 packet workers, one transition coordinator, and one lifecycle executor. See
 [`GLUON.md`](GLUON.md) for the partitioning and runtime-core placement
 algorithms and how `--bindings` resolves to plan ports.
+
+For the [six-lane PCI gateway](GLUON.md#74-final-port-and-executable-topology),
+use the d430 inventory and shared RSS binding in the
+[Photon walkthrough](PHOTON.md). Select `--regions 1` in both Gluon and
+pack. Use a fresh configuration store for a different plan.
 
 ## 4. Package and Verify the Runtime Bundle
 

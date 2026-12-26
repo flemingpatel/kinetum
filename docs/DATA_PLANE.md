@@ -123,7 +123,7 @@ asynchronous work, including across live transitions.
 | **Transition preparation owner** | Transient coordinator-thread schedule for one candidate's module PREPARE/RETIRE work. It preallocates every control and epoch arena before the first callback, permits at most one callback per image and executor, treats result eventfd counts as wake-only, and reports ABORTED only after zero prepared module ownership remains. |
 | **Transition completion owner** | Preallocated coordinator-thread owner of one exact post-commit identity, reader grace, behavior deadlines, module claims/results, snapshot retirement, and runtime-status projection. It owns no second global phase or participant graph. Before the first retirement claim, a reader-grace deadline freezes RETIRING with E retained; after ownership withdrawal, callback failure, identity mismatch, result loss, or deadline expiry is fail-stop. |
 | **Boundary epoch channel** | Compiled cross-worker transport: plan-sized pointer-only DATA with successful endpoint sequences, capacity-2 typed CUT/ACK lanes, bounded pending control, and coherent endpoint publication. Worker-local slabs place hot state/publication with its owner and control rings with their pollers. |
-| **Worker boundary sender** | Sole worker-owned policy composer for its exact outbound set. The kernel invokes sealing only after every inbound cut drains, source admission moves to the target, and old credit reaches zero. The sender owns exact ACK gating and future-hold ordering. Its sender-NUMA policy and transition-timing lines are private; a disjoint two-cache-line snapshot publishes Bootstrap baseline and each real DRAINING/CUT-owned/ACK-observed edge coherently. |
+| **Worker boundary sender** | Sole worker-owned policy composer for its exact outbound set. The kernel closes each output after its upstream cuts drain, source admission switches and held old credit reaches zero. The sender owns exact ACK gating and future-hold ordering. Its sender-NUMA policy and transition-timing lines are private; a disjoint two-cache-line snapshot publishes Bootstrap baseline and each real DRAINING/CUT-owned/ACK-observed edge coherently. |
 | **Worker boundary receiver** | Sole worker-owned CUT/fan-in/ACK policy for its exact inbound set. It latches one exact CUT per edge, classifies only successful dequeue sequence, requires all inbound cuts plus zero old local credit, and submits ACK only after complete local activation. Its receiver-NUMA policy and transition-timing lines are private; a disjoint two-cache-line snapshot publishes Bootstrap baseline and each CUT-observed/drained/activation/ACK-owned edge coherently. |
 | **Worker epoch activation** | Immutable owner-worker projection of exact module stores and source role pairs. One complete nonmutating preflight precedes module ACTIVATE, O(1) role rotation, and whole future-to-active ledger promotion; a separate one-shot publication records Bootstrap baseline or completed live activation without owning global progress. |
 | **Quiescence domain** | Backend-neutral immutable binding of one caller-owned cache-line reader record per frozen worker. One adjacent grace generation is active at a time; readers publish it exactly once after their final old read. It owns no epoch, timeout, phase, or reclamation policy. |
@@ -165,7 +165,7 @@ asynchronous work, including across live transitions.
 | `PACKET_RECORD_SIZE`     | `128` | `provider_component_abi.h` / `packet.hpp` | Exact provider-neutral record bytes, including the storage descriptor.          |
 | `PACKET_MAX_BURST_SIZE`  | `64`  | `runtime_sizing.hpp`                  | Shared RX, TX, release, active-origin, and worker scratch burst ceiling.         |
 | `INTER_REGION_DATA_RING_CAPACITY` | `1024` | `runtime_sizing.hpp` / `boundary_epoch_channel.hpp` | Default boundary DATA and ordinary active-only staging capacity. It bounds retained work; per-turn service limits independently bound polling cadence. Source-domain pairs use their exact plan field. |
-| `BOUNDARY_FUTURE_OUTPUT_HOLD_CAPACITY` | `1024` | `runtime_sizing.hpp` | Sender-owned future-epoch output hold per executable boundary; independent from the DATA ring and worker input staging. |
+| `BOUNDARY_FUTURE_OUTPUT_HOLD_CAPACITY` | `1024` | `runtime_sizing.hpp` | Planner sizing for a boundary's future-output hold when no capacity pair is supplied. |
 | `BOUNDARY_CUT_RING_CAPACITY` | `2` | `runtime_sizing.hpp` / `boundary_epoch_storage.hpp` | Compile-time typed CUT transport placed with the receiver poller. One global transition permits one outstanding record; two is the minimum lawful SPSC capacity. |
 | `BOUNDARY_ACK_RING_CAPACITY` | `2` | `runtime_sizing.hpp` / `boundary_epoch_storage.hpp` | Compile-time typed ACK transport placed with the sender poller under the same one-outstanding-record law. |
 
@@ -484,8 +484,9 @@ The runtime constructs the complete generation before exposing packet work:
 3. Materialize the admitted provider graph with ingress disabled.
 4. Allocate each worker's NUMA-local endpoint slab, then DATA/CUT/ACK channels,
    sender future-output holds, and sender/receiver policy state.
-5. Prove complete slab coverage before constructing worker input queues,
-   activation projections, stage/stream tables, kernels, and lifecycle state.
+5. Prove complete slab coverage. Bind requested receive queries to the
+   admitted driver ports and context ordinals before constructing worker
+   input queues, activation projections, stage/stream tables and kernels.
 6. Launch planned lifecycle services over the complete provider generation.
 7. Revalidate ownership, callback targets, memory totals, and dependencies,
    then publish `CONTROL_READY` while packet sources remain gated.
@@ -830,20 +831,21 @@ body gate. Each iteration then:
    callbacks receive the same value in their active context. During an existing
    module sweep, at most one context may run its due owner-health callback and only an actual
    callback return permits the one additional budget/publication sample;
-4. on a transition turn, services receiver then sender control; then services
-   the selected synchronous or tracked-async scheduler when present;
+4. on a transition turn, consumes incoming CUTs, retries pending ACKs and
+   consumes returning ACKs. It then services the selected synchronous or
+   tracked-async scheduler when present;
 5. fairly admits RX and inbound DATA, services bounded active-role key prefixes
    as described in Section 10, and flushes compiled storage-transition, grouped TX,
    grouped storage-release, and provider-local pending work. Transition turns
-   then advance cuts, activation, ACKs, and held output. RX stamps the source
-   epoch and uses future staging while source and active differ; future work
-   remains inert until the existing activation and role swap;
-6. services telemetry cadence when not stopping, then publishes the exact
-   ledger and boundary-transport observations once; and
-7. on STOP, keeps source admission closed on every later turn, drains local and
-   inbound work, waits for every inbound
-   producer closure, closes every outbound producer once, and performs final TX
-   flush before returning.
+   then resolve CUT drain, publish pending and newly eligible CUTs in one
+   batch, and service activation, ACKs and held output. Future RX work stays
+   inert until the role swap;
+6. services telemetry cadence while running and publishes the ledger.
+   Each direction publishes transport changes after work. Bootstrap,
+   transition and shutdown also force publication;
+7. on STOP, keeps source admission closed, closes each output group as its
+   dependencies drain, then waits for all inputs and local work to retire
+   before the final TX flush.
 
 The loop contains no DPDK/UDP packet-representation branch and no global
 provider selection. The canonical plan, compiled topology, and sealed catalog
@@ -857,22 +859,31 @@ bridge.
 
 Each compiled RX stream names its owner worker, stage instance, port, and
 allocation domain. Cold construction binds and validates its receive operation
-before the stream joins fair input admission:
+before driver activation. Each queue satisfies the following bounds.
 
 ```text
 operations.state != null
 operations.receive_burst != null
 operations.logical_port == ports[stream.port_index].logical_port_id
-0 < operations.maximum_burst <= PACKET_MAX_BURST_SIZE
+0 < operations.request_multiple <= operations.maximum_burst <= PACKET_MAX_BURST_SIZE
+operations.maximum_burst % operations.request_multiple == 0
 ```
 
-The worker requests at most its current service allowance and free
-staging capacity. The allowance is bounded by the operation's maximum burst
-and the shared 64-record scratch ceiling. RX returns
-`transferred_count` and `rejected_count`; their widened sum must not exceed the
-request. The worker takes ownership of the transferred packets. Rejected native
-inputs are already retired by the provider. Both counts zero means no input
-was consumed; violating the input bound fails stop.
+RX inputs sharing a worker and allocation domain use the same request
+multiple. Each input must fit one such request in its active role and
+any future role after protecting downstream slots. Rank determines the
+protected count and gives no scheduling priority.
+
+On each visit the worker reserves the largest legal request that fits
+both the remaining allowance and the usable slots in the source role.
+If none fits, the worker retains the allowance without polling. Other
+eligible inputs keep their turns, including inbound DATA.
+
+The sum of `transferred_count` and `rejected_count` consumes service
+allowance. Both zero means no input was consumed. A sum above the request
+fails stop. A short result yields the remaining allowance. Only transferred
+packets acquire worker credit. The provider has already retired rejected
+inputs, and the worker releases every unused slot.
 
 On the full-record path the provider has already constructed each returned
 `packet_record`. DPDK recovers the record from the mbuf private area. UDP
@@ -929,9 +940,12 @@ Each active storage-domain role has pointer queues keyed by exact stage instance
 and continuation phase. One ready-key FIFO schedules only nonempty queues.
 At the start of role service, the worker captures its ready-key count and
 services each key in that original prefix at most once, within a total budget
-of 64 record dispatches. Retries consume that same budget. New keys wait for a
-later turn; appends to an already waiting key retain FIFO order and may join
-its one service. Partial batches run immediately, without waiting or sorting.
+of 64 record dispatches including retries. The first key runs immediately
+with up to 64 records. Each later key runs if its current queue fits the
+remaining budget. Otherwise it stays first for the next turn and service
+continues with the next storage domain. No smaller key passes it.
+New keys wait for a later turn. Appends to a waiting key retain FIFO order
+and count toward its depth when the worker reaches it.
 
 The role's single capacity authority covers queued records plus outstanding
 reservations. Dequeue transfers capacity into outstanding ownership before a
@@ -1124,12 +1138,22 @@ capacities, and receiver-NUMA DATA placement.
 `compile_provider_topology()` composes the existing
 `compile_transition_topology()` authority, which continues to own the exact
 two-directional boundary set, compact worker ownership, explicit source/sink
-participants, fan-in indices, participant DAG, runtime-service cardinality and
+participants, fan-in indices, output CUT dependencies, runtime-service cardinality and
 NUMA coverage, bounded transition policy, and transition-only worker fields.
 The provider compiler correlates those results with reachable storage domains,
 explicit transition rows, exact handoff credits, and packet-buffer floors and
 emits their compact indices directly. Runtime materialization consumes those
 indices rather than recompiling boundary semantics elsewhere.
+
+A worker can hold a staging slot while waiting for a slot in another
+storage domain or a shared FIFO. The compiler accounts for every possible
+head of that FIFO. Within each mutually dependent set of resources, it ranks
+continuations by the remaining acquisitions. For each worker and storage
+domain with staging capacity C per role and highest rank H, admission
+requires C > H. With H positive, rank r protects
+`r * min(64, floor((C - 1) / H))` slots for progress downstream. Rank zero
+protects none. These limits are bound before polling and rotate with the
+staging roles. They do not reduce the storage budget.
 
 A missing or extra boundary descriptor fails structural compilation.
 Transactional materialization first allocates one stable endpoint slab for
@@ -1180,8 +1204,12 @@ that sender owner. Existing dispatch scratch supplies the prefix without an
 additional output queue or fill threshold. In fixed `OPEN(E)`, only E can
 attempt DATA. During a committed E-to-N sender generation, E remains
 eligible only while DRAINING, N transfers to the exact future hold before ACK,
-and the worker invokes sealing only after every inbound cut is drained, source
-admission is N, and all old credit reaches zero.
+and each output can seal when source admission is N, held old credit is
+zero and the inbound cuts that can still feed that output have drained.
+The compiler follows local continuations from each inbound edge and groups
+outputs with identical dependencies. No output waits for an ACK or a worker
+activation to publish its CUT. A later old arrival on an unrelated input
+can still run, but sending it through a sealed output would terminate.
 After that exact cut, E becomes terminate-class. The counted result identifies
 the accepted prefix; the caller retains every suffix record, reservation and
 credit under its existing retry continuation. Holding releases local staging
@@ -1194,10 +1222,12 @@ Sequence exhaustion is reported before accepting the affected ownership. The
 owning worker captures the fixed first fault and terminates, retaining any
 already accepted prefix and every backing dependency; neither endpoint wraps.
 
-An exact ACK must equal both the target epoch and captured cut sequence;
-monotonic or greater-than progress is never accepted. Exact duplicates are
-idempotent and counted, while every different, stale, skipped, or early ACK is
-terminate-class. Once the gate opens, older held output remains FIFO authority:
+The sender accepts an ACK only for the exact target epoch and captured CUT
+sequence. A stale or greater value in either field terminates the process,
+as does an ACK before that output publishes its CUT. Exact duplicates are
+idempotent and counted. An output can receive its ACK while other outputs
+drain. Its held prefix remains in place until the sender activates. Once
+both conditions hold, older held output remains FIFO authority:
 the sender borrows its front, publishes DATA and advances the channel sequence,
 removes that exact pointer, and only then retires its worker credit. While that
 finite held prefix is nonempty, newly produced target output is refused with
@@ -1209,17 +1239,24 @@ Held service spends one exact attempt budget: each selected endpoint drains
 until DATA is full, its hold is empty, or the budget expires, and the cursor
 already names the following endpoint for the next turn.
 
-Within one bounded receive call, the kernel validates each record's active
-epoch, endpoint and storage domain, reserves destination staging, and establishes
-receiver credit and local ownership. The shared SPSC core consumes only that
-accepted prefix and publishes its cursor once; the channel then advances the
-completed packet sequence. A capacity refusal retains the FIFO head and its
-suffix. No completion claim escapes the call, and reentrant receive, receiver
-publication or teardown terminates. The DATA ring owns records between endpoint
-transfers. During shutdown, a worker stops source
-admission, drains all local and inbound work, waits until every inbound sender
-is closed and every DATA/control/completion owner is empty, then closes each
-outbound producer exactly once. Channel destruction with retained ownership
+Within one bounded receive call, the kernel validates each record's storage
+owner, generation, active epoch and route. It reserves destination staging
+once per consecutive run in the same storage domain, up to the available
+unprotected capacity. It acquires credit for the run and commits the records
+to their execution key before the shared SPSC core retires them. For a
+nonempty accepted prefix the core publishes its cursor once, then the channel
+advances the completed packet sequence by that count. A refused head and its
+suffix stay in the FIFO. No completion claim escapes the call. Reentrant
+receive, receiver publication or teardown terminates. The DATA ring owns
+records between endpoint transfers. An arrival word marks inputs that
+may have DATA. The receiver visits them in bounded service order. A CUT
+can arrive before the bit is set, so the ring and completed sequence
+alone prove drain through a CUT.
+
+On shutdown, source polling stops. Each output closes once its local work
+and contributing inputs are exhausted. Workers continue to service other
+inputs until every inbound producer has closed and DATA, control and
+completion ownership are empty. Channel destruction with retained ownership
 fails stop.
 
 During a committed transition, independently scheduled workers may observe the
@@ -1358,7 +1395,7 @@ Packet-bound begin may consume the provisional retained handle in the same
 INGEST callback; the existing whole-batch validation remains the sole commit
 gate and publishes either that exact token ownership or nothing.
 
-The public module ABI is the exact `0.2.0` contract. INGEST and
+The public module ABI is the exact `0.3.0` contract. INGEST and
 on_control receive the same runtime-written `kinetum_active_ctx` as run. The
 module sees opaque handles only; no service exposes `packet_record`, provider
 storage, route tables, or a mutable epoch selector. Retaining an input preserves
@@ -1483,7 +1520,7 @@ global foreign-callback mutex.
 |---|---|---|
 | `kinetum_lifecycle_ctx` | Borrowed shell for one cold operation; points to the tracked lifecycle service table and opaque platform operation state. | Unreachable |
 | `lifecycle_context_owner` | Platform owner of exact identity, tracked allocations, epoch arenas, telemetry registrations, deadline, and cancellation state. The kernel services its worker-local telemetry controls; cold allocation records and operation state remain private to lifecycle calls. | Unreachable |
-| `kinetum_ctx` | One cache-line live object containing context-local mutable state plus NUMA, CPU, and worker identity. | Direct owner-worker pointer |
+| `kinetum_ctx` | One cache-line live object containing context-local mutable state, NUMA, CPU and worker identity, and the optional receive view. | Direct owner-worker pointer |
 | `kinetum_prepared_config` | Exact transferred ownership record: module `owner_handle` plus immutable borrowed `packet_config` view. | Only `packet_config` is read |
 | `kinetum_batch_t::epoch_config` | Immutable view selected from the exact epoch-tagged runtime slot. | Direct batch field |
 
@@ -1538,16 +1575,19 @@ pointer scan or parallel ownership map exists. Mapping and unmapping remain outs
 mutex while the corresponding slot and byte claims stay reserved. The module
 ABI carries no capacity field or internal token identity.
 
-The lifecycle-memory provider requests `MADV_HUGEPAGE` on its anonymous mappings
-after exact NUMA binding and before prefaulting. This covers
-`lifecycle_context_owner` and its telemetry, module INIT allocations,
-histograms and complete PREPARE arenas. Caller alignment and usable capacity
-stay unchanged; advice follows effective Linux THP policy and refusal leaves
-initialization and resident-placement checks intact. Worker layouts, separately placed
-`module_context_instance` and `module_epoch_store` controls, and the host packet
-pool retain their existing page policy. Provider packet storage retains its
-own backing contract. Prefaulting establishes initial residency without pinning;
-later faults and background promotion remain possible.
+The lifecycle-memory provider requests `MADV_HUGEPAGE` after exact NUMA
+binding and before first touch. This covers `lifecycle_context_owner` and
+its telemetry, module INIT allocations, histograms and complete PREPARE
+arenas. The mapper zeroes and prefaults the usable bytes even if Linux
+refuses the request. If Linux accepts it, the mapper must withdraw it with
+`MADV_NOHUGEPAGE` on the same range before verifying resident placement.
+Failed withdrawal releases the unpublished mapping and its budget claim.
+
+Caller alignment and usable capacity stay unchanged. Linux chooses the page
+size. Prefaulting establishes initial residency without pinning pages.
+Worker layouts, separately placed `module_context_instance` and
+`module_epoch_store` controls, and the host packet pool retain their existing
+page policy. Provider packet storage retains its own backing contract.
 
 #### Exact two-slot artifact ownership
 
@@ -2017,15 +2057,17 @@ transaction, the generation's one owner-thread-idempotent reverse teardown is:
 
 1. release-publish worker source-poll closure and request every packet worker
    to exit;
-2. let each worker cease RX polling, drain local work and every inbound DATA
-   boundary, wait for inbound producer closure, close its outbound producers,
-   and perform final TX flush;
+2. stop RX and propagate closure per output group. Once local work has
+   retired, an output group can close as soon as its contributing inputs
+   have closed and drained. Finish draining all inputs before final TX
+   and telemetry publication;
 3. join the exact launched worker set;
 4. invoke mandatory whole-driver deactivation in reverse materialized order;
 5. retire the published module generation artifacts and exact snapshot claim;
 6. stop and join lifecycle services;
 7. destroy kernels, boundary views and rings, and worker state;
-8. finalize module contexts and unload module images;
+8. finalize module contexts, unload module images and retire the borrowed
+   receive views before destroying their drivers;
 9. destroy cold provider instances and facilities in reverse dependency order;
    and
 10. release the admitted provider catalog and component handles last.

@@ -114,11 +114,10 @@ contains resolved instances, workers, routes, storage relationships, host
 requirements, and resource budgets. Gluon self-checks through it; DP retains
 the bundle verifier's compiled result and passes that same object to Quark.
 
-**Boundary** - A handoff between two runtime workers, including lane-local
-workers in the same region. DATA transfers packet-record ownership; separate
-CUT and ACK lanes order configuration changes. The
-[Ordered-CUT Boundary Protocol](#ordered-cut-boundary-protocol)
-below explains their sequence and placement.
+**Boundary** - A handoff between two runtime workers, including workers in
+the same region. DATA transfers ownership of packet records. The
+[Ordered-CUT Boundary Protocol](#ordered-cut-boundary-protocol) uses separate
+CUT and ACK rings to order configuration changes.
 
 **Worker epoch activation** - One immutable owner-worker projection of exact
 module stores and source-domain queue pairs. It validates the old state, then
@@ -230,103 +229,40 @@ shows those owners and readiness gates together.
 
 ## Ordered-CUT Boundary Protocol
 
-The Ordered-CUT Boundary Protocol coordinates configuration-epoch transitions
-across packet-processing workers.
+During a live update from epoch *E* to *N*, workers can switch at different
+times. A packet keeps its epoch across every handoff. A sender seals each
+output with `CUT(N, q)`, where *q* is the number of successful DATA enqueues
+on that boundary since startup. The CUT can arrive ahead of those packets,
+so the receiver must drain DATA through *q*.
 
-### Current ordered transition transport
-
-Each cross-worker placement materializes three bounded lock-free lanes:
-
-```{uml}
-@startuml
-skinparam linetype ortho
-node "Sender worker A\nSender NUMA node" as S {
-    component "DATA send\nTransfer packet records" as SD
-    component "CUT send\nSeal old output at q" as SC
-    queue "ACK ring\nCapacity 2; polled by A" as ACK
-    card "N output hold\nOpen after ACK(N, q)\nHeld prefix before newer output" as HOLD
-    SD -[hidden]down- SC
-    SC -[hidden]down- ACK
-    ACK -[hidden]down- HOLD
-}
-node "Receiver worker B\nReceiver NUMA node" as R {
-    queue "DATA ring\nPlan-sized capacity; polled by B\nPointers only; endpoint sequence counters" as DATA
-    queue "CUT ring\nCapacity 2; polled by B\nTarget N + final old DATA sequence q" as CUT
-    component "ACK send\nDrain through q + retire local E work\nActivate N, echo (N, q)" as RA
-    card "Fan-in rule\nEvery inbound CUT must be drained\nCUT arrival alone proves no DATA drain" as FANIN
-    DATA -[hidden]down- CUT
-    CUT -[hidden]down- RA
-    RA -[hidden]down- FANIN
-}
-SD -right-> DATA
-SC -right-> CUT
-ACK <-right- RA
-@enduml
-```
-
-Each ring lives on the NUMA node of its polling endpoint: DATA and CUT at the
-receiver, ACK at the sender. Successful DATA transfers advance endpoint
-sequences; receiver credit must exist before dequeue completion. Endpoints
-publish coherent state once per turn.
-
-Transition-enabled sources have equal-capacity active/future input queues;
-each boundary also has a sender-local future-output hold. These are allocated
-before launch. In IDLE, only active queues and DATA carry work. A committed
-TRANSITION command opens the future roles and drives the handoff below.
-Transition-disabled sources remain active-only.
-
-Bootstrap prepares and activates epoch *E* for every exact module context,
-waits for all workers to report `RUNNING` behind the closed body gate, activates
-the complete provider-I/O set, publishes `PACKET_READY`, and only then releases
-all workers into packet execution. RX stamps that same immutable epoch.
-Shutdown closes worker source polling, drains local and boundary ownership,
-propagates terminal sender closure through the worker DAG, joins workers,
-deactivates provider I/O, and only then retires the published generation
-artifacts and provider dependencies.
-
-### Live transition behavior
-
-During a live transition, boundary-connected workers can reach the activation
-point at different times. A packet processed
-under epoch *E+1* in worker A must not arrive at worker B before B has applied
-*E+1*; old epoch *E* work must also not execute after B activates *E+1*. The
-protocol composes three bounded channels over the same exact boundary
-ownership:
+A worker can both send and receive. Once it assigns *N* to new source
+packets and holds no *E* work, it can seal each output as soon as the inputs
+that feed it have drained. To activate *N*, the worker must have drained
+**all** incoming CUTs, retired all local *E* work and published **all**
+outgoing CUTs. Even an idle boundary carries a CUT and an ACK.
 
 ```{uml}
 @startuml
+    hide footbox
     participant "Sender worker A" as A
     participant "Receiver worker B" as B
-    A->B: DATA(E), through successful enqueue sequence q
-    A->B: CUT(E to N, q)
-    note over A: Seal old output and hold future DATA(N)
-    note over B: Drain DATA through q and all local E work\nAlign every inbound CUT and seal outbound old output
-    B->B: Activate N and publish local activation
+
+    A->B: DATA(E) through sequence q
+    A->A: Seal this output at q
+    A->B: CUT(N, q)
+    note over B: This input has drained through q.\nAll other inputs have drained, no E work\nremains and all outgoing CUTs are published.
+    B->B: Activate N
     B-->A: ACK(N, q)
-    A->B: Release held DATA(N) in FIFO order
+    note over A: Another output is still draining.\nKeep DATA(N) on hold.
+    A->A: Finish draining, publish the last CUT\nand activate N
+    A->B: DATA(N), held packets first
 @enduml
 ```
 
-- **DATA** preserves pointer ownership and successful enqueue/dequeue sequence.
-- **CUT** carries a typed record positioned after the final successful old-epoch
-  DATA enqueue.
-- **ACK** echoes the exact activated epoch and consumed cut sequence.
-
-CUT may arrive before old DATA drains. The receiver waits for every inbound
-cut and all local old work before switching module views, queue roles, and
-ledger in one bounded turn. It then ACKs, allowing the sender's held prefix to
-resume in order.
-
-Commit starts reader grace before publishing the immutable worker command.
-The global certificate proves handoff completion; reader grace protects old
-objects until reclamation. Activate retains its caller through COMPLETE or a
-typed grace timeout that freezes updates with old objects retained. A
-COMMITTING timeout or uncertainty after ownership withdrawal is fail-stop.
-
-[`diagrams/ordered_cut_boundary_protocol.md`](diagrams/ordered_cut_boundary_protocol.md)
-traces the live protocol and uses an epoch-only marker as a negative proof. A
-marker without a DATA sequence cut cannot establish old-data drain and does not
-satisfy the runtime contract.
+A needs both local activation at *N* and B's exact `ACK(N, q)` before
+it can send new-epoch packets to B. Either can happen first. The
+[protocol guide](diagrams/ordered_cut_boundary_protocol.md) traces the three
+rings, fan-in, and safe retirement of the old configuration.
 
 ## Where to Go Next
 

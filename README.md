@@ -15,12 +15,13 @@ reducing the infrastructure each application must implement.
 > **Epoch-transition status:** In four `fan-in-edge-gateway` profiles on an
 > x86-64 CloudLab d430, every worker activated the new configuration while
 > traffic continued. All boundaries completed the update with zero protocol
-> faults, and every test frame returned. Before and after each update, the two
-> inputs together carried about 800,000 packets/s with 1,514-byte frames
-> before FCS (98.4% of the 10 Gb/s output including Ethernet overhead). In a separate
-> two-lane `parser-qos` test, captured markers from each lane carried DSCP 10
-> before the update and 20 afterward. Per-packet latency measurements use
-> local TAP captures.
+> faults, and every test frame returned. With `rx-rss-6` and shared storage,
+> each of the 60 cross-worker channels carried replies before and after its CUT.
+> Before and after each update, the two inputs together carried about 800,000
+> packets/s with 1,514-byte frames before FCS (98.4% of the 10 Gb/s output
+> including Ethernet overhead). In a separate two-lane `parser-qos` test,
+> captured markers from each lane carried DSCP 10 before the update and 20
+> afterward. Per-packet latency measurements use local TAP captures.
 > [Ordered-CUT Boundary Protocol](docs/diagrams/ordered_cut_boundary_protocol.md) |
 > [Test method](docs/VALIDATION_GUIDE.md#10-epoch)
 
@@ -42,7 +43,7 @@ Kinetum builds with GCC and Clang on Ubuntu 24.04.
 <p>
   <a href="docs/_static/fan-in-edge-gateway-forwarding.png"><img
     src="docs/_static/fan-in-edge-gateway-forwarding.png" width="400"
-    alt="The six-worker fan-in-edge-gateway example used two RSS queues per ingress port and one shared packet pool. It returned 6.19 million packets/s at an offered rate of 13.95 million packets/s."></a>
+    alt="The six-worker fan-in-edge-gateway example used six RSS queues per ingress port and one shared packet pool. It returned 10.58 million packets/s at an offered rate of 13.98 million packets/s."></a>
   <a href="docs/_static/passthrough-forwarding.png"><img
     src="docs/_static/passthrough-forwarding.png" width="400"
     alt="The single-worker passthrough example forwarded packets from one RX queue to one TX queue using a shared packet pool. It returned 14.84 million packets/s at an offered rate of 14.86 million packets/s."></a>
@@ -116,7 +117,7 @@ Kinetum builds with GCC and Clang on Ubuntu 24.04.
 - `scripts/`     operator-invoked hugepage and TRex shell helpers
 
 **Examples and tests**
-- `examples/fan_in_edge_gateway/`    multi-ingress DAG, 3 regions
+- `examples/fan_in_edge_gateway/`    multi-ingress DAG with one or three regions
 - `examples/passthrough/`            minimal RX-to-TX pipeline
 - `tests/`                            unit and integration tests
 - `tooling/tests/`                    Python tests for environment and release tooling

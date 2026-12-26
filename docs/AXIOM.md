@@ -382,9 +382,9 @@ Grouped logically (the actual execution order is in `verify_contract` at
 - No orphan stages (every stage has at least one inbound or outbound edge,
   excluding the obvious RX/TX terminals).
 - Every stage is reachable from some RX, and every stage can reach some TX.
-- If `allow_dag = false`: the pipeline must be a single linear chain with
-  exactly one ingress and one egress. `--allow-dag` relaxes this; cycles
-  and connectivity rules are not relaxed.
+- Fan-in and fan-out require `allow_dag: true` in the pipeline. The CLI
+  also requires `--allow-dag` to lift its linear, single-ingress and
+  single-egress restrictions.
 
 #### Edge semantics
 
@@ -437,8 +437,9 @@ Grouped logically (the actual execution order is in `verify_contract` at
 
 ### 11. Gateway Stage Roles
 
-The canonical `examples/fan_in_edge_gateway/fan_in_edge_gateway.axiom.pbtxt`
-uses three logical regions:
+The pipeline in `examples/fan_in_edge_gateway/fan_in_edge_gateway.axiom.pbtxt`
+defines nine stages. The table shows how Gluon places them in the
+three-region TAP deployment.
 
 | Stages | Kind | Placement and purpose |
 | --- | --- | --- |
@@ -455,59 +456,57 @@ The two ACL stages share one configuration identity but own separate state.
 
 ### 12. DAG Pipelines
 
-`allow_dag = true` permits non-linear topologies - multi-ingress fan-in,
-multi-egress fan-out, conditional branches. Cycles and connectivity rules
-are still enforced.
+For fan-in, fan-out, or conditional branches, set `allow_dag: true` in the
+pipeline and run `kinetum_axiom --allow-dag`. Axiom rejects cycles and
+requires every stage to lie on a path from RX to TX.
 
-`examples/fan_in_edge_gateway/fan_in_edge_gateway.axiom.pbtxt` is the canonical
-fan-in edge gateway example:
+In the gateway, both ACL stages feed the same `nat` stage. The pipeline
+defines the edges between stages. The TAP plan assigns the regions.
 
 ```{uml}
 @startuml
 skinparam linetype ortho
-left to right direction
+skinparam ranksep 24
 
-rectangle "wan0\nLogical ingress" as WAN0
-rectangle "wan1\nLogical ingress" as WAN1
+rectangle "**wan0** / Logical ingress" as WAN0
+rectangle "**wan1** / Logical ingress" as WAN1
+
 package "Region 0" {
-    component "rx0\nRX\n----\nRegion 0" as RX0
-    component "parse0\nPARSE_IPV4" as PARSE0
-    component "acl0\nkinetum.acl" as ACL0
-    RX0 -left-> PARSE0
-    PARSE0 -left-> ACL0
+    component "**rx0** / RX" as RX0
+    component "**parse0** / PARSE_IPV4" as PARSE0
+    component "**acl0** / kinetum.acl" as ACL0
+    RX0 --> PARSE0
+    PARSE0 --> ACL0
 }
 package "Region 1" {
-    component "rx1\nRX\n----\nRegion 1" as RX1
-    component "parse1\nPARSE_IPV4" as PARSE1
-    component "acl1\nkinetum.acl" as ACL1
-    RX1 -left-> PARSE1
-    PARSE1 -left-> ACL1
+    component "**rx1** / RX" as RX1
+    component "**parse1** / PARSE_IPV4" as PARSE1
+    component "**acl1** / kinetum.acl" as ACL1
+    RX1 --> PARSE1
+    PARSE1 --> ACL1
 }
 package "Region 2" {
-    component "nat\nkinetum.nat44\n----\nSelected session owner" as NAT
-    component "qos\nkinetum.qos" as QOS
-    component "tx\nTX" as TX
-    NAT -left-> QOS
-    QOS -left-> TX
+    component "**nat** / kinetum.nat44\nSelected session owner" as NAT
+    component "**qos** / kinetum.qos" as QOS
+    component "**tx** / TX" as TX
+    NAT --> QOS
+    QOS --> TX
 }
-rectangle "lan0\nLogical egress" as LAN
 
+rectangle "**lan0** / Logical egress" as LAN
 WAN0 --> RX0
 WAN1 --> RX1
-ACL0 --> NAT
-ACL1 --> NAT
-TX -left-> LAN
+ACL0 -right-> NAT
+ACL1 -left-> NAT
+TX --> LAN
 @enduml
 ```
 
-The `allow_dag: true` pipeline joins the two ingress chains at NAT. The default
-profile has three workers and two boundaries. RSS2 replicates each region and
-connects all four ACL contexts to both NAT contexts: six workers and eight
-boundaries. Each packet selects one NAT owner. Live updates drain every inbound
-CUT and all local old work before activation and ACK; fixed bootstrap uses DATA
-only.
-
-To compile a DAG pipeline, pass `--allow-dag` to `kinetum_axiom`.
+The TAP and default PCI plans use three workers and two boundaries.
+With [six RSS lanes](diagrams/platform_architecture.md#six-rss-lanes-through-the-fan-in-gateway),
+the same graph runs on six workers in one region. Each packet selects one
+NAT context and crosses a boundary only if another worker owns it. A live
+update still covers every planned boundary.
 
 ## Part 4: CLI and Embedding
 
@@ -565,11 +564,10 @@ kinds, active/passive rules, or semantic dependencies also call
 | `require_linear_pipeline` | Reject DAG shape when true. |
 | `require_single_ingress_egress` | Reject multi-ingress or multi-egress shape when true. |
 
-Default-constructed `contract_options` leaves both gates false. The CLI tightens
-both requirements to true by default; passing `--allow-dag` sets both to false.
-Library callers can set the two options independently. For DAG authoring, the pipeline
-should also set `allow_dag: true`; the CLI supplies the relaxed contract options
-with `--allow-dag`.
+Default-constructed `contract_options` leaves both gates false. The CLI sets
+both to true unless passed `--allow-dag`. Library callers can set the two
+options independently. Fan-in and fan-out still require `allow_dag: true`
+in the pipeline.
 
 Both file loaders preserve authored values. They never inject an identity,
 execution mode, edge mode, stage configuration, or graph relation.

@@ -295,7 +295,8 @@ calls intrinsic to its admitted I/O mechanism, such as UDP socket transfers.
 | Operation record | Responsibilities | Caller |
 |---|---|---|
 | `kinetum_provider_process_facility_operations` | Worker registration; coordinator binding; lifecycle-service launch/join. | Startup/shutdown owners. |
-| `kinetum_provider_io_driver_operations` | Whole-driver activation/deactivation, queue arrays, and native port observations. | Cold coordinator/observer. |
+| `kinetum_provider_io_driver_operations` | Activate and deactivate the driver, expose queue arrays, observe ports and bind requested receive queries. | Cold coordinator and observer. |
+| `kinetum_provider_receive_query` | Predict one driver queue for a host-order IPv4 transport tuple. Return `UINT32_MAX` for an uncovered tuple. | Concurrent packet workers through the bound module view. |
 | `kinetum_packet_rx_burst_operations` | Transfer an RX prefix and count provider-side rejections. | Sole compiled RX worker. |
 | `kinetum_packet_tx_burst_operations` | Accept a TX prefix and service provider-deferred output. | Sole compiled TX worker. |
 | `kinetum_packet_storage_domain_operations` | Acquire, clone, originate, release, and observe occupancy. | Admitted owners; sharing requires proven concurrent-storage support. |
@@ -304,7 +305,16 @@ calls intrinsic to its admitted I/O mechanism, such as UDP socket transfers.
 
 Driver queue arrays preserve compiled order: the kth RX table corresponds to
 the kth RX row in the ascending stream-fact array, and likewise for TX.
-Components cannot reorder these arrays by native queue number.
+Components cannot reorder these arrays by native queue number. A TX-only
+driver must leave `bind_receive_query` null. A requested receive view
+requires a successful binding for every upstream RX port.
+
+Each RX queue accepts positive multiples of `request_multiple` through
+`maximum_burst`. The maximum must be a multiple of the same value. Both
+record and native receives can return a shorter prefix of any length.
+RX inputs sharing a worker and storage domain must declare the same
+multiple. Binding rejects a mismatch before driver activation. Inputs on
+different workers or in different storage domains may use different multiples.
 
 `kinetum_packet_record` carries the full routing and module state across DATA
 boundaries and through work requiring a provider record. It has a 48-byte storage
@@ -453,6 +463,10 @@ group Construct with ingress disabled
         M->M: validate result, claim instance, verify compiled facts
     end
     M-->DP: complete provider generation
+    opt requested receive views
+        DP->P: bind the queue operation for each required port
+        P-->DP: immutable query and borrowed state
+    end
     DP->DP: construct worker/boundary state and lifecycle services
     DP->DP: publish CONTROL_READY
 end
@@ -465,7 +479,7 @@ group Exact configuration bootstrap
     W-->DP: all workers RUNNING
     DP->M: activate_packet_io()
     M->P: activate drivers in canonical order
-    P-->M: complete set live
+    P-->M: complete set live, requested steering verified
     M-->DP: success
     DP->DP: publish PACKET_READY
     DP->W: release packet body gate
@@ -530,8 +544,8 @@ an asynchronous link-state gate.
 Shutdown follows resource dependencies:
 
 1. Close worker source polling and drain local and boundary packet ownership.
-2. Run final queue flushes and join the worker DAG, releasing each worker's
-   facility registration on its owning thread.
+2. Propagate output closure along the compiled dependencies. Flush queues
+   and join workers, releasing each facility registration on its owning thread.
 3. Deactivate live I/O drivers in reverse canonical order.
 4. Retire module/lifecycle work while its provider dependencies remain alive.
 5. Destroy provider instances in reverse dependency order: transitions,
@@ -615,6 +629,9 @@ The driver resolves canonical lowercase PCI BDFs or TAP names from its typed
 configuration. Generic ports retain logical/driver identity, direction, MTU,
 resolved MAC, and optional proven NUMA placement. RX and TX use
 `rte_eth_rx_burst` and `rte_eth_tx_burst` through the admitted tables.
+DPDK accepts RX requests of 8, 16, 24, or 32 packets. Each request makes
+one driver call, giving the driver a chance to replenish descriptors.
+Both receive paths count the raw prefix before rejecting malformed packets.
 
 Each RX queue binds its declared mempool. A TX queue may accept several DPDK
 pools from the same facility with proven NUMA compatibility. The native driver
@@ -639,16 +656,20 @@ byte, class, or queue mismatch rejects before packet readiness. NONE-steered
 ports make no RSS read call; even a single RX queue carries an explicit NONE
 steering row.
 
-The current DPDK contract supports ordinary RSS and rejects `symmetric: true`
-both during planning and at the component boundary. Its `ipv4, udp` field
-sequence selects nonfragmented IPv4-other address hashing and nonfragmented
-IPv4/UDP address-and-port hashing. The authored key must equal the PMD's
-reported extent: 52 bytes for i40e PFs. The native readback reports the
-IPv4-other class under both `IPV4` and `NONFRAG_IPV4_OTHER`; no other extra class
-is accepted. Toeplitz comes from the pinned PMD's startup configuration; ethdev
-readback does not report the selected hash algorithm. Hardware RSS symmetry
-does not establish NAT session ownership; that belongs to
-[module context selection](MODULE_SDK.md#session-ownership-across-ingress-queues).
+DPDK accepts ordinary RSS with ordered `ipv4, udp` or `ipv4, udp, tcp`
+fields. The address pair selects nonfragmented IPv4-other traffic. Enabled
+transport classes include both ports. Planning and the component reject
+`symmetric: true`. i40e PFs require a 52-byte key. Readback may report the
+IPv4-other class under both `IPV4` and `NONFRAG_IPV4_OTHER`.
+
+When the plan requests a receive-location query, the I/O driver supplies
+a read-only operation over the same key, field order and indirection table
+it programs. The pinned i40e getter alone cannot establish the hash
+algorithm. The driver reserves one register image when binding its first
+query and reuses it to check each X710 port before admitting traffic.
+Missing or contradictory evidence rejects activation. The worker
+maps the returned queue to the compiled [module context](MODULE_SDK.md#session-ownership-across-ingress-queues).
+A query predicts placement without installing a flow rule.
 
 Deactivation stops ports in reverse order. Destruction then closes configured
 cold ports before pools and EAL retire. A RETA or readback failure stops the
@@ -742,8 +763,8 @@ same ABI, admission, and ownership rules as DPDK.
 
 UDP requires contiguous CPU-readable storage, also writable for RX; the storage
 domain remains an explicit binding rather than an implicit part of the driver.
-Each RX queue pre-acquires its entire uint32 descriptor population from that
-domain. Acquire/release and I/O calls split that population into checked uint16
+The RX request multiple is one. Each queue pre-acquires its entire uint32
+descriptor population from the bound domain. Acquire/release and I/O calls split that population into checked uint16
 bursts. Positive short acquisitions advance cold reservation; zero progress
 fails construction and returns every established credit. Live replenishment
 stops on a short result. `recvmmsg` fills the queue-owned records; a truncated

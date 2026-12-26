@@ -138,8 +138,6 @@ and `examples/passthrough/hardware_inventory_tap.pbtxt`.
 instances and binds every logical endpoint to ports, queues, storage,
 execution, and transitions. It contains no process-wide backend selector.
 
-The root contains ten arrays:
-
 | Field | Purpose |
 | ----- | ------- |
 | `process_facility_instances[]` | Exact process- or device-scoped facility configurations. |
@@ -152,6 +150,8 @@ The root contains ten arrays:
 | `storage_transition_bindings[]` | Exact logical endpoint pair, source/destination domains, facilities, typed mechanism, capacity, and optional NUMA. |
 | `active_origin_bindings[]` | Exact active logical-stage/lane to packet-storage-domain ownership; passive stages have no row. |
 | `module_context_resource_bindings[]` | Exact context-lifetime and per-epoch arena capacities for every module stage/lane; platform stages have no row. |
+| `receive_affinities[]` | Optional reference RX port for each requesting module stage. |
+| `boundary_data_capacity`, `boundary_hold_capacity` | Optional pair of exact DATA and future-output capacities for all worker boundaries. |
 
 The first four arrays reuse plan messages, keeping one provider-configuration
 schema. Each canonical `google.protobuf.Any` identifies its contract by the
@@ -232,6 +232,7 @@ between Gluon and the runtime. Top-level fields:
 | 19 | `content_hash` | Canonical lowercase SHA-256 semantic identity. |
 | 20 | `runtime_service_placements[]` | Coordinator/lifecycle-service CPU, NUMA, and role-correct command-capacity ownership. |
 | 21 | `module_context_domains[]` | Complete module populations in canonical context-ordinal order. |
+| 22 | `receive_affinities[]` | Module stages and reference ingress ports for receive-location queries. |
 
 After finalizing workers, services, providers, and boundaries, Gluon emits the
 baseline `epoch_transition_plan`, assigns per-role epoch-staging capacity only
@@ -326,18 +327,21 @@ storage assigned to it; logical region IDs are not sufficient ownership.
 
 The DATA ring is placed on the receiver's NUMA node because drain-through-cut
 and downstream admission are the ordered handoff's consumer-side operations.
-`future_output_hold_capacity` instead budgets the sender-owned queue that holds
-future-epoch output until that boundary is acknowledged. It is not the same
-queue or budget as `WorkerPlacement.source_epoch_staging_capacity`: the worker
-field sizes both roles of every source-domain input pair, while the boundary
-field sizes one independently owned output hold.
+`future_output_hold_capacity` sizes one sender-owned output queue per boundary.
+The sender releases held packets only after it has activated the target epoch
+and received the exact ACK for that boundary.
+`WorkerPlacement.source_epoch_staging_capacity` separately sizes both roles of
+every source-domain input pair.
 
-The schema has no marker-enable switch, inferred join flag, generic threshold,
-or default capacity. Gluon emits and hashes these records; the shared compiler
-admits them only after proving exact two-directional set equality with the
-cross-worker executable graph, canonical endpoint/worker ownership,
-power-of-two capacities, receiver-local DATA NUMA, and an acyclic participant
-graph.
+A binding can set `boundary_data_capacity` and `boundary_hold_capacity`
+together when the plan has a worker boundary. Both must be representable
+powers of two of at least two. If both are absent, Gluon emits 1,024 for
+each. The plan always carries both capacities and includes them in its hash.
+
+The shared compiler checks the boundary set in both directions against the
+executable edges, including endpoint ownership and receiver-local DATA NUMA.
+A route may visit a worker again at a different stage. Packet routes and
+the dependencies between output CUTs must each be acyclic.
 
 #### 4.4 EpochTransitionPlan
 
@@ -679,6 +683,7 @@ Executable topology records are:
 | `stage_instances[]` | Logical stage, lane, region, replica, module-context identity and capacities, exact execution provider, and exact active-origin storage domain when active. |
 | `io_streams[]` | Logical port, lane, direction, stage, steering profile, driver queue, owner worker, RX allocation domain or TX accepted-domain set, and descriptor count. |
 | `traffic_steering_profiles[]` | Exact steering kind, symmetry request, fields, key bytes, and governed streams. |
+| `receive_affinities[]` | One `logical_stage_id` and `reference_port` per requesting stage. |
 | `module_context_domains[]` | Sorted context identities sharing one module configuration; position defines the generation-fixed ordinal. |
 | `storage_transitions[]` | Exact typed endpoint pair and source/destination storage ownership. |
 
@@ -712,13 +717,20 @@ Single-queue bindings explicitly carry driver queue `0`. Multi-queue RX
 requires a complete RSS contract and equal queue shape across the replicated
 pipeline. Gluon emits lane-local stage instances, matching TX streams,
 and one RSS profile per ingress port. Each profile carries its own nonempty
-key. Module-context selection owns session routing independently of hardware
-RSS. A PUSH edge into a MODULE-selected stage expands to every permitted
-destination context; SAME_LANE, PULL, and control retain their matching replica.
+key. RSS chooses the receiving queue. A module can use a receive-location
+query when selecting the context that owns a session. A PUSH edge into a
+MODULE-selected stage expands to every permitted destination context.
+SAME_LANE, PULL and control retain their matching replica.
 Explicit multi-queue TX-only authoring remains rejected. Active
 replication is admitted only when all per-lane origin/context bindings exist;
 module-image `REPLICABLE_CONTEXTS` is checked later during exact image/context
 admission.
+
+A receive-affinity request names a MODULE-selected stage and one reachable
+reference RX port. The compiler derives all inputs that can reach the stage,
+then maps each input queue to the permitted context on its lane. The reference
+port defines one stable answer even when traffic arrives on another port.
+Missing coverage, conflicting owners or an unsupported driver reject the plan.
 
 Drivers and test harnesses consume final `io_driver_instance_id`,
 `driver_port_id`, `driver_queue_id`, `rx_storage_domain_id` or
@@ -799,16 +811,18 @@ Executable boundary emission precedes transition-policy lowering and final plan
 hashing. Gluon submits the complete candidate to
 `compile_provider_topology()` before publishing it. That compiler composes the
 transition authority and produces compact workers, exact inbound/outbound
-boundary indices, source/sink sets, sorted source storage-domain projections,
-runtime-service indices, lifecycle NUMA coverage, monotonic policy durations,
-reachable storage domains, transition schedules, and buffer floors. DP passes
+boundary indices, output CUT dependencies, source/sink sets, sorted source
+storage-domain projections, runtime-service indices, lifecycle NUMA coverage,
+monotonic policy durations, reachable storage domains, transition schedules,
+staging reserves and buffer floors. DP passes
 that same representation to Quark before checking exact host CPU/NUMA truth.
 
 DP allocates the endpoint slabs, rings, active/future role sets, and reader records
 from these compiled sets before worker launch. It derives certificate membership
 from the same worker/boundary graph rather than introducing another plan
 capacity or cycle validator. Allocation does not authorize a transition: each
-worker must drain every inbound CUT and its local old work before activation.
+worker must drain every inbound CUT, retire local old work and publish every
+outbound CUT before activation.
 [Data Plane boundary integration](DATA_PLANE.md#12-cross-worker-boundary-integration)
 owns the queue placement, transition sequence, and reclamation mechanics.
 
@@ -979,7 +993,7 @@ kinetum_gluon --axiom build/fan_in.axiom.pbtxt \
               --regions 3 \
               --out build/fan_in_plan.pbtxt
 
-# Same pipeline, exact CloudLab d430 PCI deployment
+# Same pipeline, default single-queue d430 PCI deployment
 kinetum_gluon --axiom build/fan_in.axiom.pbtxt \
               --hw examples/fan_in_edge_gateway/hardware_inventory_cloudlab_d430.pbtxt \
               --bindings examples/fan_in_edge_gateway/fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt \
@@ -1065,9 +1079,8 @@ wan0 -> rx0 -> parse0 -> acl0 --+
 wan1 -> rx1 -> parse1 -> acl1 --+
 ```
 
-The pipeline declares `allow_dag: true` and pins ingress stages with
-`preferred_region`: `rx0/parse0/acl0 -> 0`, `rx1/parse1/acl1 -> 1`,
-and `nat/qos/tx -> 2`.
+The pipeline declares `allow_dag: true` and leaves region placement to
+Gluon. The TAP and default PCI bindings use three regions.
 
 Run:
 
@@ -1081,22 +1094,12 @@ kinetum_gluon --axiom examples/fan_in_edge_gateway/fan_in_edge_gateway.axiom.pbt
 
 What Gluon decides:
 
-- **Pinning resolves first**: each ingress owns its RX/parse/ACL chain;
-  NAT, QoS, and TX occupy region 2.
-- **Weight balance** is constrained by the pins; balancer fills around them.
-- **Cross-region edges**: `acl0 -> nat` (region 0 -> 2) and `acl1 -> nat`
-  (region 1 -> 2). Module selection gives each source access to every NAT
-  context; each packet enters one selected context.
-- **Boundary construction**: the planner emits two exact worker-owned
-  `BoundaryPlacement` records, including capacity and receiver-NUMA facts. The
-  shared compiler admits the complete fan-in set and gives the receiving worker
-  both inbound indices. RSS2 has six workers and eight boundaries, with four
-  inputs per NAT worker. The dataplane never infers a logical-region channel.
-- **RSS authoring**: both d430 RSS2 bindings request ordinary RSS with an exact
-  52-byte i40e key. Symmetric RSS requests are rejected by the DPDK contract;
-  module selection establishes NAT ownership independently of RX queue choice.
-- **No boundary inside a region lane**: each ingress chain stays local, as
-  does `nat -> qos -> tx` on the selected owner.
+- **Placement**. With these weights and three regions, each ingress has its
+  own RX, parser and ACL. The third worker owns NAT44, QoS and TX. Authored
+  `preferred_region` values remain hard constraints.
+- **Boundaries**. The TAP plan connects `acl0` and `acl1` to `nat` with two
+  worker-owned channels. A packet selects one NAT context and follows the
+  owner's local QoS and TX stages.
 
 The plan's identity covers the authored provider and transition topology.
 Execution requires complete compilation and materialization of the provider
@@ -1104,27 +1107,32 @@ graph and plan-sized boundaries, with every worker bound to the same bootstrap
 epoch. No plan field selects the epoch-only marker counterexample in
 [`diagrams/ordered_cut_boundary_protocol.md`](diagrams/ordered_cut_boundary_protocol.md).
 
-If you change `allow_dag` to `false`, Axiom rejects the multi-ingress graph.
-Removing the preferred-region pins leaves a valid DAG but returns placement to
-Gluon's weight balancer, so the illustrated three-region fan-in ownership is
-no longer guaranteed. See [`AXIOM.md`](AXIOM.md) section 12.
+Changing `allow_dag` to `false` rejects the multi-ingress graph.
 
-The same pipeline can be planned for the captured CloudLab d430 PCI
-profile by swapping only `--hw` and `--bindings`:
+For the d430 PCI gateway select one region with six lanes and shared storage.
+Match the inventory to the host before planning.
 
 ```bash
 kinetum_gluon --axiom examples/fan_in_edge_gateway/fan_in_edge_gateway.axiom.pbtxt \
               --hw   examples/fan_in_edge_gateway/hardware_inventory_cloudlab_d430.pbtxt \
-              --bindings examples/fan_in_edge_gateway/fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt \
-              --regions 3 \
+              --bindings examples/fan_in_edge_gateway/fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt \
+              --regions 1 \
               --out  build/fan_in_pci_plan.pbtxt
 ```
 
-The pipeline and config snapshots stay unchanged. Typed driver configuration
-changes from TAP attachment to exact PCI BDF. Gluon resolves inventory MAC and
-NUMA facts and writes them into `plan.ports[]`; queues, descriptor counts,
-storage, execution, facilities, and transition facts remain explicit in their
-own plan records. It does not synthesize EAL arguments.
+Each of the six workers owns both ingress chains and one NAT44, QoS and
+TX chain. Each ACL has five remote NAT destinations and one local destination.
+This gives 60 DATA boundaries with 256 ring entries and 256 future-output
+entries apiece. Each port uses six queues of 2,048 descriptors. The two WANs
+use the same 52-byte RSS key and ordered `ipv4, udp, tcp` fields. The NAT
+stage references `wan0`. Packet workers need six cores in addition to the
+coordinator and lifecycle executor.
+
+For separate pools use
+`fan_in_edge_gateway_cloudlab_d430_rx_rss_6_per_rx_queue_bindings.pbtxt`
+with the same region count. The [queue diagram](diagrams/platform_architecture.md#4-execution-lanes-and-rss)
+shows the exact ownership and storage costs. Changing the binding changes
+the plan identity and requires a new deployment.
 
 ## Part 5: Cross-Cutting
 

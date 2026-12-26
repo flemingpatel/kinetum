@@ -41,7 +41,8 @@ the bytes and lets the module interpret them.
 All three use the C++ [passive module base](../../docs/MODULE_SDK.md#6-mode-aware-validation)
 and declare `KINETUM_MOD_F_REPLICABLE_CONTEXTS` and
 `KINETUM_MOD_F_LIVE_EPOCH_TRANSITION`. NAT44 also declares
-`KINETUM_MOD_F_CONTEXT_SELECTION` for its [session ownership](#session-ownership).
+`KINETUM_MOD_F_CONTEXT_SELECTION` and `KINETUM_MOD_F_RECEIVE_AFFINITY`
+for [session ownership](#session-ownership).
 Each replica has its own context and worker-owned mutable state. The
 [SDK flags](../../docs/MODULE_SDK.md#module-flags-kinetum_mod_f_) define these
 capabilities; no built-in claims tracked asynchronous epoch work.
@@ -229,14 +230,21 @@ longer than `session_timeout_s` from both maps.
 
 ### Session Ownership
 
-Every NAT stage authors module context selection. Outbound packets hash their
-original tuple into the permitted context set. Context `i` in population `N`
-allocates only ports with `port % N == i`, and return packets select that owner
-from the translated destination port. PREPARE compiles the eligible residues;
-allocation never walks another context's ports. Hardware RSS chooses ingress
-queues independently of this session rule. Context identity stays fixed for
-the generation, including across pool updates. Existing sessions keep their
-translated endpoints until expiration or context destruction.
+Every NAT44 stage must specify `MODULE_CONTEXT_SELECTION_MODULE`.
+Both directions of a session use the same context. When the plan supplies
+a receive view, a covered original tuple selects the context for the
+reference input's queue. Otherwise the selector hashes the original tuple
+into the permitted context set.
+
+Context `i` of `N` allocates only ports with `port % N == i`. PREPARE
+compiles these residues so allocation never scans another context's ports.
+For a new session with a view, an advancing cursor examines up to 64
+eligible endpoints. It prefers a free endpoint whose
+reply would arrive on the owner on every input. The ordinary allocation
+window of up to 1,024 candidates remains available. A reply selects its
+owner by destination port even if it enters on a different worker.
+Context identity stays fixed for the generation, including across pool
+updates. Existing mappings survive until expiry or context destruction.
 
 ### NAT44 Packet Behavior
 
