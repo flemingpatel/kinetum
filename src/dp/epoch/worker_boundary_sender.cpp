@@ -61,8 +61,8 @@ worker_boundary_sender::create(uint32_t worker_index, uint64_t runtime_generatio
 			    channel->sender_endpoint_numa_node() != numa_node || hold->numa_node() != numa_node ||
 			    channel->sender_closed() || !channel->empty() || !hold->empty() ||
 			    channel->endpoint_storage_sealed()) {
-				return common::status::failed_precondition(
-					"boundary sender endpoint does not equal one clean unsealed compiled ownership");
+				return common::status::failed_precondition("boundary sender endpoint does not equal "
+									   "one clean unsealed compiled ownership");
 			}
 			const uint32_t boundary_index = channel->boundary_index();
 			if (have_previous && boundary_index <= previous_boundary) {
@@ -248,7 +248,6 @@ bool worker_boundary_sender::begin_transition(uint64_t transition_generation, ui
 	transition_from_epoch_ = from_epoch;
 	transition_to_epoch_ = to_epoch;
 	transition_active_ = true;
-	outbound_sealed_ = false;
 	for (auto &entry : endpoints_) {
 		if (entry.timing == nullptr) {
 			std::terminate();
@@ -322,6 +321,9 @@ std::size_t worker_boundary_sender::try_send(uint32_t sender_ordinal, std::span<
 		// Once an ACK opens the target gate, the existing hold is a finite
 		// prefix. New target work remains caller-owned until that prefix drains,
 		// preventing sustained ingress from postponing transition completion.
+		if (ledger_->active_epoch() != transition_to_epoch_) {
+			return hold();
+		}
 		return !entry.hold->empty() ? 0u : transfer();
 	case boundary_epoch_sender_phase::DRAINING:
 		if (packet_epoch == entry.policy->from_epoch) {
@@ -352,99 +354,71 @@ std::size_t worker_boundary_sender::try_send(uint32_t sender_ordinal, std::span<
 	std::terminate();
 }
 
-bool worker_boundary_sender::try_seal_after_old_work_drained() noexcept
+uint64_t worker_boundary_sender::cut_batch::observe_() noexcept
 {
-	if (!transition_active_ || ledger_ == nullptr || ledger_->active_epoch() != transition_from_epoch_ ||
-	    ledger_->future_epoch() != transition_to_epoch_) {
-		std::terminate();
-	}
-	const uint64_t source_epoch = ledger_->source_epoch();
-	if (source_epoch != transition_from_epoch_ && source_epoch != transition_to_epoch_) {
-		std::terminate();
-	}
-	if (outbound_sealed_) {
-		return true;
-	}
-	if (source_epoch != transition_to_epoch_ || ledger_->active_unretired() != 0u) {
-		return false;
-	}
-	for (const auto &entry : endpoints_) {
-		if (entry.policy == nullptr || entry.policy->phase != boundary_epoch_sender_phase::DRAINING ||
-		    entry.policy->transition_generation != transition_generation_ ||
-		    entry.policy->from_epoch != transition_from_epoch_ ||
-		    entry.policy->to_epoch != transition_to_epoch_ || entry.channel->sender_closed() ||
-		    entry.channel->has_pending_cut()) {
+	if (observed_ns_ == 0u) {
+		observed_ns_ = common::now_ns();
+		if (observed_ns_ == 0u) {
 			std::terminate();
 		}
 	}
-	for (auto &entry : endpoints_) {
-		entry.policy->cut_sequence = entry.channel->data_enqueued_sequence();
-	}
-	for (auto &entry : endpoints_) {
-		entry.policy->phase = boundary_epoch_sender_phase::CUT_PENDING;
-	}
-	outbound_sealed_ = true;
-	// The receiver may free a CUT slot concurrently, so a separate availability
-	// observation cannot predict the following push. Sample once before the
-	// complete attempt batch and retain it only for records that publish.
-	const uint64_t cut_publication_ns = endpoints_.empty() ? 0u : common::now_ns();
-	if (!endpoints_.empty() && cut_publication_ns == 0u) {
+	return observed_ns_;
+}
+
+void worker_boundary_sender::publish_cuts(std::span<const uint32_t> ordinals, bool ready, cut_batch &batch) noexcept
+{
+	if (!transition_active_ || ordinals.empty() || ledger_ == nullptr ||
+	    ledger_->active_epoch() != transition_from_epoch_ || ledger_->future_epoch() != transition_to_epoch_) {
 		std::terminate();
 	}
-	for (auto &entry : endpoints_) {
-		if (entry.timing == nullptr) {
+	const auto source = ledger_->source_epoch();
+	if (source != transition_to_epoch_ && source != transition_from_epoch_) {
+		std::terminate();
+	}
+	const bool seal = ready && source == transition_to_epoch_ && ledger_->active_unretired() == 0u;
+	for (const auto ordinal : ordinals) {
+		auto &entry = endpoint_(ordinal);
+		auto &policy = *entry.policy;
+		const bool retry = policy.phase == boundary_epoch_sender_phase::CUT_PENDING;
+		if (policy.transition_generation != transition_generation_ ||
+		    policy.from_epoch != transition_from_epoch_ || policy.to_epoch != transition_to_epoch_ ||
+		    entry.channel->sender_closed() || entry.timing == nullptr ||
+		    policy.phase == boundary_epoch_sender_phase::UNBOUND || entry.channel->has_pending_cut() != retry) {
 			std::terminate();
 		}
-		const auto result = entry.channel->submit_cut({entry.policy->to_epoch, entry.policy->cut_sequence});
-		switch (result) {
-		case boundary_control_publication_result::PUBLISHED:
-			if (cut_publication_ns == 0u) {
-				std::terminate();
+		if (!retry) {
+			if (!seal || policy.phase != boundary_epoch_sender_phase::DRAINING) {
+				continue;
 			}
-			entry.timing->cut_published_monotonic_ns = cut_publication_ns;
-			entry.policy->phase = boundary_epoch_sender_phase::WAITING_ACK;
-			break;
-		case boundary_control_publication_result::PENDING:
-			break;
-		case boundary_control_publication_result::ABSENT:
+			policy.cut_sequence = entry.channel->data_enqueued_sequence();
+			policy.phase = boundary_epoch_sender_phase::CUT_PENDING;
+		}
+
+		const auto observed_ns = batch.observe_();
+		const auto result = retry ? entry.channel->service_pending_cut() :
+					    entry.channel->submit_cut({policy.to_epoch, policy.cut_sequence});
+		if (result == boundary_control_publication_result::PUBLISHED) {
+			entry.timing->cut_published_monotonic_ns = observed_ns;
+			policy.phase = boundary_epoch_sender_phase::WAITING_ACK;
+		} else if (result != boundary_control_publication_result::PENDING) {
 			std::terminate();
+		} else if (retry) {
+			continue;
 		}
 		publish_transition_(entry);
 	}
-	return true;
 }
 
-void worker_boundary_sender::service_control() noexcept
+void worker_boundary_sender::service_acks() noexcept
 {
 	if (!transition_active_) {
 		return;
-	}
-	const bool pending_cut_attempt = std::any_of(endpoints_.begin(), endpoints_.end(), [](const endpoint &entry) {
-		return entry.policy != nullptr && entry.policy->phase == boundary_epoch_sender_phase::CUT_PENDING;
-	});
-	const uint64_t pending_cut_ns = pending_cut_attempt ? common::now_ns() : 0u;
-	if (pending_cut_attempt && pending_cut_ns == 0u) {
-		std::terminate();
 	}
 	bool ack_observed = false;
 	for (auto &entry : endpoints_) {
 		if (entry.policy == nullptr || entry.timing == nullptr) {
 			std::terminate();
 		}
-		if (entry.policy->phase == boundary_epoch_sender_phase::CUT_PENDING) {
-			const auto result = entry.channel->service_pending_cut();
-			if (result == boundary_control_publication_result::PUBLISHED) {
-				if (pending_cut_ns == 0u) {
-					std::terminate();
-				}
-				entry.timing->cut_published_monotonic_ns = pending_cut_ns;
-				entry.policy->phase = boundary_epoch_sender_phase::WAITING_ACK;
-				publish_transition_(entry);
-			} else if (result == boundary_control_publication_result::ABSENT) {
-				std::terminate();
-			}
-		}
-
 		boundary_epoch_ack ack{};
 		if (!entry.channel->try_receive_ack(ack)) {
 			continue;
@@ -503,7 +477,7 @@ std::size_t worker_boundary_sender::service_held_output(std::size_t maximum_atte
 	if (maximum_attempts == 0u || maximum_attempts > common::runtime_sizing::PACKET_MAX_BURST_SIZE) {
 		std::terminate();
 	}
-	if (!transition_active_ || endpoints_.empty()) {
+	if (!transition_active_ || endpoints_.empty() || ledger_->active_epoch() != transition_to_epoch_) {
 		return 0u;
 	}
 	std::size_t remaining_attempts = maximum_attempts;
@@ -583,7 +557,7 @@ void worker_boundary_sender::complete_sender_transition(uint64_t transition_gene
 		std::terminate();
 	}
 	for (std::size_t attempt = 0u; attempt < common::runtime_sizing::BOUNDARY_ACK_RING_CAPACITY; ++attempt) {
-		service_control();
+		service_acks();
 	}
 	if (!all_gates_open() || !packet_ownership_empty()) {
 		std::terminate();
@@ -603,12 +577,16 @@ void worker_boundary_sender::publish_transport() noexcept
 	}
 }
 
-void worker_boundary_sender::close_for_shutdown() noexcept
+void worker_boundary_sender::close_for_shutdown(std::span<const uint32_t> ordinals) noexcept
 {
 	if (transition_active_ || !packet_ownership_empty()) {
 		std::terminate();
 	}
-	for (auto &entry : endpoints_) {
+	if (ordinals.empty()) {
+		std::terminate();
+	}
+	for (const auto ordinal : ordinals) {
+		auto &entry = endpoint_(ordinal);
 		if (entry.policy == nullptr || entry.policy->phase != boundary_epoch_sender_phase::OPEN ||
 		    entry.channel->sender_closed() || entry.channel->has_pending_cut()) {
 			std::terminate();
@@ -621,21 +599,20 @@ void worker_boundary_sender::close_for_shutdown() noexcept
 	}
 }
 
+bool worker_boundary_sender::closed(uint32_t ordinal) const noexcept
+{
+	return endpoint_(ordinal).channel->sender_closed();
+}
+
 bool worker_boundary_sender::transition_active() const noexcept
 {
 	return transition_active_;
 }
 
-bool worker_boundary_sender::outbound_sealed() const noexcept
-{
-	return transition_active_ && outbound_sealed_;
-}
-
 bool worker_boundary_sender::all_gates_open() const noexcept
 {
-	if (!transition_active_ || !outbound_sealed_ || ledger_ == nullptr ||
-	    ledger_->active_epoch() != transition_to_epoch_ || ledger_->source_epoch() != transition_to_epoch_ ||
-	    ledger_->future_epoch() != 0u) {
+	if (!transition_active_ || ledger_ == nullptr || ledger_->active_epoch() != transition_to_epoch_ ||
+	    ledger_->source_epoch() != transition_to_epoch_ || ledger_->future_epoch() != 0u) {
 		return false;
 	}
 	return std::all_of(endpoints_.begin(), endpoints_.end(), [this](const endpoint &entry) {
@@ -647,7 +624,7 @@ bool worker_boundary_sender::all_gates_open() const noexcept
 
 bool worker_boundary_sender::all_cuts_published() const noexcept
 {
-	if (!transition_active_ || !outbound_sealed_) {
+	if (!transition_active_) {
 		return false;
 	}
 	return std::all_of(endpoints_.begin(), endpoints_.end(), [this](const endpoint &entry) {
@@ -921,17 +898,16 @@ void worker_boundary_sender::publish_transition_(endpoint &entry) noexcept
 	}
 	const bool cut_published = entry.timing->cut_published_monotonic_ns != 0u;
 	const bool ack_observed = entry.timing->ack_observed_monotonic_ns != 0u;
-	const bool phase_shape = bootstrap ||
-				 (entry.policy->phase == boundary_epoch_sender_phase::DRAINING &&
-				  entry.policy->open_epoch == entry.policy->from_epoch &&
-				  entry.policy->cut_sequence == 0u && !cut_published && !ack_observed) ||
-				 (entry.policy->phase == boundary_epoch_sender_phase::CUT_PENDING && outbound_sealed_ &&
-				  !cut_published && !ack_observed) ||
-				 (entry.policy->phase == boundary_epoch_sender_phase::WAITING_ACK && outbound_sealed_ &&
-				  cut_published && !ack_observed) ||
-				 (entry.policy->phase == boundary_epoch_sender_phase::OPEN && outbound_sealed_ &&
-				  entry.policy->open_epoch == entry.policy->to_epoch && cut_published && ack_observed &&
-				  entry.timing->ack_observed_monotonic_ns >= entry.timing->cut_published_monotonic_ns);
+	const bool phase_shape =
+		bootstrap ||
+		(entry.policy->phase == boundary_epoch_sender_phase::DRAINING &&
+		 entry.policy->open_epoch == entry.policy->from_epoch && entry.policy->cut_sequence == 0u &&
+		 !cut_published && !ack_observed) ||
+		(entry.policy->phase == boundary_epoch_sender_phase::CUT_PENDING && !cut_published && !ack_observed) ||
+		(entry.policy->phase == boundary_epoch_sender_phase::WAITING_ACK && cut_published && !ack_observed) ||
+		(entry.policy->phase == boundary_epoch_sender_phase::OPEN &&
+		 entry.policy->open_epoch == entry.policy->to_epoch && cut_published && ack_observed &&
+		 entry.timing->ack_observed_monotonic_ns >= entry.timing->cut_published_monotonic_ns);
 	if (!phase_shape) {
 		std::terminate();
 	}

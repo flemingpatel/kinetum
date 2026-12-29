@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 
 from kinetum_validation.statistics import nearest_rank_percentile
 
+
 try:
     import matplotlib
     matplotlib.use("Agg")  # non-interactive backend

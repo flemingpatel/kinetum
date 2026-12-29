@@ -6,9 +6,8 @@
  * @brief Native advice, placement, failure and lifetime proofs for NUMA mappings.
  * @author Fleming Patel
  *
- * VMA flags witness accepted advice independently of physical huge backing.
- * Syscall refusal and process THP policy are confined to exit-test children;
- * no production hook or host setting supplies a different allocation path.
+ * VMA flags distinguish withdrawn advice from physical backing. Only isolated
+ * test threads or child processes carry syscall filters or a changed THP policy.
  */
 
 #include <gtest/gtest.h>
@@ -42,6 +41,7 @@
 #include <unistd.h>
 
 #include "src/common/status.hpp"
+#include "src/dp/lifecycle/numa_lifecycle_memory_provider.hpp"
 #include "src/dp/numa_layout.hpp"
 #include "src/dp/numa_memory.hpp"
 #include "tests/memory_mapping_test_support.hpp"
@@ -100,8 +100,12 @@ struct native_operation_refusal {
 	status_code expected;  ///< Expected production status; OK admits the region.
 };
 
+/** Withdrawal is mandatory once Linux has accepted the large-page request. */
+constexpr native_operation_refusal WITHDRAWAL{"withdrawal", SYS_madvise, 2u, MADV_NOHUGEPAGE,
+					      status_code::FAILED_PRECONDITION};
+
 /**
- * @brief Deny one native syscall/argument pair only in the current isolated child.
+ * @brief Deny one native syscall/argument pair only on the calling thread.
  * @param operation Native syscall and matching argument on the supported little-endian targets.
  * @param error Positive Linux errno returned for a matching call.
  * @return true after the kernel copies the complete process-local filter.
@@ -180,8 +184,8 @@ void check_refusal(int32_t node, std::size_t page_bytes, const native_operation_
 		auto warm_or = numa_memory_region::allocate(options);
 		require_child(warm_or.is_ok(), "native observation warmup allocation");
 		auto warm = std::move(warm_or).value();
-		require_child(static_cast<bool>(test::has_hugepage_advice(warm.data(), warm.size(), true)),
-			      "accepted advice unavailable before refusal");
+		require_child(static_cast<bool>(test::has_thp_exclusion(warm.data(), warm.size(), true)),
+			      "withdrawal unavailable before refusal");
 		require_child(static_cast<bool>(test::resident_on_node(
 				      {static_cast<const std::byte *>(warm.data()), warm.size()}, node)),
 			      "native placement observation unavailable");
@@ -202,7 +206,7 @@ void check_refusal(int32_t node, std::size_t page_bytes, const native_operation_
 			require_child(std::all_of(bytes.begin(), bytes.end(),
 						  [](std::byte value) { return value == std::byte{0}; }),
 				      "advice refusal skipped initialization");
-			require_child(static_cast<bool>(test::has_hugepage_advice(region.data(), region.size(), false)),
+			require_child(static_cast<bool>(test::has_thp_exclusion(region.data(), region.size(), false)),
 				      "denied advice changed VMA flags");
 			std::fill(bytes.begin(), bytes.end(), std::byte{0x31});
 			require_child(std::all_of(bytes.begin(), bytes.end(),
@@ -240,8 +244,8 @@ void check_process_prohibition(int32_t node, std::size_t page_bytes)
 	require_child(static_cast<bool>(test::observe_memory_mapping(region.data(), region.size(), observations)),
 		      "process-prohibited mapping evidence");
 	for (const auto &entry : observations) {
-		require_child(entry.hugepage_advice && entry.anon_huge_kb == 0u,
-			      "advice and prohibited PMD backing were conflated");
+		require_child(!entry.hugepage_requested && entry.hugepage_excluded && entry.anon_huge_kb == 0u,
+			      "process prohibition changed withdrawal or allowed PMD backing");
 	}
 	const auto bytes = std::span(static_cast<const std::byte *>(region.data()), region.size());
 	require_child(static_cast<bool>(test::resident_on_node(bytes, node)), "process prohibition changed placement");
@@ -274,7 +278,7 @@ TEST(numa_memory, rejects_invalid_geometry)
 	EXPECT_EQ(overflowing.error().code(), status_code::OUT_OF_RANGE);
 }
 
-/** @brief Accepted advice is observed independently while byte geometry and exact-node residency stay unchanged. */
+/** @brief Verify withdrawal across alignment and page boundaries without assuming physical backing. */
 TEST_F(NumaMemoryTest, advice_scope_preserves_geometry_initialization_and_placement)
 {
 	for (const bool preference : {false, true}) {
@@ -292,7 +296,7 @@ TEST_F(NumaMemoryTest, advice_scope_preserves_geometry_initialization_and_placem
 				EXPECT_TRUE(test::resident_on_node(bytes, node_));
 				EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(),
 							[](std::byte value) { return value == std::byte{0}; }));
-				EXPECT_TRUE(test::has_hugepage_advice(region.data(), region.size(), preference));
+				EXPECT_TRUE(test::has_thp_exclusion(region.data(), region.size(), preference));
 				std::fill(bytes.begin(), bytes.end(), std::byte{0x53});
 				EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(),
 							[](std::byte value) { return value == std::byte{0x53}; }));
@@ -310,7 +314,7 @@ TEST_F(NumaMemoryTest, default_layout_does_not_request_advice)
 	auto result = layout.allocate(node_);
 	ASSERT_TRUE(result.is_ok()) << result.error().message();
 	auto region = std::move(result).value();
-	EXPECT_TRUE(test::has_hugepage_advice(region.data(), region.size(), false));
+	EXPECT_TRUE(test::has_thp_exclusion(region.data(), region.size(), false));
 }
 
 /** @brief Simultaneous true and false requests retain their own advice flags and mapping ownership. */
@@ -350,7 +354,7 @@ TEST_F(NumaMemoryTest, concurrent_preferences_are_isolated)
 		ASSERT_TRUE(regions[index]) << "concurrent mapping construction failed";
 		const auto &region = regions[index];
 		EXPECT_EQ(region.size(), page_bytes_ + index + 1u);
-		EXPECT_TRUE(test::has_hugepage_advice(region.data(), region.size(), index % 2u != 0u));
+		EXPECT_TRUE(test::has_thp_exclusion(region.data(), region.size(), index % 2u != 0u));
 		EXPECT_TRUE(
 			test::resident_on_node({static_cast<const std::byte *>(region.data()), region.size()}, node_));
 		for (std::size_t earlier = 0u; earlier < index; ++earlier) {
@@ -384,12 +388,12 @@ TEST_F(NumaMemoryTest, moves_preserve_advice_and_retire_exact_ownership)
 	EXPECT_TRUE(page_is_unmapped(replaced_address, page_bytes_));
 	EXPECT_FALSE(moved);
 	EXPECT_EQ(reinterpret_cast<std::uintptr_t>(second.data()), address);
-	EXPECT_TRUE(test::has_hugepage_advice(second.data(), second.size(), true));
+	EXPECT_TRUE(test::has_thp_exclusion(second.data(), second.size(), true));
 	second = {};
 	EXPECT_TRUE(page_is_unmapped(address, page_bytes_));
 }
 
-/** @brief A refused performance hint preserves initialized, writable, exactly placed memory and complete reclamation. */
+/** @brief Refused page advice preserves zero fill, writability, exact placement and reclamation. */
 TEST_F(NumaMemoryTest, advice_refusal_preserves_required_properties)
 {
 	const native_operation_refusal operation{"advice", SYS_madvise, 2u, MADV_HUGEPAGE, status_code::OK};
@@ -404,13 +408,14 @@ TEST_F(NumaMemoryTest, advice_refusal_preserves_required_properties)
 	}
 }
 
-/** @brief Mandatory mapping, binding and resident proofs still reject and reclaim their unpublished allocations. */
+/** @brief A failed mandatory operation reclaims its mapping and preserves earlier owners. */
 TEST_F(NumaMemoryTest, required_native_refusals_preserve_retained_prefix)
 {
 	const std::array operations{
 		native_operation_refusal{"mapping", SYS_mmap, 1u, static_cast<uint32_t>(4u * page_bytes_),
 					 status_code::RESOURCE_EXHAUSTED},
 		native_operation_refusal{"binding", SYS_mbind, 5u, 0u, status_code::FAILED_PRECONDITION},
+		WITHDRAWAL,
 		native_operation_refusal{"residency", SYS_mbind, 5u, MPOL_MF_STRICT, status_code::FAILED_PRECONDITION},
 	};
 	for (const auto &operation : operations) {
@@ -422,6 +427,39 @@ TEST_F(NumaMemoryTest, required_native_refusals_preserve_retained_prefix)
 			},
 			::testing::ExitedWithCode(EXIT_SUCCESS), "");
 	}
+}
+
+/** @brief Refused withdrawal preserves the live epoch and returns the entire next arena budget for retry. */
+TEST_F(NumaMemoryTest, withdrawal_failure_preserves_active_arena_and_allows_retry)
+{
+	const auto capacity = page_bytes_ + 1u;
+	const std::array budgets{lifecycle::numa_lifecycle_memory_budget{node_, 1u, 2u * capacity}};
+	auto provider_or = lifecycle::numa_lifecycle_memory_provider::create(budgets);
+	ASSERT_TRUE(provider_or.is_ok()) << provider_or.error().message();
+	auto provider = std::move(provider_or).value();
+	const auto prepare = [&](uint64_t epoch) {
+		return lifecycle::epoch_arena_ownership::create(*provider, 0u, epoch, node_, capacity, TEST_ALIGNMENT);
+	};
+	auto active = prepare(1u);
+	ASSERT_TRUE(active.is_ok()) << active.error().message();
+	auto data = active->allocate(capacity, TEST_ALIGNMENT, true);
+	ASSERT_TRUE(data.is_ok()) << data.error().message();
+	const auto bytes = std::span(static_cast<std::byte *>(data.value()), capacity);
+	std::fill(bytes.begin(), bytes.end(), std::byte{0x47});
+
+	// Confine the irreversible filter to one preparation and retry on the original thread.
+	std::thread worker([&] {
+		ASSERT_TRUE(deny_syscall(WITHDRAWAL, EIO));
+		const auto refused = prepare(2u);
+		ASSERT_FALSE(refused.is_ok());
+		EXPECT_EQ(refused.error().code(), WITHDRAWAL.expected);
+	});
+	worker.join();
+
+	auto retry = prepare(2u);
+	ASSERT_TRUE(retry.is_ok()) << retry.error().message();
+	EXPECT_EQ(retry->capacity(), capacity);
+	EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0x47}; }));
 }
 
 /** @brief Process-local THP prohibition changes no required allocation property and never changes host policy. */

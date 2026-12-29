@@ -32,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <rte_dev_info.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
@@ -128,6 +129,18 @@ class native_receive_fixture final {
 		rte_eth_fp_ops[TEST_PHYSICAL_PORT] = saved_;
 	}
 
+	/** @return Number of calls dispatched to the native queue. */
+	[[nodiscard]] std::size_t calls() const noexcept
+	{
+		return calls_;
+	}
+
+	/** @return Most recent native capacity, or zero before dispatch. */
+	[[nodiscard]] uint16_t capacity() const noexcept
+	{
+		return capacity_;
+	}
+
     private:
 	/** @brief Retain DPDK's declared RX callback-slot type. */
 	using callback_slot = std::remove_pointer_t<decltype(rte_ethdev_qdata::clbk)>;
@@ -142,6 +155,8 @@ class native_receive_fixture final {
 	static uint16_t receive_(void *state, rte_mbuf **packets, uint16_t capacity) noexcept
 	{
 		auto &fixture = *static_cast<native_receive_fixture *>(state);
+		++fixture.calls_;
+		fixture.capacity_ = capacity;
 		const auto count = static_cast<uint16_t>(
 			std::min<std::size_t>(capacity, fixture.packets_.size() - fixture.position_));
 		for (uint16_t index = 0u; index < count; ++index) {
@@ -150,6 +165,8 @@ class native_receive_fixture final {
 		return count;
 	}
 
+	std::size_t calls_{0u};			    ///< Native dispatch count.
+	uint16_t capacity_{0u};			    ///< Last requested capacity.
 	struct rte_eth_fp_ops saved_;		    ///< Complete native slot restored at scope exit.
 	std::span<rte_mbuf *const> packets_;	    ///< Borrowed mbufs supplied by the fixture's storage owner.
 	std::size_t position_{0};		    ///< Next native packet to transfer.
@@ -475,6 +492,9 @@ struct ethdev_state {
 	int stop_result{0};				///< Configured stop result.
 	int close_result{0};				///< Configured close result.
 	int reta_result{0};				///< Configured RETA result.
+	uint16_t reta_size{128};			///< Native redirection table length.
+	uint32_t changed_register{UINT32_MAX};		///< Sparse RSS register whose readback must disagree.
+	bool omit_registers{false};			///< Simulate a successful read with no payload.
 	int hash_read_result{0};			///< Native key/hash read result.
 	int reta_read_result{0};			///< Native RETA read result.
 	uint8_t key_read_extent{TEST_RSS_KEY_SIZE};	///< Native returned key extent.
@@ -501,8 +521,8 @@ struct ethdev_state {
 	uint16_t configured_tx_queues{0};  ///< Exact configured TX queue count.
 	uint16_t configured_mtu{0};	   ///< Exact configured MTU.
 	std::array<rte_mempool *, TEST_QUEUE_LIMIT> rx_pools{};	  ///< Pool supplied to each native RX queue.
-	std::array<uint16_t, TEST_QUEUE_LIMIT> rx_descriptors{};  ///< Descriptor bound supplied to each native RX queue.
-	std::array<uint16_t, TEST_QUEUE_LIMIT> tx_descriptors{};  ///< Descriptor bound supplied to each native TX queue.
+	std::array<uint16_t, TEST_QUEUE_LIMIT> rx_descriptors{};  ///< Descriptor count per native RX queue.
+	std::array<uint16_t, TEST_QUEUE_LIMIT> tx_descriptors{};  ///< Descriptor count per native TX queue.
 	uint16_t programmed_reta_size{0};			  ///< Exact RETA population.
 	std::vector<uint16_t> programmed_reta;			  ///< Complete observed RETA queue mapping.
 	std::vector<uint8_t> configured_rss_key;		  ///< Exact configured RSS key.
@@ -587,8 +607,9 @@ int device_info(void *opaque, uint16_t port_id, rte_eth_dev_info *info) noexcept
 	info->tx_desc_lim.nb_max = state.maximum_tx_descriptors;
 	info->tx_desc_lim.nb_align = 64;
 	info->hash_key_size = state.require_queue_pairs ? 40 : static_cast<uint8_t>(TEST_RSS_KEY_SIZE);
-	info->reta_size = state.require_queue_pairs ? 0 : 128;
-	info->flow_type_rss_offloads = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_OTHER | RTE_ETH_RSS_NONFRAG_IPV4_UDP;
+	info->reta_size = state.require_queue_pairs ? 0 : state.reta_size;
+	info->flow_type_rss_offloads = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_OTHER |
+				       RTE_ETH_RSS_NONFRAG_IPV4_UDP | RTE_ETH_RSS_NONFRAG_IPV4_TCP;
 	info->default_txconf.offloads = state.tx_offloads;
 	return 0;
 }
@@ -808,7 +829,7 @@ int update_reta(void *opaque, uint16_t port_id, rte_eth_rss_reta_entry64 *entrie
 {
 	auto &state = *static_cast<ethdev_state *>(opaque);
 	state.record("reta");
-	if (port_id != state.physical_port || entries == nullptr || reta_size == 0) {
+	if (port_id != state.physical_port || entries == nullptr || reta_size == 0 || reta_size != state.reta_size) {
 		return -1;
 	}
 	state.programmed_reta_size = reta_size;
@@ -856,6 +877,42 @@ int read_rss_hash(void *opaque, uint16_t port_id, rte_eth_rss_conf *configuratio
 }
 
 /**
+ * @brief Supply the sparse i40e readback for transport input verification.
+ * @param opaque Exact fake port.
+ * @param port_id Expected physical ID.
+ * @param info Size query or caller-owned register image.
+ * @return Zero on a complete observation.
+ */
+int read_registers(void *opaque, uint16_t port_id, rte_dev_reg_info *info) noexcept
+{
+	const auto &state = *static_cast<const ethdev_state *>(opaque);
+	if (!state.started || port_id != state.physical_port) {
+		return -1;
+	}
+	if (info->data == nullptr) {
+		info->length = 0x390008;
+		info->width = 4;
+		return 0;
+	}
+	if (state.omit_registers) {
+		return 0;
+	}
+	auto *data = static_cast<uint32_t *>(info->data);
+	std::fill_n(data, info->length / 4u, 0u);
+	data[0x269ba4 / 4] = 2u;
+	data[0x245900 / 4] = UINT32_C(1) << 31;
+	data[0x267600 / 4 + 2 * 31 + 1] = 0x1801eu;
+	if ((state.hardware_rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP) != 0) {
+		data[0x245980 / 4] = 2u;
+		data[0x267600 / 4 + 2 * 33 + 1] = 0x1801eu;
+	}
+	if (state.changed_register != UINT32_MAX) {
+		data[state.changed_register / 4u] ^= state.changed_register == 0x269ba4u ? 2u : 1u;
+	}
+	return 0;
+}
+
+/**
  * @brief Read every masked native RETA entry from separately retained hardware state.
  * @param opaque Borrowed fake ethdev state and recorded observations.
  * @param port_id Candidate native port identity.
@@ -868,8 +925,8 @@ int read_reta(void *opaque, uint16_t port_id, rte_eth_rss_reta_entry64 *entries,
 	auto &state = *static_cast<ethdev_state *>(opaque);
 	++state.reta_read_calls;
 	state.record("reta_read");
-	if (port_id != state.physical_port || !state.started || entries == nullptr || reta_size != 128 ||
-	    state.programmed_reta.size() != reta_size || state.reta_read_result != 0) {
+	if (port_id != state.physical_port || !state.started || entries == nullptr || reta_size == 0 ||
+	    reta_size != state.reta_size || state.programmed_reta.size() != reta_size || state.reta_read_result != 0) {
 		return -1;
 	}
 	for (uint16_t index = 0; index < std::min(reta_size, state.reta_read_limit); ++index) {
@@ -944,6 +1001,7 @@ dpdk_ethdev_api ethdev_api(native_type &state)
 		.mac_address = ethdev_dispatch<mac_address, native_type>,
 		.update_reta = ethdev_dispatch<update_reta, native_type>,
 		.rss_hash_conf_get = ethdev_dispatch<read_rss_hash, native_type>,
+		.read_registers = ethdev_dispatch<read_registers, native_type>,
 		.reta_query = ethdev_dispatch<read_reta, native_type>,
 		.statistics = ethdev_dispatch<read_statistics, native_type>,
 	};
@@ -1098,14 +1156,18 @@ class io_driver_fixture {
 	/** @brief Forbid replacing request backing while a driver borrows it. */
 	io_driver_fixture &operator=(const io_driver_fixture &) = delete;
 
-	/** @brief Transform the request into exact two-queue ordinary i40e RSS. */
-	void enable_rss() noexcept
+	/**
+	 * @brief Request exact ordinary i40e steering.
+	 * @param tcp Also hash IPv4 TCP transport ports.
+	 */
+	void enable_rss(bool tcp = false) noexcept
 	{
 		for (std::size_t index = 0; index < rss_key_.size(); ++index) {
 			rss_key_[index] = static_cast<uint8_t>(index + 1u + port_index_);
 		}
 		hash_fields_[0] = text_view("ipv4");
 		hash_fields_[1] = text_view("udp");
+		hash_fields_[2] = text_view("tcp");
 		streams_[0].has_steering_profile = 1;
 		streams_[0].steering_profile_index = port_index_;
 		streams_[2] = stream(2, 1, KINETUM_PROVIDER_IO_DIRECTION_RX);
@@ -1120,7 +1182,7 @@ class io_driver_fixture {
 			.symmetric = 0,
 			.kind_padding = {0},
 			.hash_fields = hash_fields_.data(),
-			.hash_field_count = static_cast<uint32_t>(hash_fields_.size()),
+			.hash_field_count = tcp ? 3u : 2u,
 			.hash_field_padding = 0,
 			.hash_key = {rss_key_.data(), static_cast<uint32_t>(rss_key_.size()), 0},
 			.io_stream_indices = steering_streams_.data(),
@@ -1256,7 +1318,7 @@ class io_driver_fixture {
 	std::array<kinetum_provider_driver_attachment_fact, 1> attachments_{};	///< Exact native port.
 	std::array<kinetum_provider_io_port_fact, 1> ports_{};			///< Exact logical port.
 	std::array<kinetum_provider_io_stream_fact, 4> streams_{};		///< Bounded RX/TX queues.
-	std::array<kinetum_provider_text_view, 2> hash_fields_{};		///< Exact RSS field order.
+	std::array<kinetum_provider_text_view, 3> hash_fields_{};		///< Exact RSS field order.
 	std::array<uint8_t, TEST_RSS_KEY_SIZE> rss_key_{};			///< Exact deterministic PMD key.
 	std::array<uint32_t, 2> steering_streams_{};				///< Exact governed RX stream set.
 	std::array<kinetum_provider_steering_fact, 1> steering_{};		///< Optional exact RSS row.
@@ -1266,6 +1328,30 @@ class io_driver_fixture {
 	kinetum_provider_factory_request request_{};				///< Exact driver factory request.
 	kinetum::test_support::provider_log_capture logging_;			///< Retained cold diagnostic receiver.
 	std::unique_ptr<dpdk_io_driver> driver_;				///< Retained ethdev ownership.
+};
+
+/** @brief Stop a successfully activated test driver even when a fatal assertion returns early. */
+class scoped_driver_stop final {
+    public:
+	/** @param driver Active fixture whose port ownership must end before teardown. */
+	explicit scoped_driver_stop(io_driver_fixture &driver) noexcept
+		: driver_(driver)
+	{
+	}
+
+	/** @brief Retain a single stop obligation. */
+	scoped_driver_stop(const scoped_driver_stop &) = delete;
+	/** @brief Prevent replacement of an active fixture. */
+	scoped_driver_stop &operator=(const scoped_driver_stop &) = delete;
+
+	/** @brief Verify the production stop callback before the driver is destroyed. */
+	~scoped_driver_stop()
+	{
+		EXPECT_EQ(driver_.deactivate(), KINETUM_PROVIDER_STATUS_OK);
+	}
+
+    private:
+	io_driver_fixture &driver_;  ///< Active driver owned by the enclosing fixture.
 };
 
 /** @brief Borrow two distinct port fact trees as one complete driver request. */
@@ -1465,6 +1551,7 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 	driver.stream_fact(1).storage_domain_indices = STORAGE_DOMAINS.data();
 	ASSERT_EQ(driver.create(device), KINETUM_PROVIDER_STATUS_OK);
 	ASSERT_EQ(driver.activate(), KINETUM_PROVIDER_STATUS_OK);
+	scoped_driver_stop stop(driver);
 	const auto &rx = driver.driver()->operations().rx_queues[0];
 	const auto &tx = driver.driver()->operations().tx_queues[0];
 	ASSERT_NE(rx.native_storage, nullptr);
@@ -1475,7 +1562,7 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 	ASSERT_NE(rx.native_storage->map_writable, nullptr);
 	auto &first = pool.objects[0].mbuf;
 	auto &second = pool.objects[1].mbuf;
-	std::array<kinetum_packet_native_view, 3> views{};
+	std::array<kinetum_packet_native_view, 8> views{};
 	{
 		const std::array<rte_mbuf *, 2> input{&first, &second};
 		for (auto *mbuf : input) {
@@ -1483,7 +1570,7 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 			mbuf->pkt_len = mbuf->data_len;
 		}
 		native_receive_fixture receiver(input);
-		const auto received = rx.receive_native(rx.state, views.data(), 3u);
+		const auto received = rx.receive_native(rx.state, views.data(), 8u);
 		EXPECT_EQ(received.transferred_count, 2u);
 		EXPECT_EQ(received.rejected_count, 0u);
 		EXPECT_EQ(views[2].handle, nullptr);
@@ -1532,7 +1619,6 @@ TEST(dpdk_io, native_views_bind_a_nonzero_domain_and_check_original_data_start)
 	rte_mbuf_refcnt_set(&second, 2u);
 	original->release(original->owner->state, &views[1], 1u);
 	EXPECT_EQ(rte_mbuf_refcnt_read(&second), 1u);
-	EXPECT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
 }
 
 /** @brief Full-record TX and cloning reject an out-of-room view while its owner can still reclaim it. */
@@ -1548,6 +1634,7 @@ TEST(dpdk_io, full_record_range_must_fit_before_copy_or_transmit)
 	ASSERT_EQ(driver.create(device), KINETUM_PROVIDER_STATUS_OK);
 	const auto &owner = storage.storage()->operations();
 	ASSERT_EQ(driver.activate(), KINETUM_PROVIDER_STATUS_OK);
+	scoped_driver_stop stop(driver);
 	const auto &tx = driver.driver()->operations().tx_queues[0];
 	auto &mbuf = pool.objects[0].mbuf;
 	rte_mbuf_refcnt_set(&mbuf, 2u);
@@ -1568,7 +1655,6 @@ TEST(dpdk_io, full_record_range_must_fit_before_copy_or_transmit)
 		owner.release_burst(owner.state, &record, 1u);
 		EXPECT_EQ(rte_mbuf_refcnt_read(&mbuf), 1u);
 	}
-	EXPECT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
 }
 
 /** @brief Mixed-pool TX preserves native mbuf order and ownership across partial acceptance. */
@@ -1800,6 +1886,124 @@ TEST(dpdk_io, driver_observation_is_whole_typed_and_port_exact)
 	EXPECT_EQ(ports[0].rx_no_buffer, 5u);
 }
 
+/** @brief Reject illegal nonzero capacities before calling the native queue. */
+TEST(dpdk_io, receive_rejects_invalid_capacity_before_dispatch)
+{
+	facility_fixture facility;
+	ASSERT_EQ(facility.create(), KINETUM_PROVIDER_STATUS_OK);
+	mempool_state pool;
+	storage_fixture storage(facility);
+	ASSERT_EQ(storage.create(pool), KINETUM_PROVIDER_STATUS_OK);
+	ethdev_state device;
+	io_driver_fixture driver(facility, storage);
+	ASSERT_EQ(driver.create(device), KINETUM_PROVIDER_STATUS_OK);
+	ASSERT_EQ(driver.activate(), KINETUM_PROVIDER_STATUS_OK);
+	scoped_driver_stop stop(driver);
+	const auto &rx = driver.driver()->operations().rx_queues[0];
+	ASSERT_NE(rx.receive_native, nullptr);
+	native_receive_fixture receiver(std::span<rte_mbuf *const>{});
+	std::array<kinetum_packet_record *, 72> records{};
+	std::array<kinetum_packet_native_view, 72> views{};
+	for (const auto capacity : {uint16_t{7}, uint16_t{40}, uint16_t{64}, uint16_t{72}}) {
+		SCOPED_TRACE(capacity);
+		EXPECT_EXIT(
+			{
+				std::set_terminate([] { std::_Exit(86); });
+				(void)rx.receive_burst(rx.state, records.data(), capacity);
+				std::_Exit(0);
+			},
+			::testing::ExitedWithCode(86), "");
+		EXPECT_EXIT(
+			{
+				std::set_terminate([] { std::_Exit(86); });
+				(void)rx.receive_native(rx.state, views.data(), capacity);
+				std::_Exit(0);
+			},
+			::testing::ExitedWithCode(86), "");
+	}
+}
+
+/** @brief Each legal reservation reaches the driver once, including short and rejected prefixes. */
+TEST(dpdk_io, receive_issues_one_native_call_per_legal_request)
+{
+	facility_fixture facility;
+	ASSERT_EQ(facility.create(), KINETUM_PROVIDER_STATUS_OK);
+	mempool_state pool;
+	storage_fixture storage(facility);
+	ASSERT_EQ(storage.create(pool), KINETUM_PROVIDER_STATUS_OK);
+	ethdev_state device;
+	io_driver_fixture driver(facility, storage);
+	ASSERT_EQ(driver.create(device), KINETUM_PROVIDER_STATUS_OK);
+	ASSERT_EQ(driver.activate(), KINETUM_PROVIDER_STATUS_OK);
+	scoped_driver_stop stop(driver);
+	const auto &rx = driver.driver()->operations().rx_queues[0];
+	ASSERT_EQ(rx.maximum_burst, 32u);
+	ASSERT_EQ(rx.request_multiple, 8u);
+	ASSERT_NE(rx.receive_native, nullptr);
+	ASSERT_NE(rx.native_storage, nullptr);
+	const auto &owner = storage.storage()->operations();
+
+	/** @brief A finite native prefix offered to one reserved worker request. */
+	struct scenario {
+		uint16_t capacity;  ///< Caller reservation.
+		uint16_t offered;   ///< Raw population. A nonempty offer starts with a malformed buffer.
+	};
+	constexpr scenario CASES[] = {{0u, 0u},	  {8u, 0u},   {8u, 1u},	  {8u, 3u},
+				      {16u, 16u}, {24u, 19u}, {32u, 31u}, {32u, 32u}};
+	std::array<rte_mbuf *, 32> packets{};
+	ASSERT_GE(pool.objects.size(), packets.size());
+	for (const bool native : {false, true}) {
+		for (const auto &item : CASES) {
+			SCOPED_TRACE(::testing::Message() << native << "/" << item.capacity << "/" << item.offered);
+			for (uint16_t i = 0; i < item.offered; ++i) {
+				auto &mbuf = pool.objects[i].mbuf;
+				packets[i] = &mbuf;
+				rte_mbuf_refcnt_set(&mbuf, 2u);
+				mbuf.data_len = i == 0u ? 0u : 60u;
+				mbuf.pkt_len = mbuf.data_len;
+			}
+			native_receive_fixture receiver(std::span<rte_mbuf *const>(packets).first(item.offered));
+			std::array<kinetum_packet_record *, 32> records{};
+			std::array<kinetum_packet_native_view, 32> views{};
+			const auto result = native ? rx.receive_native(rx.state, views.data(), item.capacity) :
+						     rx.receive_burst(rx.state, records.data(), item.capacity);
+			EXPECT_EQ(receiver.calls(), item.capacity == 0u ? 0u : 1u);
+			EXPECT_EQ(receiver.capacity(), item.capacity);
+			const auto rejected = item.offered == 0u ? 0u : 1u;
+			EXPECT_EQ(result.rejected_count, rejected);
+			EXPECT_EQ(result.transferred_count, item.offered - rejected);
+			const auto count = result.transferred_count;
+			ASSERT_LT(count, packets.size());
+			for (uint16_t i = 0; i < count; ++i) {
+				if (native) {
+					EXPECT_EQ(views[i].handle, packets[i + 1u]);
+				} else {
+					ASSERT_NE(records[i], nullptr);
+					EXPECT_EQ(records[i]->storage.native_handle, packets[i + 1u]);
+				}
+			}
+			for (std::size_t i = count; i < packets.size(); ++i) {
+				EXPECT_EQ(records[i], nullptr);
+				EXPECT_EQ(views[i].handle, nullptr);
+				EXPECT_EQ(views[i].data_start, nullptr);
+				EXPECT_EQ(views[i].length, 0u);
+				EXPECT_EQ(views[i].reserved, 0u);
+			}
+			if (count != 0u) {
+				if (native) {
+					ASSERT_EQ(rx.native_storage->verify(owner.state, views.data(), count), 1u);
+					rx.native_storage->release(owner.state, views.data(), count);
+				} else {
+					owner.release_burst(owner.state, records.data(), count);
+				}
+			}
+			for (uint16_t i = 0; i < item.offered; ++i) {
+				EXPECT_EQ(rte_mbuf_refcnt_read(packets[i]), 1u);
+			}
+		}
+	}
+}
+
 /** @brief Native RX compacts valid records and reports each rejected packet, including a segmented input. */
 TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_statistics)
 {
@@ -1812,6 +2016,7 @@ TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_stat
 	io_driver_fixture driver(facility, storage);
 	ASSERT_EQ(driver.create(native), KINETUM_PROVIDER_STATUS_OK);
 	ASSERT_EQ(driver.activate(), KINETUM_PROVIDER_STATUS_OK);
+	scoped_driver_stop stop(driver);
 	for (std::size_t index = 0; index < 5u; ++index) {
 		auto &mbuf = pool.objects[index].mbuf;
 		// Retain a fixture reference so the production free operation can be
@@ -1833,14 +2038,14 @@ TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_stat
 		&pool.objects[3].mbuf,
 		&pool.objects[0].mbuf,
 	};
-	kinetum_packet_record *records[4]{};
+	kinetum_packet_record *records[8]{};
 	const auto &rx = driver.driver()->operations().rx_queues[0];
 	{
 		native_receive_fixture dispatch(input);
-		const auto result = rx.receive_burst(rx.state, records, 4u);
+		const auto result = rx.receive_burst(rx.state, records, 8u);
 		EXPECT_EQ(result.transferred_count, 1u);
 		EXPECT_EQ(result.rejected_count, 3u);
-		const bool valid = kinetum_packet_rx_burst_result_is_valid(result, 4u) != 0;
+		const bool valid = kinetum_packet_rx_burst_result_is_valid(result, 8u) != 0;
 		EXPECT_TRUE(valid);
 		if (valid && result.transferred_count != 0u) {
 			EXPECT_EQ(records[0]->storage.native_handle, &pool.objects[0].mbuf);
@@ -1848,7 +2053,8 @@ TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_stat
 			operations.release_burst(operations.state, records, result.transferred_count);
 		}
 		std::fill(std::begin(records), std::end(records), nullptr);
-		const auto empty = rx.receive_burst(rx.state, records, 4u);
+		const auto empty = rx.receive_burst(rx.state, records, 8u);
+		EXPECT_EQ(dispatch.calls(), 2u);
 		EXPECT_EQ(empty.transferred_count, 0u);
 		EXPECT_EQ(empty.rejected_count, 0u);
 	}
@@ -1861,7 +2067,7 @@ TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_stat
 	std::fill(std::begin(records), std::end(records), nullptr);
 	{
 		native_receive_fixture dispatch(std::span<rte_mbuf *const>(input).first(3u));
-		const auto result = rx.receive_burst(rx.state, records, 3u);
+		const auto result = rx.receive_burst(rx.state, records, 8u);
 		EXPECT_EQ(result.transferred_count, 0u);
 		EXPECT_EQ(result.rejected_count, 3u);
 		EXPECT_TRUE(std::all_of(std::begin(records), std::end(records),
@@ -1871,7 +2077,6 @@ TEST(dpdk_io, native_receive_reports_transfers_and_rejections_without_queue_stat
 		EXPECT_EQ(rte_mbuf_refcnt_read(&pool.objects[index].mbuf), 1u);
 	}
 	EXPECT_EQ(native.statistics_calls, 0u);
-	EXPECT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
 }
 
 /** @brief One-sided drivers publish null operation pointers for their exact zero-count role. */
@@ -2361,7 +2566,8 @@ TEST(dpdk_io, failed_native_start_retains_every_port_and_dependency)
 						std::_Exit(0);
 					},
 					::testing::ExitedWithCode(86),
-					"DPDK port [78]: ethdev start failed .*; native state is uncertain; terminating\n"
+					"DPDK port [78]: ethdev start failed .*; "
+					"native state is uncertain; terminating\n"
 					"verified cold native-start diagnostic\n");
 			}
 		}
@@ -2465,6 +2671,70 @@ TEST(dpdk_io, ordinary_rss_materializes_and_reads_back_exact_native_state)
 	driver.driver().reset();
 	EXPECT_EQ(native.stop_calls, 1u);
 	EXPECT_EQ(native.close_calls, 1u);
+}
+
+/** @brief Tuple projection uses verified transport classes and survives no algorithm mismatch. */
+TEST(dpdk_io, receive_query_requires_exact_hardware_readback)
+{
+	// Hash mode, symmetric port mode, UDP input and mask, per-class symmetry.
+	for (const bool tcp : {false, true}) {
+		SCOPED_TRACE(tcp ? "IPv4 UDP and TCP" : "IPv4 UDP");
+		for (const auto change : {UINT32_MAX, 0x269ba4u, 0x256e60u, 0x2676fcu, 0x267af8u, 0x269d7cu}) {
+			SCOPED_TRACE(change);
+			facility_fixture facility;
+			facility.add_packet_worker(1, 4);
+			ASSERT_EQ(facility.create(), KINETUM_PROVIDER_STATUS_OK);
+			mempool_state pool;
+			storage_fixture storage(facility);
+			ASSERT_EQ(storage.create(pool), KINETUM_PROVIDER_STATUS_OK);
+			ethdev_state native;
+			native.reta_size = 512;
+			native.changed_register = change;
+			io_driver_fixture driver(facility, storage);
+			driver.enable_rss(tcp);
+			ASSERT_EQ(driver.create(native), KINETUM_PROVIDER_STATUS_OK);
+			const auto &ops = driver.driver()->operations();
+			ASSERT_NE(ops.bind_receive_query, nullptr);
+			kinetum_provider_receive_query query{};
+			EXPECT_EQ(ops.bind_receive_query(ops.state, 1, &query), 0u);
+			ASSERT_EQ(ops.bind_receive_query(ops.state, 0, &query), 1u);
+			kinetum_provider_receive_query second{};
+			ASSERT_EQ(ops.bind_receive_query(ops.state, 0, &second), 1u);
+			EXPECT_EQ(query.state, second.state);
+			EXPECT_EQ(query.queue, second.queue);
+			const auto activated = driver.activate();
+			EXPECT_EQ(native.programmed_reta_size, native.reta_size);
+			EXPECT_EQ(native.reta_read_calls, change == UINT32_MAX ? 1u : 0u);
+			if (change != UINT32_MAX) {
+				EXPECT_EQ(activated, KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION);
+				EXPECT_FALSE(native.started);
+				if (activated == KINETUM_PROVIDER_STATUS_OK) {
+					EXPECT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
+				}
+				continue;
+			}
+			ASSERT_EQ(activated, KINETUM_PROVIDER_STATUS_OK);
+			EXPECT_EQ(ops.bind_receive_query(ops.state, 0, &second), 0u);
+			const auto locate = [&](uint16_t port, uint8_t protocol) {
+				return query.queue(query.state, 0x0a000064u, 0xc0a80101u, port, 9999, protocol);
+			};
+			// Key bytes 1..52 give buckets 106 and 237, respectively.
+			EXPECT_EQ(locate(10000, 17), 0u);
+			EXPECT_EQ(locate(10001, 17), 1u);
+			EXPECT_EQ(locate(10001, 6), tcp ? 1u : UINT32_MAX);
+			EXPECT_EQ(locate(10001, 1), UINT32_MAX);
+			ASSERT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
+
+			// A later read may not inherit a verified word from the first start.
+			native.omit_registers = true;
+			const auto restarted = driver.activate();
+			EXPECT_EQ(restarted, KINETUM_PROVIDER_STATUS_FAILED_PRECONDITION);
+			EXPECT_EQ(native.reta_read_calls, 1u);
+			if (restarted == KINETUM_PROVIDER_STATUS_OK) {
+				EXPECT_EQ(driver.deactivate(), KINETUM_PROVIDER_STATUS_OK);
+			}
+		}
+	}
 }
 
 /** @brief Later ordinary PF starts preserve independently programmed RSS across driver boundaries. */

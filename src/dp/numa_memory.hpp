@@ -30,12 +30,10 @@ namespace kinetum::dp
 
 /** @brief Exact allocation contract for one packet-runtime memory region. */
 struct numa_memory_options {
-	std::size_t usable_bytes{0};	 ///< Exact usable byte extent.
-	std::size_t alignment_bytes{0};	 ///< Nonzero power-of-two usable-address alignment.
-	/** Exact Linux memory node; absent only when the owning contract permits ordinary host placement. */
-	std::optional<int32_t> host_numa_node;
-	/** Optional large-page advice; refusal preserves the required allocation properties. */
-	bool prefer_large_pages{false};
+	std::size_t usable_bytes{0};		///< Exact usable byte extent.
+	std::size_t alignment_bytes{0};		///< Nonzero power-of-two usable-address alignment.
+	std::optional<int32_t> host_numa_node;	///< Exact node unless the owner permits ordinary host placement.
+	bool prefer_large_pages{false};		///< Request large pages during first touch.
 };
 
 /** @brief Move-only owner of one aligned, prefaulted anonymous mapping. */
@@ -43,6 +41,11 @@ class numa_memory_region final {
     public:
 	/**
 	 * @brief Allocate, optionally bind, prefault, and prove one exact region.
+	 *
+	 * Refusal of the initial large-page request leaves the mapping subject to
+	 * the same initialization and placement checks. An accepted request must
+	 * be withdrawn over the same range before resident verification. Failure
+	 * to withdraw it releases the unpublished mapping.
 	 *
 	 * @param options Exact usable extent, alignment, optional NUMA node, and page-size preference.
 	 * @return Completed region, or a fail-closed validation/allocation status.

@@ -7,7 +7,7 @@
  * @author Fleming Patel
  *
  * This cold-path compiler turns plan-authored identities into compact indices,
- * proves exact boundary-set equality, validates the execution-participant DAG,
+ * proves exact boundary-set equality, proves executable packet and CUT order,
  * resolves source/sink and lifecycle-service ownership, and compiles bounded
  * monotonic-clock policy. It allocates no runtime queue and invokes no provider.
  */
@@ -22,7 +22,7 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <queue>
+#include <span>
 #include <set>
 #include <string>
 #include <string_view>
@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include <kinetum/algo/graph.hpp>
 #include "src/common/execution_topology_ids.hpp"
 #include "src/common/protobuf_contract.hpp"
 #include "src/common/runtime_service_ids.hpp"
@@ -161,8 +162,8 @@ struct expected_boundary {
 	if (value == 0) {
 		return status(status_code::INVALID_ARGUMENT, std::string(field) + " must be positive");
 	}
-	const auto max_count =
-		std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::duration::max()).count();
+	const auto maximum = std::chrono::steady_clock::duration::max();
+	const auto max_count = std::chrono::duration_cast<std::chrono::nanoseconds>(maximum).count();
 	if (max_count <= 0 || value > static_cast<uint64_t>(max_count)) {
 		return status(status_code::OUT_OF_RANGE, std::string(field) + " is not representable by steady_clock");
 	}
@@ -189,47 +190,100 @@ struct expected_boundary {
 }
 
 /**
- * @brief Validate that the worker graph is acyclic.
+ * @brief Compile input dependencies per output and prove a finite closure order.
  *
- * Multiple executable boundaries between the same worker pair collapse to one
- * graph edge for cycle analysis; boundary identity and ownership remain
- * per-endpoint elsewhere.
+ * One reverse walk per output source ends at the first incoming DATA edge.
+ * A path may revisit a worker, but cannot revisit a packet stage. Active
+ * execution can introduce retained work outside the ordinary stage walk.
  *
- * @param topology Compiled workers and boundaries.
- * @return OK for a DAG; INVALID_ARGUMENT when a cycle exists.
+ * @param plan Admitted graph and stage instances in plan order.
+ * @param local All same-worker predecessors indexed by target instance.
+ * @param active Whether a worker owns any active stage.
+ * @param topology Exact participant set and ordered endpoint indices.
+ * @return OK if both packet routes and CUT dependencies are acyclic.
  */
-[[nodiscard]] status validate_worker_dag(const compiled_transition_topology &topology)
+[[nodiscard]] status compile_output_groups(const kinetum::gluon::v1::DeploymentPlan &plan,
+					   const std::vector<std::vector<uint32_t>> &local,
+					   std::span<const uint8_t> active, compiled_transition_topology &topology)
 {
-	std::vector<std::set<uint32_t>> successors(topology.workers.size());
-	std::vector<uint32_t> indegree(topology.workers.size(), 0);
-	for (const auto &boundary : topology.boundaries) {
-		if (successors[boundary.sender_worker_index].insert(boundary.receiver_worker_index).second) {
-			++indegree[boundary.receiver_worker_index];
+	algo::dag<uint32_t> paths;
+	for (uint32_t i = 0; i < local.size(); ++i) {
+		paths.add_node(i);
+	}
+	for (uint32_t i = 0; i < local.size(); ++i) {
+		for (uint32_t predecessor : local[i]) {
+			paths.add_edge(predecessor, i);
 		}
 	}
-
-	std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
-	for (std::size_t i = 0; i < indegree.size(); ++i) {
-		if (indegree[i] == 0) {
-			ready.push(static_cast<uint32_t>(i));
-		}
+	for (const auto &edge : topology.boundaries) {
+		paths.add_edge(edge.from_stage_instance_index, edge.to_stage_instance_index);
+	}
+	const auto sorted = algo::topological_sort(paths);
+	if (!sorted.success) {
+		return status::invalid_argument(
+			"epoch-transition boundary graph contains a cycle blocking " +
+			plan.stage_instances(static_cast<int>(sorted.blocked_nodes.front())).stage_instance_id());
 	}
 
-	std::size_t visited = 0;
-	while (!ready.empty()) {
-		const uint32_t worker_index = ready.top();
-		ready.pop();
-		++visited;
-		for (const uint32_t successor : successors[worker_index]) {
-			if (--indegree[successor] == 0) {
-				ready.push(successor);
+	algo::dag<uint32_t> dependencies;
+	std::vector<uint32_t> producer(topology.boundaries.size(), UINT32_MAX);
+	std::vector<uint32_t> seen(local.size(), UINT32_MAX), stack;
+	for (auto &worker : topology.workers) {
+		const auto &in = worker.inbound_boundary_indices;
+		const auto &out = worker.outbound_boundary_indices;
+		std::map<uint32_t, std::vector<uint32_t>> sources;
+		for (uint32_t i = 0; i < out.size(); ++i) {
+			sources[topology.boundaries[out[i]].from_stage_instance_index].push_back(i);
+		}
+		std::map<std::vector<uint32_t>, std::vector<uint32_t>> groups;
+		for (const auto &[source, outputs] : sources) {
+			stack.push_back(source);
+			while (!stack.empty()) {
+				const uint32_t node = stack.back();
+				stack.pop_back();
+				if (seen[node] != source) {
+					seen[node] = source;
+					stack.insert(stack.end(), local[node].begin(), local[node].end());
+				}
+			}
+			std::vector<uint32_t> required;
+			for (uint32_t i = 0; i < in.size(); ++i) {
+				if (active[worker.worker_index] ||
+				    seen[topology.boundaries[in[i]].to_stage_instance_index] == source) {
+					required.push_back(i);
+				}
+			}
+			auto &group = groups[required];
+			group.insert(group.end(), outputs.begin(), outputs.end());
+		}
+		for (auto &[inputs, outputs] : groups) {
+			std::sort(outputs.begin(), outputs.end());
+			const uint32_t id = out[outputs.front()];
+			dependencies.add_node(id);
+			for (const auto output : outputs) {
+				producer[out[output]] = id;
+			}
+			worker.cut_groups.push_back({inputs, std::move(outputs)});
+		}
+	}
+	for (const auto &worker : topology.workers) {
+		for (const auto &group : worker.cut_groups) {
+			const auto id = worker.outbound_boundary_indices[group.outputs.front()];
+			for (const auto ordinal : group.inputs) {
+				const auto source = producer[worker.inbound_boundary_indices[ordinal]];
+				if (source == UINT32_MAX || source == id) {
+					return status::invalid_argument("invalid CUT dependency at " +
+									topology.boundaries[id].boundary_id);
+				}
+				dependencies.add_edge(source, id);
 			}
 		}
 	}
-
-	if (visited != topology.workers.size()) {
-		return status(status_code::INVALID_ARGUMENT,
-			      "epoch-transition execution-participant boundary graph contains a cycle");
+	const auto schedule = algo::topological_sort(dependencies);
+	if (!schedule.success) {
+		return status::invalid_argument(
+			"epoch-transition boundary graph contains a cycle of CUT dependencies blocking " +
+			topology.boundaries[schedule.blocked_nodes.front()].boundary_id);
 	}
 	return status::ok();
 }
@@ -403,6 +457,7 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 	std::unordered_map<std::string, stage_instance_record> stage_by_id;
 	stage_by_id.reserve(static_cast<std::size_t>(plan.stage_instances_size()));
 	std::map<std::string, std::set<std::string>> lanes_by_logical_stage;
+	std::vector<uint8_t> active_workers(out.workers.size());
 	std::unordered_set<std::string> module_context_ids;
 	std::set<int32_t> module_context_numa_nodes;
 	if (static_cast<uint64_t>(plan.stage_instances_size()) > std::numeric_limits<uint32_t>::max()) {
@@ -453,6 +508,9 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 		auto &worker = out.workers[worker_it->second];
 		worker.stage_instance_indices.push_back(stage_index);
 		const bool active = logical_it->second->execution_mode() == kinetum::axiom::v1::EXECUTION_MODE_ACTIVE;
+		if (active) {
+			active_workers[worker.worker_index] = 1u;
+		}
 		const bool has_active_origin = !instance.active_origin_storage_domain_id().empty();
 		if (active != has_active_origin) {
 			return status(status_code::INVALID_ARGUMENT,
@@ -536,6 +594,7 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 
 	using endpoint_key = std::pair<std::string, std::string>;
 	std::map<endpoint_key, expected_boundary> expected_boundaries;
+	std::vector<std::vector<uint32_t>> local_predecessors(static_cast<std::size_t>(plan.stage_instances_size()));
 	for (const auto &edge : plan.pipeline().edges()) {
 		if (!logical_stages.contains(edge.from_stage_id())) {
 			return status(status_code::INVALID_ARGUMENT,
@@ -575,6 +634,8 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 						"destination coverage changed during transition compilation");
 				}
 				if (from_it->second.worker_index == to_it->second.worker_index) {
+					local_predecessors[to_it->second.stage_instance_index].push_back(
+						from_it->second.stage_instance_index);
 					return status::ok();
 				}
 				const endpoint_key key{
@@ -586,8 +647,8 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 							       from_it->second.worker_index, to_it->second.worker_index,
 							       to_it->second.numa_node});
 				if (expected_boundaries.size() > static_cast<std::size_t>(plan.boundaries_size())) {
-					return status::invalid_argument(
-						"boundaries[] missing executable edge: declared set is smaller than required");
+					return status::invalid_argument("boundaries[] missing executable edge: "
+									"declared set is smaller than required");
 				}
 				return status::ok();
 			};
@@ -716,10 +777,10 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 			    !executor_service_by_numa.emplace(service.numa_node(), static_cast<uint32_t>(i)).second ||
 			    (previous_executor_numa.has_value() &&
 			     previous_executor_numa.value() >= service.numa_node())) {
-				return status(
-					status_code::INVALID_ARGUMENT,
-					"runtime lifecycle executors have invalid identity, mailbox ownership, NUMA cardinality, or order",
-					service.service_id());
+				return status(status_code::INVALID_ARGUMENT,
+					      "runtime lifecycle executors have invalid identity, "
+					      "mailbox ownership, NUMA cardinality, or order",
+					      service.service_id());
 			}
 			previous_executor_numa = service.numa_node();
 			break;
@@ -805,6 +866,9 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 		compiled_worker.health_poll_interval = poll_or.value();
 		compiled_worker.health_callback_budget = budget_or.value();
 	}
+	if (const auto result = compile_output_groups(plan, local_predecessors, active_workers, out); !result.is_ok()) {
+		return result;
+	}
 	if (!out.policy.enabled) {
 		for (const auto &worker : plan.worker_placements()) {
 			if (worker.source_epoch_staging_capacity() != 0) {
@@ -826,20 +890,16 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 					      worker.worker_id);
 			}
 			if (worker.is_source && !is_spsc_capacity(worker.source_epoch_staging_capacity)) {
-				return status(
-					status_code::INVALID_ARGUMENT,
-					"source worker '" + worker.worker_id +
-						" requires source_epoch_staging_capacity to be a power of two with at least two slots",
-					worker.worker_id);
+				return status(status_code::INVALID_ARGUMENT,
+					      "source worker '" + worker.worker_id +
+						      " requires source_epoch_staging_capacity to "
+						      "be a power of two with at least two slots",
+					      worker.worker_id);
 			}
 		}
 		if (out.source_worker_indices.empty() || out.sink_worker_indices.empty()) {
 			return status(status_code::INVALID_ARGUMENT,
 				      "epoch_transition_plan requires packet-originating sources and TX sinks");
-		}
-
-		if (const auto dag_status = validate_worker_dag(out); !dag_status.is_ok()) {
-			return dag_status;
 		}
 
 		const auto &policy = plan.epoch_transition_plan();
@@ -858,9 +918,9 @@ status_or<compiled_transition_topology> compile_transition_topology(const kinetu
 			const uint32_t service_index = services.lifecycle_executor_service_indices[i];
 			if (policy.lifecycle_executor_service_ids(static_cast<int>(i)) !=
 			    out.runtime_services[service_index].service_id) {
-				return status(
-					status_code::INVALID_ARGUMENT,
-					"epoch_transition_plan lifecycle executor list is not the exact canonical NUMA set");
+				return status(status_code::INVALID_ARGUMENT,
+					      "epoch_transition_plan lifecycle executor "
+					      "list is not the exact canonical NUMA set");
 			}
 		}
 

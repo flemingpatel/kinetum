@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -54,6 +55,14 @@ static_assert(!std::is_copy_constructible_v<boundary_epoch_channel>);
 static_assert(!std::is_move_constructible_v<boundary_epoch_channel>);
 static_assert(!std::is_copy_constructible_v<boundary_epoch_worker_slab>);
 static_assert(!std::is_move_constructible_v<boundary_epoch_worker_slab>);
+
+/** @brief Counted DATA admission cannot silently reinterpret a predicate as a packet count. */
+template <typename callback>
+concept data_admission =
+	requires(boundary_epoch_channel &channel, callback accept) { channel.receive_data(1u, accept); };
+static_assert(data_admission<std::size_t (*)(const boundary_epoch_channel::data_prefix &) noexcept>);
+static_assert(!data_admission<bool (*)(const boundary_epoch_channel::data_prefix &) noexcept>);
+static_assert(!data_admission<std::size_t (*)(const boundary_epoch_channel::data_prefix &)>);
 
 /** @brief Test owner that destroys its borrowing channel before both endpoint slabs. */
 struct test_channel_owner {
@@ -289,8 +298,8 @@ void receive_recursively(int32_t numa_node)
 	if (channel == nullptr || !data_transferred(channel, &records[0]) || !data_transferred(channel, &records[1])) {
 		std::_Exit(EXIT_SUCCESS);
 	}
-	(void)channel->receive_data(1u, [&](packet_record *) noexcept -> bool {
-		(void)channel->receive_data(1u, [](packet_record *) noexcept { return true; });
+	(void)channel->receive_data(1u, [&](const auto &) noexcept -> std::size_t {
+		(void)channel->receive_data(1u, [](const auto &prefix) noexcept { return prefix.size(); });
 		std::_Exit(EXIT_SUCCESS);
 	});
 	std::_Exit(EXIT_SUCCESS);
@@ -308,7 +317,7 @@ void receive_oversized_prefix(int32_t numa_node)
 		std::_Exit(EXIT_SUCCESS);
 	}
 	(void)channel->receive_data(common::runtime_sizing::PACKET_MAX_BURST_SIZE + 1u,
-				    [](packet_record *) noexcept { return true; });
+				    [](const auto &prefix) noexcept { return prefix.size(); });
 	std::_Exit(EXIT_SUCCESS);
 }
 
@@ -324,7 +333,7 @@ void publish_during_receive(int32_t numa_node)
 	if (channel == nullptr || !data_transferred(channel, &record)) {
 		std::_Exit(EXIT_SUCCESS);
 	}
-	(void)channel->receive_data(1u, [&](packet_record *) noexcept -> bool {
+	(void)channel->receive_data(1u, [&](const auto &) noexcept -> std::size_t {
 		channel->publish_receiver_transport();
 		std::_Exit(EXIT_SUCCESS);
 	});
@@ -784,9 +793,9 @@ TEST(boundary_epoch_worker_slab, sealing_and_destruction_enforce_the_complete_bo
 		packet_record record{};
 		ASSERT_TRUE(data_transferred(channel, &record));
 		packet_record *received = nullptr;
-		const auto result = channel->receive_data(1u, [&](packet_record *value) noexcept {
-			received = value;
-			return true;
+		const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+			received = prefix[0];
+			return prefix.size();
 		});
 		EXPECT_FALSE(result.sequence_exhausted);
 		EXPECT_EQ(result.transferred_count, 1u);
@@ -865,6 +874,94 @@ TEST(boundary_epoch_channel, malformed_generation_endpoint_numa_or_capacity_reje
 	}
 }
 
+/** @brief Full and partial notification words preserve each FIFO, including a refused head. */
+TEST(boundary_epoch_channel, arrival_groups_span_the_word_boundary)
+{
+	const int32_t node = test_numa_node();
+	ASSERT_GE(node, 0);
+	for (const uint32_t size : {63u, 64u, 65u}) {
+		SCOPED_TRACE(size);
+		auto send = boundary_epoch_worker_slab::create(TEST_SENDER_WORKER, node, size, 0u);
+		auto receive = boundary_epoch_worker_slab::create(TEST_RECEIVER_WORKER, node, 0u, size);
+		ASSERT_TRUE(send.is_ok()) << send.error().message();
+		ASSERT_TRUE(receive.is_ok()) << receive.error().message();
+		std::vector<std::unique_ptr<boundary_epoch_channel>> owners;
+		std::vector<numa_owner<boundary_future_output_hold>> storage;
+		std::vector<boundary_epoch_channel *> channels;
+		std::vector<boundary_future_output_hold *> holds;
+		for (uint32_t index = 0u; index < size; ++index) {
+			auto facts = boundary_facts(node);
+			facts.boundary_id = "channel_" + std::to_string(index);
+			facts.boundary_index = index;
+			facts.from_stage_instance_index = index;
+			facts.to_stage_instance_index = size;
+			auto channel = boundary_epoch_channel::create(facts, TEST_RUNTIME_GENERATION, *send.value(),
+								      index, *receive.value(), index);
+			ASSERT_TRUE(channel.is_ok()) << channel.error().message();
+			auto hold = boundary_future_output_hold::create(facts, node);
+			ASSERT_TRUE(hold.is_ok()) << hold.error().message();
+			owners.push_back(std::move(channel).value());
+			storage.push_back(std::move(hold).value());
+			channels.push_back(owners.back().get());
+			holds.push_back(storage.back().get());
+		}
+		auto sender = worker_boundary_sender::create(TEST_SENDER_WORKER, TEST_RUNTIME_GENERATION, channels,
+							     holds, node);
+		auto receiver =
+			worker_boundary_receiver::create(TEST_RECEIVER_WORKER, TEST_RUNTIME_GENERATION, channels, node);
+		ASSERT_TRUE(sender.is_ok()) << sender.error().message();
+		ASSERT_TRUE(receiver.is_ok()) << receiver.error().message();
+		ASSERT_TRUE(send.value()->seal().is_ok());
+		ASSERT_TRUE(receive.value()->seal().is_ok());
+
+		std::vector<packet_record> records(size);
+		for (uint32_t i = 0; i < size; ++i) {
+			EXPECT_FALSE(channels[i]->receive_ready());
+			EXPECT_EQ(channels[i]->try_send_data(std::array{&records[i]}).transferred_count, 1u);
+		}
+		for (uint32_t i = size; i-- > 0u;) {
+			auto &input = *channels[i];
+			EXPECT_TRUE(input.receive_ready());
+			const auto blocked =
+				input.receive_data(1u, [](const auto &) noexcept { return std::size_t{0}; });
+			EXPECT_EQ(blocked.transferred_count, 0u);
+			EXPECT_TRUE(input.receive_ready());
+			const auto accepted = input.receive_data(2u, [&](const auto &prefix) noexcept {
+				EXPECT_EQ(prefix.size(), 1u);
+				EXPECT_EQ(prefix[0], &records[i]);
+				return prefix.size();
+			});
+			EXPECT_EQ(accepted.transferred_count, 1u);
+			input.yield_receive();
+			EXPECT_FALSE(input.receive_ready());
+		}
+	}
+}
+
+/** @brief An arrival racing a consumer's yield remains eligible on the next service turn. */
+TEST(boundary_epoch_channel, a_new_admission_survives_yield_of_the_previous_notification)
+{
+	auto channel = make_channel(test_numa_node());
+	ASSERT_NE(channel, nullptr);
+	std::array<packet_record, 2> records{};
+	EXPECT_FALSE(channel->receive_ready());
+	ASSERT_TRUE(data_transferred(channel, &records[0]));
+	ASSERT_TRUE(channel->receive_ready());
+	std::size_t index = 0u;
+	const auto take = [&](const auto &prefix) noexcept {
+		EXPECT_EQ(prefix[0], &records[index++]);
+		return prefix.size();
+	};
+	ASSERT_EQ(channel->receive_data(1u, take).transferred_count, 1u);
+	ASSERT_TRUE(data_transferred(channel, &records[1]));
+	channel->yield_receive();
+	ASSERT_TRUE(channel->receive_ready());
+	ASSERT_EQ(channel->receive_data(1u, take).transferred_count, 1u);
+	EXPECT_EQ(index, records.size());
+	channel->yield_receive();
+	EXPECT_FALSE(channel->receive_ready());
+}
+
 /** @brief Preserve FIFO ownership and advance only successful DATA operations. */
 TEST(boundary_epoch_channel, data_fifo_backpressure_and_sequences_conserve_every_record)
 {
@@ -889,10 +986,10 @@ TEST(boundary_epoch_channel, data_fifo_backpressure_and_sequences_conserve_every
 	for (std::size_t index = 0; index < 4u; ++index) {
 		packet_record *received = nullptr;
 		uint64_t sequence_during_admission = UINT64_MAX;
-		const auto result = channel->receive_data(1u, [&](packet_record *value) noexcept {
-			received = value;
+		const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+			received = prefix[0];
 			sequence_during_admission = channel->data_dequeued_sequence();
-			return true;
+			return prefix.size();
 		});
 		EXPECT_FALSE(result.sequence_exhausted);
 		EXPECT_EQ(result.transferred_count, 1u);
@@ -932,17 +1029,18 @@ TEST(boundary_epoch_channel, counted_prefixes_preserve_refusal_and_packet_attemp
 	EXPECT_EQ(sender.data_enqueued_sequence, 4u);
 	EXPECT_EQ(sender.data_backpressure_events, 4u);
 	std::size_t attempts = 0u;
-	const auto zero = channel->receive_data(0u, [&](packet_record *) noexcept {
+	const auto zero = channel->receive_data(0u, [&](const auto &prefix) noexcept {
 		++attempts;
-		return true;
+		return prefix.size();
 	});
 	EXPECT_EQ(zero.transferred_count, 0u);
 	EXPECT_EQ(attempts, 0u);
 	packet_record *refused = nullptr;
-	const auto refusal = channel->receive_data(4u, [&](packet_record *record) noexcept {
-		refused = record;
+	const auto refusal = channel->receive_data(4u, [&](const auto &prefix) noexcept {
+		EXPECT_EQ(prefix.size(), 4u);
+		refused = prefix[0];
 		++attempts;
-		return false;
+		return std::size_t{0};
 	});
 	EXPECT_EQ(refusal.transferred_count, 0u);
 	EXPECT_EQ(attempts, 1u);
@@ -951,25 +1049,31 @@ TEST(boundary_epoch_channel, counted_prefixes_preserve_refusal_and_packet_attemp
 	std::array<packet_record *, 6> received{};
 	std::size_t accepted = 0u;
 	bool sequence_waited_for_prefix = true;
-	const auto partial = channel->receive_data(4u, [&](packet_record *record) noexcept {
+	const auto partial = channel->receive_data(4u, [&](const auto &prefix) noexcept {
+		++attempts;
+		EXPECT_EQ(prefix.size(), 4u);
 		sequence_waited_for_prefix = sequence_waited_for_prefix && channel->data_dequeued_sequence() == 0u;
-		if (accepted == 2u) {
-			refused = record;
-			return false;
-		}
-		received[accepted++] = record;
-		return true;
+		received[accepted++] = prefix[0];
+		received[accepted++] = prefix[1];
+		refused = prefix[2];
+		return std::size_t{2};
 	});
+	EXPECT_EQ(attempts, 2u);
 	EXPECT_FALSE(partial.sequence_exhausted);
 	EXPECT_EQ(partial.transferred_count, 2u);
 	EXPECT_EQ(refused, &records[2]);
 	EXPECT_EQ(channel->data_dequeued_sequence(), 2u);
 	EXPECT_EQ(channel->try_send_data(std::span(offered).last(2u)).transferred_count, 2u);
-	const auto remainder = channel->receive_data(4u, [&](packet_record *record) noexcept {
+	const auto remainder = channel->receive_data(4u, [&](const auto &prefix) noexcept {
+		++attempts;
 		sequence_waited_for_prefix = sequence_waited_for_prefix && channel->data_dequeued_sequence() == 2u;
-		received[accepted++] = record;
-		return true;
+		EXPECT_EQ(prefix[0], refused);
+		for (std::size_t i = 0; i < prefix.size(); ++i) {
+			received[accepted++] = prefix[i];
+		}
+		return prefix.size();
 	});
+	EXPECT_EQ(attempts, 3u);
 	EXPECT_FALSE(remainder.sequence_exhausted);
 	EXPECT_EQ(remainder.transferred_count, 4u);
 	EXPECT_EQ(accepted, offered.size());
@@ -1009,11 +1113,11 @@ TEST(boundary_epoch_channel, worker_credit_transfer_brackets_successful_sequence
 
 	packet_record *received = nullptr;
 	uint64_t sequence_after_credit = UINT64_MAX;
-	const auto result = channel->receive_data(1u, [&](packet_record *value) noexcept {
-		receiver->acquire(value->metadata.epoch);
-		received = value;
+	const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+		receiver->acquire(prefix[0]->metadata.epoch);
+		received = prefix[0];
 		sequence_after_credit = channel->data_dequeued_sequence();
-		return true;
+		return prefix.size();
 	});
 	EXPECT_FALSE(result.sequence_exhausted);
 	EXPECT_EQ(result.transferred_count, 1u);
@@ -1193,12 +1297,14 @@ TEST(boundary_epoch_channel, concurrent_data_transfer_and_observation_preserve_e
 	std::thread receiver([&]() {
 		std::size_t count = 0u;
 		while (count < records.size()) {
-			const auto result = channel->receive_data(64u, [&](packet_record *record) noexcept {
-				if (record != &records[count]) {
-					observation_failed.store(true, std::memory_order_release);
+			const auto result = channel->receive_data(64u, [&](const auto &prefix) noexcept {
+				for (std::size_t i = 0; i < prefix.size(); ++i) {
+					if (count >= records.size() || prefix[i] != &records[count]) {
+						observation_failed.store(true, std::memory_order_release);
+					}
+					++count;
 				}
-				++count;
-				return true;
+				return prefix.size();
 			});
 			if (result.sequence_exhausted) {
 				std::terminate();
@@ -1283,9 +1389,9 @@ TEST(boundary_epoch_channel, fan_in_channels_keep_independent_sequence_and_contr
 	EXPECT_EQ(cut, (boundary_epoch_cut{11u, 1u}));
 	packet_record *received = nullptr;
 	for (auto *channel : {left.channel.get(), right.channel.get()}) {
-		const auto result = channel->receive_data(1u, [&](packet_record *record) noexcept {
-			received = record;
-			return true;
+		const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+			received = prefix[0];
+			return prefix.size();
 		});
 		EXPECT_FALSE(result.sequence_exhausted);
 		EXPECT_EQ(result.transferred_count, 1u);
@@ -1306,9 +1412,9 @@ TEST(boundary_epoch_channel, transfer_preserves_exact_packet_epoch_without_deriv
 	record.metadata.user_meta_valid = 1u;
 	ASSERT_TRUE(data_transferred(channel, &record));
 	packet_record *received = nullptr;
-	const auto result = channel->receive_data(1u, [&](packet_record *value) noexcept {
-		received = value;
-		return true;
+	const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+		received = prefix[0];
+		return prefix.size();
 	});
 	EXPECT_FALSE(result.sequence_exhausted);
 	EXPECT_EQ(result.transferred_count, 1u);
@@ -1333,9 +1439,9 @@ TEST(boundary_epoch_channel, sender_close_preserves_queued_data_order)
 	EXPECT_TRUE(channel->sender_closed());
 	for (auto &expected : records) {
 		packet_record *received = nullptr;
-		const auto result = channel->receive_data(1u, [&](packet_record *value) noexcept {
-			received = value;
-			return true;
+		const auto result = channel->receive_data(1u, [&](const auto &prefix) noexcept {
+			received = prefix[0];
+			return prefix.size();
 		});
 		EXPECT_FALSE(result.sequence_exhausted);
 		EXPECT_EQ(result.transferred_count, 1u);
@@ -1343,6 +1449,38 @@ TEST(boundary_epoch_channel, sender_close_preserves_queued_data_order)
 	}
 	EXPECT_TRUE(channel->empty());
 	EXPECT_DEATH(send_after_close(numa_node), "");
+}
+
+/** @brief An invalid count or out-of-offer access terminates inside the borrow, before teardown. */
+TEST(boundary_epoch_channel, admission_stays_within_the_offered_prefix)
+{
+	auto channel = make_channel(test_numa_node(), 4u);
+	ASSERT_NE(channel, nullptr);
+	std::array<packet_record, 2> records{};
+	const std::array offered{&records[0], &records[1]};
+	ASSERT_EQ(channel->try_send_data(offered).transferred_count, offered.size());
+	for (const bool overread : {false, true}) {
+		EXPECT_EXIT(
+			{
+				std::set_terminate([] { std::_Exit(86); });
+				(void)channel->receive_data(1u, [&](const auto &prefix) noexcept {
+					if (overread) {
+						(void)prefix[1];
+						std::_Exit(EXIT_SUCCESS);
+					}
+					return std::size_t{2};
+				});
+				std::_Exit(EXIT_SUCCESS);
+			},
+			::testing::ExitedWithCode(86), "");
+	}
+	const auto result = channel->receive_data(2u, [&](const auto &prefix) noexcept {
+		EXPECT_EQ(prefix[0], offered[0]);
+		EXPECT_EQ(prefix[1], offered[1]);
+		return prefix.size();
+	});
+	EXPECT_EQ(result.transferred_count, offered.size());
+	EXPECT_TRUE(channel->data_empty());
 }
 
 /** @brief Fail stop on malformed, competing, or closed transport operations. */

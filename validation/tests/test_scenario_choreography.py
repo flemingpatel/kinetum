@@ -14,47 +14,47 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from kinetum_validation.config.types import (
-    AnalysisResult,
-    BackendConfig,
+from kinetum_validation.results import AnalysisResult, PacketStats
+from kinetum_validation.config.run import BackendConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    PacketStats,
-    ProcessConfig,
-    TestConfig as ValidationConfig,
     TestType as ValidationTestType,
 )
-from kinetum_validation.engine.json_contract import PROTOCOL_FAULT_CODE_ORDER
+from kinetum_validation.evidence.transitions import PROTOCOL_FAULT_CODE_ORDER
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
-from kinetum_validation.scenarios import (
+from kinetum_validation.scenarios.commit_confirmed import (
     COMMIT_CONFIRMED_TRAFFIC_S,
     CONFIRM_TIMEOUT_MS,
     CONFIRM_TIMEOUT_ROLLBACK_MS,
-    ROLLBACK_TRAFFIC_S,
+    run_commit_confirmed_test,
+)
+from kinetum_validation.scenarios.rollback import ROLLBACK_TRAFFIC_S, run_rollback_test
+from kinetum_validation.scenarios.guardrails import (
     GUARDRAILS_TRAFFIC_S,
     GUARDRAILS_ARMING_TIMEOUT_S,
-    run_commit_confirmed_test,
     run_guardrails_test,
-    run_rollback_test,
 )
-from kinetum_validation.scenario_context import (
+from kinetum_validation.scenarios.context import (
     CONTROL_OBSERVATION_TIMEOUT_S,
     ScenarioContext,
 )
 from kinetum_validation.process import kinetumctl as control_module
-from kinetum_validation.process.guardrails_observation import (
-    GuardrailsPolicyIdentity, GuardrailsRead, parse_guardrails_json,
+from kinetum_validation.control.guardrails_observation import (
+    GuardrailsPolicyIdentity,
+    GuardrailsRead,
+    parse_guardrails_json,
 )
-from kinetum_validation.process.kinetumctl import (
+from kinetum_validation.control.mutations import (
     ActiveSnapshot,
     ApplyConfigResult,
     ConfirmResult,
-    KinetumCtl,
     RollbackResult,
     SnapshotModule,
 )
-from kinetum_validation.process.telemetry import (
+from kinetum_validation.process.kinetumctl import KinetumCtl
+from kinetum_validation.control.telemetry import (
     EpochTransactionStatsResult,
     ModuleHealthStatsResult,
     StatsResult,
@@ -414,7 +414,7 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             orchestrator._kinetumctl = control  # pylint: disable=protected-access
             live = asyncio.create_task(asyncio.Event().wait())
             try:
-                with patch("kinetum_validation.scenario_context.asyncio.sleep", new=AsyncMock()):
+                with patch("kinetum_validation.scenarios.context.asyncio.sleep", new=AsyncMock()):
                     result = await orchestrator.scenario_context().wait_for_traffic_progress(
                         before, time.monotonic() + 1.0, "fixture ingress", live,
                     )
@@ -452,9 +452,9 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             context = ValidationOrchestrator(_config(Path(directory), ValidationTestType.EPOCH)).scenario_context()
             read = AsyncMock(return_value=False)
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 monotonic=MagicMock(side_effect=[100.0, 100.0, 100.0, 101.0]),
-            ), patch("kinetum_validation.scenario_context.asyncio.sleep", new=AsyncMock()), self.assertRaisesRegex(
+            ), patch("kinetum_validation.scenarios.context.asyncio.sleep", new=AsyncMock()), self.assertRaisesRegex(
                 RuntimeError, "exhausted its observation window",
             ):
                 await context.wait_for_observation(read, bool, 101.0, "fixture readiness")
@@ -521,13 +521,13 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             context = ValidationOrchestrator(config).scenario_context()
             for window in windows:
                 with self.subTest(window=window), patch(
-                    "kinetum_validation.scenario_context.time",
+                    "kinetum_validation.scenarios.context.time",
                     monotonic=MagicMock(return_value=100.0),
                 ), patch.object(
                     ScenarioContext, "get_stats_snapshot",
                     new=AsyncMock(return_value=_stats("v1", 1, 1, 0, 0, 100)),
                 ) as invoke, patch(
-                    "kinetum_validation.scenario_context.asyncio.wait_for",
+                    "kinetum_validation.scenarios.context.asyncio.wait_for",
                     wraps=asyncio.wait_for,
                 ) as wait:
                     result = await context.get_stats_before_deadline(100.0 + window, "fixture")
@@ -542,14 +542,14 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             config = _config(Path(directory), ValidationTestType.EPOCH)
             context = ValidationOrchestrator(config).scenario_context()
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 monotonic=MagicMock(return_value=101.0),
             ), patch.object(ScenarioContext, "get_stats_snapshot", new=AsyncMock()) as invoke:
                 with self.assertRaisesRegex(RuntimeError, "deadline expired"):
                     await context.get_stats_before_deadline(100.0, "fixture")
                 invoke.assert_not_awaited()
             with patch(
-                "kinetum_validation.scenario_context.time",
+                "kinetum_validation.scenarios.context.time",
                 monotonic=MagicMock(side_effect=[100.0, 101.0]),
             ), patch.object(
                 ScenarioContext, "get_stats_snapshot",
@@ -642,12 +642,12 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 side_effect=clock.sleep,
             ), patch(
-                "kinetum_validation.scenario_context.time", new=clock,
+                "kinetum_validation.scenarios.context.time", new=clock,
             ), patch(
-                "kinetum_validation.scenarios.time", new=clock,
+                "kinetum_validation.scenarios.commit_confirmed.time", new=clock,
             ):
                 result = await run_commit_confirmed_test(orchestrator.scenario_context())
 
@@ -690,11 +690,11 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
                 orchestrator._kinetumctl = control  # pylint: disable=protected-access
                 orchestrator._traffic = traffic  # pylint: disable=protected-access
                 with patch(
-                    "kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep,
+                    "kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep,
                 ), patch(
-                    "kinetum_validation.scenario_context.time", new=clock,
+                    "kinetum_validation.scenarios.context.time", new=clock,
                 ), patch(
-                    "kinetum_validation.scenarios.time", new=clock,
+                    "kinetum_validation.scenarios.commit_confirmed.time", new=clock,
                 ):
                     result = await run_commit_confirmed_test(orchestrator.scenario_context())
                 self.assertFalse(result.passed)
@@ -764,9 +764,9 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
                 )
                 with (
                     patch.object(control, "apply_config_with_confirm", new=AsyncMock(side_effect=slow_apply)) as apply,
-                    patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep),
-                    patch("kinetum_validation.scenario_context.time", new=clock),
-                    patch("kinetum_validation.scenarios.time", new=clock),
+                    patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep),
+                    patch("kinetum_validation.scenarios.context.time", new=clock),
+                    patch("kinetum_validation.scenarios.commit_confirmed.time", new=clock),
                 ):
                     result = await run_commit_confirmed_test(orchestrator.scenario_context())
                 self.assertTrue(result.passed, result.message)
@@ -831,9 +831,9 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
                 orchestrator._traffic = traffic  # pylint: disable=protected-access
                 orchestrator.artifacts.write_transition_metrics = MagicMock()
                 with (
-                    patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep),
-                    patch("kinetum_validation.scenario_context.time", new=clock),
-                    patch("kinetum_validation.scenarios.time", new=clock),
+                    patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep),
+                    patch("kinetum_validation.scenarios.context.time", new=clock),
+                    patch("kinetum_validation.scenarios.commit_confirmed.time", new=clock),
                 ):
                     result = await run_commit_confirmed_test(orchestrator.scenario_context())
                 self.assertFalse(result.passed)
@@ -886,10 +886,10 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
                     patch.object(
                         control, "apply_config_with_confirm", new=AsyncMock(side_effect=apply_with_pending_phase),
                     ),
-                    patch("kinetum_validation.scenarios.COMMIT_CONFIRMED_TRAFFIC_S", 0.3),
-                    patch("kinetum_validation.scenario_context.asyncio.sleep", side_effect=clock.sleep),
-                    patch("kinetum_validation.scenario_context.time", new=clock),
-                    patch("kinetum_validation.scenarios.time", new=clock),
+                    patch("kinetum_validation.scenarios.commit_confirmed.COMMIT_CONFIRMED_TRAFFIC_S", 0.3),
+                    patch("kinetum_validation.scenarios.context.asyncio.sleep", side_effect=clock.sleep),
+                    patch("kinetum_validation.scenarios.context.time", new=clock),
+                    patch("kinetum_validation.scenarios.commit_confirmed.time", new=clock),
                 ):
                     result = await asyncio.wait_for(
                         run_commit_confirmed_test(orchestrator.scenario_context()), timeout=2.0,
@@ -984,7 +984,7 @@ class TestScenarioChoreography(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch(
-                "kinetum_validation.scenario_context.asyncio.sleep",
+                "kinetum_validation.scenarios.context.asyncio.sleep",
                 new=AsyncMock(),
             ):
                 result = await run_rollback_test(orchestrator.scenario_context())  # pylint: disable=protected-access

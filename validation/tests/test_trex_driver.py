@@ -8,14 +8,14 @@ not silently produce misleading artifacts.
 
 import asyncio
 import ast
-import contextlib
+import base64
+import inspect
+import shlex
 import copy
 import json
 import math
 import os
-import sys
 import tempfile
-import time
 import unittest
 from dataclasses import replace
 from functools import partial
@@ -23,26 +23,31 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from kinetum_validation.config.types import (
+from kinetum_validation.config.run import (
     BackendConfig,
+    PacketConfig,
+    ProcessConfig,
+    TestConfig as ValidationConfig,
+    TrafficEndpointConfig,
+)
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    PacketConfig,
-    ProcessConfig,
-    StatsValidationResult,
-    TestConfig as ValidationConfig,
     TestType as ValidationTestType,
-    TrafficEndpointConfig,
 )
+from kinetum_validation.results import StatsValidationResult
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
 
-from kinetum_validation.engine.json_contract import JsonContractError
+from kinetum_validation.json_fields import JsonContractError
 from kinetum_validation.process.kinetumctl import KinetumCtl
-from kinetum_validation.traffic import trex as trex_module
-from kinetum_validation.traffic.trex import TRexTrafficDriver
-from kinetum_validation.traffic.trex_protocol import (
-    TRexRemoteFailure, generation_flow_expected_tx, generation_pgid_layout, require_port_counters,
+from kinetum_validation.traffic.trex import driver as trex_module, endpoint, transport
+from kinetum_validation.traffic.trex.driver import TRexTrafficDriver
+from kinetum_validation.traffic.trex.protocol import (
+    TRexRemoteFailure,
+    generation_flow_expected_tx,
+    generation_pgid_layout,
+    require_port_counters,
     require_trex_capacity,
 )
 from tests.epoch_load_fixtures import load_snapshot, load_topology
@@ -113,7 +118,7 @@ def _remote_helper(name, *dependencies):
         """Convert endpoint fail-stop into a local test exception."""
         raise RuntimeError(f"{code}: {message}")
 
-    module = ast.parse(trex_module._REMOTE_TREX_SCRIPT)  # pylint: disable=protected-access
+    module = ast.parse(transport.endpoint_source())
     functions = {
         node.name: node for node in module.body if isinstance(node, ast.FunctionDef)
     }
@@ -129,43 +134,6 @@ def _remote_helper(name, *dependencies):
     return namespace[name]
 
 
-def _remote_action_execution(action: str) -> str:
-    """Return the sole client-owning execution block for one remote action."""
-    script = trex_module._REMOTE_TREX_SCRIPT  # pylint: disable=protected-access
-    module = ast.parse(script)
-    if action == "run":
-        admission = ast.parse('action not in {"run", "minimum_frame"}', mode="eval").body
-        for node in module.body:
-            if not isinstance(node, ast.Try):
-                continue
-            for index, statement in enumerate(node.body):
-                if isinstance(statement, ast.If) and ast.dump(statement.test) == ast.dump(admission):
-                    return ast.unparse(ast.Module(body=node.body[index + 1:], type_ignores=[]))
-        raise AssertionError("ordinary remote run has no execution owner")
-    matches = []
-    for node in ast.walk(module):
-        if not isinstance(node, ast.If):
-            continue
-        comparison = node.test
-        if not (
-            isinstance(comparison, ast.Compare)
-            and isinstance(comparison.left, ast.Name)
-            and comparison.left.id == "action"
-            and len(comparison.ops) == 1
-            and isinstance(comparison.ops[0], ast.Eq)
-            and len(comparison.comparators) == 1
-            and isinstance(comparison.comparators[0], ast.Constant)
-            and comparison.comparators[0].value == action
-        ):
-            continue
-        segment = ast.get_source_segment(script, node)
-        if segment is not None and "client." in segment:
-            matches.append(segment)
-    if len(matches) != 1:
-        raise AssertionError(f"remote action {action} has no sole execution owner")
-    return matches[0]
-
-
 def _execute_remote_action(client, spec, monotonic, wall_time):
     """Execute the owned endpoint action against exact clock sequences and TRex observations."""
     def fail(message, code=1):
@@ -178,42 +146,12 @@ def _execute_remote_action(client, spec, monotonic, wall_time):
             raise AssertionError('traffic wait changed its client owner')
         client.wait_on_traffic(ports=ports, timeout=timeout)
 
-    script = trex_module._REMOTE_TREX_SCRIPT  # pylint: disable=protected-access
-    functions = ast.Module(
-        body=[node for node in ast.parse(script).body if isinstance(node, ast.FunctionDef)],
-        type_ignores=[],
-    )
-    namespace = {
-        "contextlib": contextlib,
-        "json": json,
-        "math": math,
-        "sys": sys,
-        "os": os,
-        "time": MagicMock(),
-        "client": client,
-        "spec": spec,
-        "action": spec["action"],
-        "ports": spec["ports"],
-        "egress_ports": spec["egress_ports"],
-        "ingress_streams": spec["ingress_streams"],
-        "promisc_ports": [],
-        "CAPABILITY_TEXT_BYTES": 128,
-        "RX_CAPABILITY_LIMIT": 16,
-    }
-    if spec["action"] in {"generation_start", "generation_finish"}:
-        namespace["generation_layout"] = generation_pgid_layout(len(spec["ingress_streams"]), spec["num_flows"])
-    exec(compile(functions, "<remote_trex_functions>", "exec"), namespace)  # pylint: disable=exec-used
-    namespace["time"].monotonic.side_effect = monotonic
-    namespace["time"].time.side_effect = wall_time
-    namespace["emit"] = MagicMock()
-    namespace["fail"] = fail
-    namespace["build_generation_stream"] = MagicMock()
-    namespace["build_stream"] = MagicMock()
-    # Counter fixtures supply completed traffic; pipe cancellation has its own
-    # process-level tests and must not consume this fixture's observation clock.
-    namespace["wait_for_traffic"] = completed_wait
-    exec(_remote_action_execution(spec["action"]), namespace)  # pylint: disable=exec-used
-    return namespace["emit"].call_args.args[0]
+    with patch.object(endpoint, "time") as clock, patch.object(endpoint, "build_generation_stream"), \
+            patch.object(endpoint, "build_stream"), patch.object(endpoint, "fail", side_effect=fail), \
+            patch.object(endpoint, "wait_for_traffic", side_effect=completed_wait):
+        clock.monotonic.side_effect = monotonic
+        clock.time.side_effect = wall_time
+        return endpoint.dispatch(client, endpoint.PortClaim(), spec, {})
 
 
 def _counter_client(counters, stats):
@@ -228,6 +166,7 @@ def _counter_client(counters, stats):
     client.get_stats.return_value = stats
     client.add_streams.return_value = [1, 2]
     client.get_server_version.return_value = {"version": TREX_IDENTITY["version"], "mode": "STL"}
+    client.get_server_system_info.return_value = {"dp_core_count_per_port": 2}
     client.get_port_info.return_value = native_trex_port_info(TREX_IDENTITY)
     return client
 
@@ -978,34 +917,24 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_minimum_frame_reuses_port_reset_and_common_exit(self):
         """Completion and interruption retire the same selected ports through the existing endpoint finally."""
-        endpoint = ast.parse(trex_module._REMOTE_TREX_SCRIPT)  # pylint: disable=protected-access
-        owner, = [node for node in endpoint.body if isinstance(node, ast.Try) and node.finalbody
-                  and "client.disconnect" in ast.unparse(node.finalbody[0])]
-        acquire, = [node for node in endpoint.body if isinstance(node, ast.FunctionDef)
-                    and node.name == "acquire_ports"]
-        operations = compile(ast.Module(body=[acquire, owner], type_ignores=[]), "<owned TRex action>", "exec")
         for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
                 client = MagicMock()
                 client.get_acquired_ports.return_value = [0, 1]
-
-                def fail(_message, code):
-                    """Use SystemExit so the real endpoint's shared finally runs."""
-                    raise SystemExit(code)
-
-                action = MagicMock(side_effect=InterruptedError() if interrupted else None, return_value={})
-                ns = {
-                    "client": None, "STLClient": MagicMock(return_value=client), "action": "minimum_frame",
-                    "spec": {"ports": [0, 1], "egress_ports": [1], "trex_server": "localhost",
-                             "pps": 1000, "duration_s": 7, "capture": True},
-                    "ingress": 0, "frames": [], "promisc_ports": [], "mutation_attempted": False,
-                    "release_ports_on_exit": True, "check_cancellation": MagicMock(), "connect_client": MagicMock(),
-                    "contextlib": contextlib, "sys": sys, "minimum_frame_run": action,
-                    "admit_instrument": MagicMock(return_value={}), "emit": partial(fail, code=0), "fail": fail,
-                }
-                with self.assertRaises(SystemExit) as completed:
-                    exec(operations, ns)  # pylint: disable=exec-used
-                self.assertEqual(completed.exception.code, 130 if interrupted else 0)
+                spec = {"action": "minimum_frame", "ports": [0, 1], "egress_ports": [1], "trex_server": "localhost",
+                        "pps": 1000, "duration_s": 7, "capture": True, "ingress_port": 0}
+                with patch.object(endpoint, "trex_api") as api, patch.object(endpoint, "check_cancellation"), \
+                        patch.object(endpoint, "connect_client"), patch.object(endpoint, "admit_instrument"), \
+                        patch.object(endpoint, "minimum_frame_run", return_value={}) as action:
+                    api.return_value.STLClient.return_value = client
+                    owner = endpoint.PortClaim()
+                    if interrupted:
+                        action.side_effect = InterruptedError()
+                        with self.assertRaises(InterruptedError):
+                            endpoint.execute(spec, {"frames": []}, owner)
+                    else:
+                        self.assertTrue(endpoint.execute(spec, {"frames": []}, owner)["ok"])
+                    self.assertTrue(owner.attempted)
                 client.acquire.assert_called_once_with(ports=[0, 1], force=True)
                 client.reset.assert_called_once_with(ports=[0, 1])
                 self.assertEqual(client.mock_calls[-4:], [
@@ -1013,9 +942,31 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                     call.release(ports=[0, 1]), call.disconnect(stop_traffic=False, release_ports=False),
                 ])
 
+    def test_udp_exchange_wait_uses_its_own_capture_and_one_deadline(self):
+        """A complete capture returns promptly. Partial progress never renews the exchange deadline."""
+        wait = _remote_helper("wait_for_exchange", "exact_int")
+        client, clock, cancel = MagicMock(), MagicMock(), MagicMock()
+        wait.__globals__.update({"time": clock, "EXCHANGE_TIMEOUT_S": 2.0, "check_cancellation": cancel})
+        clock.monotonic.side_effect = [10.0, 10.0, 10.01]
+        client.get_capture_status.side_effect = [{5: {"count": 2}, 17: {"count": 0}}, {17: {"count": 2}}]
+        wait(client, 17, 2)
+        cancel.assert_called_once_with(0.01)
+
+        cancel.reset_mock()
+        clock.monotonic.side_effect = [10.0, 11.995, 12.0]
+        client.get_capture_status.side_effect = [{17: {"count": 0}}, {17: {"count": 1}}]
+        wait(client, 17, 2)
+        cancel.assert_called_once()
+        self.assertAlmostEqual(cancel.call_args.args[0], 0.005)
+        for status in ({}, {17: {"count": True}}, {17: {"count": 4}}):
+            with self.subTest(status=status), self.assertRaises(RuntimeError):
+                clock.monotonic.side_effect = [10.0]
+                client.get_capture_status.side_effect = [status]
+                wait(client, 17, 2)
+
     def test_udp_capture_retires_before_service_mode_on_success_and_failure(self):
         """Endpoint send failures and cancellation still retire the exact capture before service mode."""
-        exchange = _remote_helper("exchange_udp")
+        exchange = _remote_helper("exchange_udp", "wait_for_exchange", "exact_int")
         ingress = {"port_id": 0, "src_mac": "00:11:22:33:44:55", "dst_mac": "00:11:22:33:44:66"}
         frame = bytes.fromhex("001122334455024b4e4154000800") + b"packet"
 
@@ -1030,6 +981,7 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                 events = []
                 client = MagicMock()
                 client.start_capture.return_value = {"id": 17}
+                client.get_capture_status.return_value = {17: {"count": 1}}
                 client.push_packets.side_effect = failure
                 client.service_mode.return_value.__exit__.side_effect = (
                     lambda *_, events=events: events.append("service exit")
@@ -1038,14 +990,15 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                 client.stop_capture.side_effect = partial(stop_capture, events)
                 ethernet = MagicMock()
                 exchange.__globals__.update({
-                    "ports": [0, 1, 2], "Ether": ethernet, "Raw": MagicMock(),
-                    "time": MagicMock(), "EXCHANGE_TIMEOUT_S": 2.0, "EXCHANGE_BYTE_CAPACITY": 256,
+                    "trex_api": MagicMock(return_value=MagicMock(Ether=ethernet)),
+                    "time": SimpleNamespace(monotonic=lambda: 0.0),
+                    "EXCHANGE_TIMEOUT_S": 2.0, "EXCHANGE_BYTE_CAPACITY": 256,
                 })
                 if failure is None:
-                    self.assertEqual(exchange(client, ingress, [b"packet"], b"m" * 16, [2]), [frame.hex()])
+                    self.assertEqual(exchange(client, ingress, [b"packet"], b"m" * 16, [2], [0, 1, 2]), [frame.hex()])
                 else:
                     with self.assertRaises(type(failure)):
-                        exchange(client, ingress, [b"packet"], b"m" * 16, [2])
+                        exchange(client, ingress, [b"packet"], b"m" * 16, [2], [0, 1, 2])
                 ethernet.assert_called_once_with(src=ingress["src_mac"], dst=ingress["dst_mac"], type=0x0800)
                 self.assertEqual(events, ["capture retired", "service exit"])
                 client.service_mode.assert_called_once_with(ports=[0, 1, 2])
@@ -1135,7 +1088,7 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                     remote(invalid, [0, 1])
 
     def test_stream_action_receipts_preserve_port_membership_and_identity(self):
-        """Resume and pause cannot exchange IDs between ports or return a flattened list."""
+        """Claim the whole circuit, but resume and pause only the exact streams on each ingress."""
         driver = _CapturingTRexDriver()
         rows = {
             "0": {"initial": [1], "next": [2]},
@@ -1159,17 +1112,10 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                     request["generation_stream_ids"] = copy.deepcopy(rows)
                     driver._validate_remote_request(request)  # pylint: disable=protected-access
                     client = MagicMock(spec=["acquire", "resume_streams", "pause_streams"])
-                    emit = MagicMock()
-                    exec(  # pylint: disable=exec-used
-                        _remote_action_execution(action),
-                        {
-                            "action": action, "spec": request, "ports": [0, 1],
-                            "client": client, "emit": emit, "contextlib": contextlib,
-                            "sys": sys, "time": time,
-                            "acquire_ports": _remote_helper("acquire_ports"),
-                        },
-                    )
-                    client.acquire.assert_called_once_with(ports=[0, 1], force=True)
+                    owner = endpoint.PortClaim()
+                    reply = endpoint.dispatch(client, owner, request, {})
+                    self.assertFalse(owner.release)
+                    client.acquire.assert_called_once_with(ports=[0, 1, 2], force=True)
                     active_method, inactive_method = (
                         (client.resume_streams, client.pause_streams)
                         if action == "generation_resume_next"
@@ -1180,8 +1126,6 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                         [call(0, exact["0"]), call(1, exact["1"])],
                     )
                     inactive_method.assert_not_called()
-                    emit.assert_called_once()
-                    reply = emit.call_args.args[0]
                     self.assertEqual(reply[field], exact)
                     driver._validate_remote_success(reply, action, request)  # pylint: disable=protected-access
                     for invalid in [
@@ -1432,15 +1376,15 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
         self.assertEqual(driver.specs[0]["num_flows"], 4)
 
-        oversized = driver._generation_run_spec(  # pylint: disable=protected-access
-            PacketConfig(num_flows=65535 - 10000 + 1),
-            15.0,
-            1,
-            2,
-        )
-        oversized["action"] = "generation_start"
-        with self.assertRaisesRegex(RuntimeError, "bounded JSON result"):
-            driver._validate_remote_request(oversized)  # pylint: disable=protected-access
+        # The first case fits compact endpoint JSON but exceeds the retained sidecar bound.
+        for flows in (10000, 65535 - 10000 + 1):
+            with self.subTest(flows=flows):
+                oversized = driver._generation_run_spec(  # pylint: disable=protected-access
+                    PacketConfig(num_flows=flows), 15.0, 1, 2,
+                )
+                oversized["action"] = "generation_start"
+                with self.assertRaisesRegex(RuntimeError, "bounded JSON result"):
+                    driver._validate_remote_request(oversized)  # pylint: disable=protected-access
 
     def test_sender_cancel_terminates_remote_action(self):
         """TRex sender cancel should request remote subprocess termination."""
@@ -1523,12 +1467,14 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
                         expected = asyncio.CancelledError if mode == 'wait' else RuntimeError
                         with self.assertRaises(expected):
                             await task
-                        if minimum:
-                            if mode == 'wait':
+                        if mode == 'wait':
+                            await driver.teardown()
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "retirement is unproved"):
                                 await driver.teardown()
-                            else:
-                                with self.assertRaisesRegex(RuntimeError, "retirement is unproved"):
-                                    await driver.teardown()
+                            with self.assertRaisesRegex(RuntimeError, "retirement is unproved"):
+                                await driver.run_remote_traffic(PacketConfig(pps=10), 1.0, 'standard', 0)
+                            self.assertEqual(len(processes), 1)
                     self.assertIsNone(driver._remote_proc)  # pylint: disable=protected-access
                 finally:
                     if not task.done():
@@ -1595,7 +1541,7 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_remote_runner_uses_pgid_flow_stats_for_generation_evidence(self):
         """Generation-overlap runs rely on TRex PGID counters."""
-        script = trex_module._REMOTE_TREX_SCRIPT  # pylint: disable=protected-access
+        script = transport.endpoint_source()
 
         self.assertIn("STLFlowStats(pg_id=int(pg_id))", script)
         self.assertIn("start_paused=True", script)
@@ -1625,8 +1571,8 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_remote_runner_preserves_generation_stats_across_reconnects(self):
         """PGIDs are read before stop retires their receive filters."""
-        script = trex_module._REMOTE_TREX_SCRIPT  # pylint: disable=protected-access
-        finish_block = _remote_action_execution("generation_finish")
+        script = transport.endpoint_source()
+        finish_block = inspect.getsource(endpoint.finish_generation)
 
         self.assertIn("_on_connect_clear_stats", script)
         self.assertIn("client.pause_streams(port_id, port_next_ids)", finish_block)
@@ -1641,7 +1587,7 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_remote_runner_uses_pgid_totals_for_generation_result_counts(self):
         """Generation results retain PGID totals and independent port deltas."""
-        finish_block = _remote_action_execution("generation_finish")
+        finish_block = inspect.getsource(endpoint.finish_generation)
 
         self.assertIn("port_tx_count = sum(", finish_block)
         self.assertIn("port_rx_count = sum(", finish_block)
@@ -1653,6 +1599,29 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
             finish_block.index("tx_by_generation, rx_by_generation, by_pg_id"),
             finish_block.index("tx_count = sum(tx_by_generation.values())"),
         )
+
+    def test_generation_staggers_whole_flows_on_each_port(self):
+        """Both tags use the same rate, sender and first-packet offset for a given flow."""
+        driver = _CapturingTRexDriver()
+        packet = PacketConfig(pps=1000, num_flows=4)
+        spec = driver._generation_run_spec(packet, 30.0, 1, 2)  # pylint: disable=protected-access
+        client = _counter_client(PORT_COUNTER_BASELINE, {})
+        with patch.object(endpoint, "trex_api") as library, patch.object(endpoint, "build_packet"):
+            api = library.return_value
+            api.STLStream.side_effect = dict
+            api.STLTXCont.side_effect = dict
+            endpoint.start_generation(client, endpoint.PortClaim(), spec)
+        self.assertEqual(client.add_streams.call_count, 8)
+        for index, added in enumerate(client.add_streams.call_args_list):
+            port, flow = divmod(index, 4)
+            self.assertEqual(added.kwargs["ports"], [port])
+            initial, following = added.args[0]
+            self.assertFalse(initial["start_paused"])
+            self.assertTrue(following["start_paused"])
+            for stream in (initial, following):
+                self.assertEqual(stream["mode"]["pps"], 125)
+                self.assertEqual(stream["core_id"], flow % 2)
+                self.assertEqual(stream["isg"], 2000 * flow)
 
     def test_remote_generation_retains_absolute_baseline_across_clients(self):
         """Previous traffic and errors do not enter a reconnected epoch session."""
@@ -1894,10 +1863,8 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_generation_session_starts_without_trex_duration(self):
         """Generation sessions allow TRex pause/resume stream control."""
-        script = trex_module._REMOTE_TREX_SCRIPT  # pylint: disable=protected-access
-        start = script.index("if action == \"generation_start\":")
-        end = script.index("if action == \"generation_resume_next\":")
-        generation_start_block = script[start:end]
+        script = transport.endpoint_source()
+        generation_start_block = inspect.getsource(endpoint.start_generation)
 
         self.assertIn(
             "client.start(ports=ingress_ports, force=True)",
@@ -2023,20 +1990,12 @@ class TestTRexTrafficDriver(unittest.TestCase):  # pylint: disable=too-many-publ
 
     def test_remote_shell_command_quotes_python_bootstrap(self):
         """OpenSSH remote commands must survive the endpoint shell boundary."""
-        driver = TRexTrafficDriver(_trex_config())
-
-        command = driver._remote_shell_command([  # pylint: disable=protected-access
-            "/usr/bin/python3",
-            "-I",
-            "-c",
-            trex_module._REMOTE_BOOTSTRAP,  # pylint: disable=protected-access
-            "script payload",
-            '{"action":"probe"}',
-        ])
-
-        self.assertIn("/usr/bin/python3 -I -c 'import base64,sys;", command)
-        self.assertIn("'script payload'", command)
-        self.assertIn('\'{"action":"probe"}\'', command)
+        arguments = shlex.split(transport.remote_command("/usr/bin/python3"))
+        self.assertEqual(arguments[:3], ["/usr/bin/python3", "-I", "-c"])
+        self.assertEqual(len(arguments), 5)
+        source = base64.b64decode(arguments[4], validate=True).decode("utf-8")
+        self.assertEqual(source, transport.endpoint_source())
+        compile(source, "<TRex endpoint>", "exec")
 
     def test_remote_stdout_is_one_strict_json_object(self):
         """Prefix noise, duplicate keys, and scalar roots reject."""

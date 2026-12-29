@@ -58,7 +58,7 @@ namespace
 	};
 }
 
-/** @brief Build empty metadata independently of the production reset helper, including padding. */
+/** @return Expected empty metadata, including padding, independent of the production reset helper. */
 [[nodiscard]] packet_private expected_empty_metadata() noexcept
 {
 	packet_private result;
@@ -110,7 +110,10 @@ return_rejection_evidence rejection;  ///< Process-local child observation, neve
 	std::_Exit(86);
 }
 
-/** @brief Apply one malformed return only after establishing and snapshotting exact live ownership. */
+/**
+ * @brief Snapshot live ownership before submitting a malformed return.
+ * @param fault Violation to inject into the returned prefix.
+ */
 [[noreturn]] void reject_return(std::string_view fault)
 {
 	std::set_terminate(&check_return_rejection);
@@ -246,7 +249,8 @@ TEST(packet_record, layout_and_operation_roles_are_exact)
 	EXPECT_EQ(offsetof(packet_rx_burst_operations, receive_burst), 8u);
 	EXPECT_EQ(offsetof(packet_rx_burst_operations, maximum_burst), 16u);
 	EXPECT_EQ(offsetof(packet_rx_burst_operations, logical_port), 18u);
-	EXPECT_EQ(offsetof(packet_rx_burst_operations, padding), 20u);
+	EXPECT_EQ(offsetof(packet_rx_burst_operations, request_multiple), 20u);
+	EXPECT_EQ(offsetof(packet_rx_burst_operations, padding), 22u);
 	EXPECT_EQ(sizeof(packet_tx_burst_operations), 64u);
 	EXPECT_EQ(offsetof(packet_tx_burst_operations, state), 0u);
 	EXPECT_EQ(offsetof(packet_tx_burst_operations, transmit_burst), 8u);

@@ -26,6 +26,7 @@
  */
 
 #include "src/gluon/gluon_planner.hpp"
+#include "src/modules/builtin_modules.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -80,19 +81,9 @@ constexpr std::string_view PLANNING_ALGORITHM = "linear_dp_v2";
  */
 constexpr int MAX_REGIONS = 256;
 
-// Default stage weights for planner cost modeling.
-// These are relative cost units, not measured CPU cycles.
-//
-// Module conformance model:
-// - Platform mechanism stages (RX, TX, PARSE) have fixed weights
-// - All policy stages use STAGE_KIND_MODULE with weight from module_id
-// - Built-in modules (kinetum.acl, kinetum.nat44, kinetum.qos) have known weights
-// - Custom modules default to WEIGHT_MODULE_DEFAULT
+// Relative planning costs. Module declarations provide their own default weights.
 constexpr uint64_t WEIGHT_RX_TX = 0;	       ///< Partition endpoints contribute no modeled stage cost.
 constexpr uint64_t WEIGHT_PARSE = 1;	       ///< Baseline parser cost unit.
-constexpr uint64_t WEIGHT_MODULE_ACL = 3;      ///< ACL rule-evaluation cost heuristic.
-constexpr uint64_t WEIGHT_MODULE_NAT = 4;      ///< NAT session-lookup and checksum cost heuristic.
-constexpr uint64_t WEIGHT_MODULE_QOS = 3;      ///< QoS flow-policer cost heuristic.
 constexpr uint64_t WEIGHT_MODULE_DEFAULT = 5;  ///< Generic admitted-module cost heuristic.
 
 }  // namespace
@@ -113,17 +104,8 @@ uint64_t default_stage_weight(const kinetum::axiom::v1::Stage &stage) noexcept
 		if (!stage.has_module() || stage.module().module_id().empty()) {
 			std::terminate();
 		}
-		const std::string &module_id = stage.module().module_id();
-		if (module_id == "kinetum.acl") {
-			return WEIGHT_MODULE_ACL;
-		}
-		if (module_id == "kinetum.nat44") {
-			return WEIGHT_MODULE_NAT;
-		}
-		if (module_id == "kinetum.qos") {
-			return WEIGHT_MODULE_QOS;
-		}
-		return WEIGHT_MODULE_DEFAULT;
+		const auto *declaration = kinetum::modules::find_builtin(stage.module().module_id());
+		return declaration == nullptr ? WEIGHT_MODULE_DEFAULT : declaration->weight;
 	}
 	case kinetum::axiom::v1::STAGE_KIND_UNSPECIFIED:
 	case kinetum::axiom::v1::StageKind_INT_MIN_SENTINEL_DO_NOT_USE_:
@@ -736,7 +718,8 @@ status_or<DeploymentPlan> plan_impl(const kinetum::axiom::v1::Pipeline &pipeline
 	    !placement_status.is_ok()) {
 		return placement_status;
 	}
-	if (const auto boundary_status = lower_boundary_topology(plan); !boundary_status.is_ok()) {
+	if (const auto boundary_status = lower_boundary_topology(plan, opt.deployment_bindings);
+	    !boundary_status.is_ok()) {
 		return boundary_status;
 	}
 	if (const auto transition_status = lower_transition_plan(plan); !transition_status.is_ok()) {

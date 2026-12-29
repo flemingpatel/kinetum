@@ -10,21 +10,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from kinetum_validation import nat_exchange
-from kinetum_validation.config.types import (
-    BackendConfig,
-    BackendType,
-    DEPLOYMENT_SPECS,
-    DeploymentMode,
-    ProcessConfig,
-    StreamTopologyProfile,
-    TestConfig as ValidationConfig,
-)
-from kinetum_validation.engine.plan_metadata import PlanModuleContextDomainMetadata
-from kinetum_validation.process.kinetumctl import ActiveSnapshot, SnapshotModule
-from kinetum_validation.scenario_context import ScenarioContext
+from kinetum_validation.evidence import nat_exchange
+from kinetum_validation.scenarios.nat_exchange import run_nat_exchange
+from kinetum_validation.config.run import BackendConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import BackendType, DEPLOYMENT_SPECS, DeploymentMode, StreamTopologyProfile
+from kinetum_validation.plan_metadata import PlanModuleContextDomainMetadata
+from kinetum_validation.control.mutations import ActiveSnapshot, SnapshotModule
+from kinetum_validation.scenarios.context import ScenarioContext
 from kinetum_validation.traffic.base import validate_udp_exchange
-from kinetum_validation.traffic import native_tap
+from kinetum_validation.traffic.tap import driver as native_tap
 from kinetum_validation.traffic.udp import internet_checksum
 
 
@@ -56,7 +50,7 @@ class _PacketPeer:
         self.ingresses.append(ingress)
         frames = []
         for encoded in packets:
-            packet = nat_exchange._decode_frame(_ETHERNET + encoded)  # pylint: disable=protected-access
+            packet = nat_exchange.decode_frame(_ETHERNET + encoded)
             if packet.source_ip.startswith("10."):
                 step = 2 if self.fault == "one_owner" else 1
                 public_port = 10000 if self.fault == "collision" else 10000 + step * len(self.mappings)
@@ -82,7 +76,7 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
     """Exercise the complete private scenario without a host or traffic generator."""
 
     def _context(self, root: Path, peer: _PacketPeer) -> ScenarioContext:
-        """Bind typed scenario configuration and explicit two-context plan facts."""
+        """Bind typed scenario configuration and explicit six-context plan facts."""
         config = ValidationConfig(
             deployment=DeploymentMode.FAN_IN_EDGE_GATEWAY,
             process=ProcessConfig(runtime_root=root / "runtime", validation_root=root / "kit"),
@@ -90,15 +84,15 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
                 backend_type=BackendType.DPDK_PCI,
                 ports=DEPLOYMENT_SPECS[DeploymentMode.FAN_IN_EDGE_GATEWAY].backend_profile(BackendType.DPDK_PCI).ports,
             ),
-            stream_topology=StreamTopologyProfile.RX_RSS_2,
+            stream_topology=StreamTopologyProfile.RX_RSS_6,
             output_dir=root,
         )
         control = MagicMock()
         control.get_active_snapshot = AsyncMock(return_value=_snapshot())
         return ScenarioContext(
             config=config, reporter=MagicMock(), traffic=peer, control=control,
-            plan_topology=SimpleNamespace(module_context_domains=(
-                PlanModuleContextDomainMetadata("kinetum.nat44", ("nat@lane_0", "nat@lane_1")),
+            plan_topology=SimpleNamespace(content_hash="a" * 64, module_context_domains=(
+                PlanModuleContextDomainMetadata("kinetum.nat44", tuple(f"nat@lane_{i}" for i in range(6))),
             )),
             artifacts=MagicMock(),
         )
@@ -108,20 +102,30 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             peer = _PacketPeer()
             context = self._context(Path(directory), peer)
-            result = await nat_exchange.run_nat_exchange(context)
+            result = await run_nat_exchange(context)
             self.assertTrue(result.passed, result.message)
-            self.assertEqual((result.session_count, result.return_count, result.context_count), (32, 32, 2))
+            self.assertEqual((result.session_count, result.return_count, result.context_count), (32, 32, 6))
             self.assertEqual(peer.ingresses, ["wan0", "wan1", "wan1", "wan0"])
             evidence = json.loads((Path(directory) / "nat_exchange.json").read_text())
             self.assertTrue(evidence["passed"])
             self.assertEqual(len(evidence["exchanges"]), 4)
             context.control.get_active_snapshot.assert_awaited()
 
+            # Even a matching request and reply with valid checksums must identify the authored flow.
+            leg = evidence["exchanges"][1]
+            request = nat_exchange.decode_frame(_ETHERNET + bytes.fromhex(leg["sent"][0]))
+            returned = nat_exchange.decode_frame(bytes.fromhex(leg["received"][0]))
+            foreign = request.payload[:-1] + b"\x00"
+            leg["sent"][0] = replace(request, payload=foreign).encode().hex()
+            leg["received"][0] = (_ETHERNET + replace(returned, payload=foreign).encode()).hex()
+            with self.assertRaisesRegex(ValueError, "reply marker"):
+                nat_exchange.check_exchange(evidence, tuple(evidence["contexts"]), ("wan0", "wan1"))
+
     async def test_packet_defects_cannot_become_counter_only_success(self):
         """Missing, duplicate, corrupt, colliding, or misdirected wire evidence fails."""
         for fault in ("missing", "duplicate", "checksum", "collision", "wrong_return", "one_owner"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
-                result = await nat_exchange.run_nat_exchange(self._context(Path(directory), _PacketPeer(fault)))
+                result = await run_nat_exchange(self._context(Path(directory), _PacketPeer(fault)))
                 self.assertFalse(result.passed)
                 self.assertTrue(result.message)
                 self.assertFalse(json.loads((Path(directory) / "nat_exchange.json").read_text())["passed"])
@@ -131,7 +135,7 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             context = self._context(Path(directory), _PacketPeer())
             context.control.get_active_snapshot.side_effect = [_snapshot(), replace(_snapshot(), revision=2)]
-            result = await nat_exchange.run_nat_exchange(context)
+            result = await run_nat_exchange(context)
             self.assertFalse(result.passed)
             self.assertIn("snapshot changed", result.message)
 
@@ -141,7 +145,7 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
             peer = _PacketPeer()
             context = self._context(Path(directory), peer)
             context = replace(context, config=replace(context.config, deployment=DeploymentMode.PASSTHROUGH))
-            result = await nat_exchange.run_nat_exchange(context)
+            result = await run_nat_exchange(context)
             self.assertFalse(result.passed)
             self.assertEqual(peer.ingresses, [])
             context.control.get_active_snapshot.assert_not_awaited()
@@ -152,7 +156,7 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
             bytes.fromhex("0001f203f4f5f6f7"),
         )
         self.assertEqual(checksum, 0x220d)
-        packet = nat_exchange._Datagram(  # pylint: disable=protected-access
+        packet = nat_exchange.Datagram(  # pylint: disable=protected-access
             "10.0.0.1", "198.51.100.9", 1234, 49999, b"m" * 32,
         )
         encoded = packet.encode()
@@ -170,7 +174,7 @@ class NatExchangeTest(unittest.IsolatedAsyncioTestCase):
             backend=BackendConfig(backend_type=BackendType.DPDK_TAP, ports=profile.ports),
         )
         marker = b"m" * 16
-        packet = nat_exchange._Datagram(  # pylint: disable=protected-access
+        packet = nat_exchange.Datagram(  # pylint: disable=protected-access
             "10.0.0.1", "198.51.100.9", 1234, 49999, marker,
         ).encode()
         frame = _ETHERNET + packet

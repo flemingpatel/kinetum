@@ -1,0 +1,1276 @@
+# Fan-in edge gateway on d430. Six complete lanes in one region.
+# Each worker owns one queue on each WAN and one LAN transmit queue.
+# Each RX queue has its own pool. All TX queues accept all twelve domains.
+# Each ACL has one local NAT target and five directed handoffs.
+
+process_facility_instances {
+  facility_instance_id: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.facility.dpdk.v1.DpdkFacilityConfig] {}
+  }
+}
+
+io_driver_instances {
+  io_driver_instance_id: "io_dpdk_0"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.io.dpdk.v1.DpdkDriverConfig] {
+      ports {
+        driver_port_id: "lan0"
+        pci { pci_address: "0000:06:00.1" }
+      }
+      ports {
+        driver_port_id: "wan0"
+        pci { pci_address: "0000:06:00.0" }
+      }
+      ports {
+        driver_port_id: "wan1"
+        pci { pci_address: "0000:06:00.2" }
+      }
+    }
+  }
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q0"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q1"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q2"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q3"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q4"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan0_q5"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q0"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q1"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q2"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q3"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q4"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+packet_storage_domains {
+  storage_domain_id: "storage_wan1_q5"
+  facility_instance_ids: "facility_dpdk_0"
+  configuration {
+    [type.googleapis.com/kinetum.storage.dpdk.v1.DpdkStorageConfig] {
+      cache_size: 256
+    }
+  }
+  buffer_count: 26048
+  data_room_bytes: 2048
+  headroom_bytes: 128
+  alignment_bytes: 64
+  host_numa_node: 0
+}
+
+execution_provider_instances {
+  execution_provider_instance_id: "execution_cpu_0"
+  configuration {
+    [type.googleapis.com/kinetum.execution.cpu.v1.CpuExecutionConfig] {}
+  }
+}
+
+logical_port_bindings {
+  logical_name: "wan0"
+  io_driver_instance_id: "io_dpdk_0"
+  driver_port_id: "wan0"
+  direction: PORT_DIRECTION_RX_ONLY
+  host_numa_node: 0
+  mtu: 1500
+}
+
+logical_port_bindings {
+  logical_name: "wan1"
+  io_driver_instance_id: "io_dpdk_0"
+  driver_port_id: "wan1"
+  direction: PORT_DIRECTION_RX_ONLY
+  host_numa_node: 0
+  mtu: 1500
+}
+
+logical_port_bindings {
+  logical_name: "lan0"
+  io_driver_instance_id: "io_dpdk_0"
+  driver_port_id: "lan0"
+  direction: PORT_DIRECTION_TX_ONLY
+  host_numa_node: 0
+  mtu: 1500
+}
+
+io_stream_bindings {
+  logical_name: "wan0"
+  direction: IO_STREAM_DIRECTION_RX
+  queues { driver_queue_id: 0 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q0" }
+  queues { driver_queue_id: 1 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q1" }
+  queues { driver_queue_id: 2 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q2" }
+  queues { driver_queue_id: 3 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q3" }
+  queues { driver_queue_id: 4 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q4" }
+  queues { driver_queue_id: 5 descriptor_count: 2048 rx_storage_domain_id: "storage_wan0_q5" }
+  steering {
+    kind: TRAFFIC_STEERING_KIND_RSS
+    symmetric: false
+    hash_fields: "ipv4"
+    hash_fields: "udp"
+    hash_fields: "tcp"
+    hash_key: "\x03\x85\xa7\xac\x5a\xd3\xc1\x07\xd7\xaf\xf7\x24\xac\xaa\xa5\xb4\xc7\xdf\x79\x93\x7b\x82\xd0\xf4\x57\xa5\xbe\x00\x22\xab\x4c\xa9\x5c\x0f\xc3\xee\xa8\x78\xc3\x00\x8a\xfa\xdd\x3d\xa3\xea\x08\xdb\x2f\xfd\xfa\x46"
+  }
+}
+
+io_stream_bindings {
+  logical_name: "wan1"
+  direction: IO_STREAM_DIRECTION_RX
+  queues { driver_queue_id: 0 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q0" }
+  queues { driver_queue_id: 1 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q1" }
+  queues { driver_queue_id: 2 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q2" }
+  queues { driver_queue_id: 3 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q3" }
+  queues { driver_queue_id: 4 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q4" }
+  queues { driver_queue_id: 5 descriptor_count: 2048 rx_storage_domain_id: "storage_wan1_q5" }
+  steering {
+    kind: TRAFFIC_STEERING_KIND_RSS
+    symmetric: false
+    hash_fields: "ipv4"
+    hash_fields: "udp"
+    hash_fields: "tcp"
+    hash_key: "\x03\x85\xa7\xac\x5a\xd3\xc1\x07\xd7\xaf\xf7\x24\xac\xaa\xa5\xb4\xc7\xdf\x79\x93\x7b\x82\xd0\xf4\x57\xa5\xbe\x00\x22\xab\x4c\xa9\x5c\x0f\xc3\xee\xa8\x78\xc3\x00\x8a\xfa\xdd\x3d\xa3\xea\x08\xdb\x2f\xfd\xfa\x46"
+  }
+}
+
+io_stream_bindings {
+  logical_name: "lan0"
+  direction: IO_STREAM_DIRECTION_TX
+  queues {
+    driver_queue_id: 0
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  queues {
+    driver_queue_id: 1
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  queues {
+    driver_queue_id: 2
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  queues {
+    driver_queue_id: 3
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  queues {
+    driver_queue_id: 4
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  queues {
+    driver_queue_id: 5
+    descriptor_count: 2048
+    tx_storage {
+      storage_domain_ids: "storage_wan0_q0"
+      storage_domain_ids: "storage_wan0_q1"
+      storage_domain_ids: "storage_wan0_q2"
+      storage_domain_ids: "storage_wan0_q3"
+      storage_domain_ids: "storage_wan0_q4"
+      storage_domain_ids: "storage_wan0_q5"
+      storage_domain_ids: "storage_wan1_q0"
+      storage_domain_ids: "storage_wan1_q1"
+      storage_domain_ids: "storage_wan1_q2"
+      storage_domain_ids: "storage_wan1_q3"
+      storage_domain_ids: "storage_wan1_q4"
+      storage_domain_ids: "storage_wan1_q5"
+    }
+  }
+  steering { kind: TRAFFIC_STEERING_KIND_NONE }
+}
+
+stage_execution_bindings {
+  logical_stage_id: "rx0"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "rx1"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "parse0"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "parse1"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "acl0"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "acl1"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "nat"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "qos"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+stage_execution_bindings {
+  logical_stage_id: "tx"
+  execution_provider_instance_id: "execution_cpu_0"
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_0_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan0_q0"
+  to_storage_domain_id: "storage_wan0_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_0_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan0_q0"
+  to_storage_domain_id: "storage_wan0_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_0_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan0_q0"
+  to_storage_domain_id: "storage_wan0_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_0_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan0_q0"
+  to_storage_domain_id: "storage_wan0_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_0_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan0_q0"
+  to_storage_domain_id: "storage_wan0_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_1_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan0_q1"
+  to_storage_domain_id: "storage_wan0_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_1_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan0_q1"
+  to_storage_domain_id: "storage_wan0_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_1_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan0_q1"
+  to_storage_domain_id: "storage_wan0_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_1_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan0_q1"
+  to_storage_domain_id: "storage_wan0_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_1_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan0_q1"
+  to_storage_domain_id: "storage_wan0_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_2_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan0_q2"
+  to_storage_domain_id: "storage_wan0_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_2_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan0_q2"
+  to_storage_domain_id: "storage_wan0_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_2_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan0_q2"
+  to_storage_domain_id: "storage_wan0_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_2_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan0_q2"
+  to_storage_domain_id: "storage_wan0_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_2_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan0_q2"
+  to_storage_domain_id: "storage_wan0_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_3_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan0_q3"
+  to_storage_domain_id: "storage_wan0_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_3_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan0_q3"
+  to_storage_domain_id: "storage_wan0_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_3_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan0_q3"
+  to_storage_domain_id: "storage_wan0_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_3_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan0_q3"
+  to_storage_domain_id: "storage_wan0_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_3_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan0_q3"
+  to_storage_domain_id: "storage_wan0_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_4_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan0_q4"
+  to_storage_domain_id: "storage_wan0_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_4_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan0_q4"
+  to_storage_domain_id: "storage_wan0_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_4_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan0_q4"
+  to_storage_domain_id: "storage_wan0_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_4_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan0_q4"
+  to_storage_domain_id: "storage_wan0_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_4_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan0_q4"
+  to_storage_domain_id: "storage_wan0_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_5_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan0_q5"
+  to_storage_domain_id: "storage_wan0_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_5_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan0_q5"
+  to_storage_domain_id: "storage_wan0_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_5_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan0_q5"
+  to_storage_domain_id: "storage_wan0_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_5_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan0_q5"
+  to_storage_domain_id: "storage_wan0_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl0_lane_5_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl0" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan0_q5"
+  to_storage_domain_id: "storage_wan0_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_0_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan1_q0"
+  to_storage_domain_id: "storage_wan1_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_0_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan1_q0"
+  to_storage_domain_id: "storage_wan1_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_0_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan1_q0"
+  to_storage_domain_id: "storage_wan1_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_0_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan1_q0"
+  to_storage_domain_id: "storage_wan1_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_0_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_0" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan1_q0"
+  to_storage_domain_id: "storage_wan1_q0"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_1_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan1_q1"
+  to_storage_domain_id: "storage_wan1_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_1_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan1_q1"
+  to_storage_domain_id: "storage_wan1_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_1_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan1_q1"
+  to_storage_domain_id: "storage_wan1_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_1_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan1_q1"
+  to_storage_domain_id: "storage_wan1_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_1_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_1" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan1_q1"
+  to_storage_domain_id: "storage_wan1_q1"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_2_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan1_q2"
+  to_storage_domain_id: "storage_wan1_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_2_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan1_q2"
+  to_storage_domain_id: "storage_wan1_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_2_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan1_q2"
+  to_storage_domain_id: "storage_wan1_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_2_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan1_q2"
+  to_storage_domain_id: "storage_wan1_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_2_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_2" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan1_q2"
+  to_storage_domain_id: "storage_wan1_q2"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_3_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan1_q3"
+  to_storage_domain_id: "storage_wan1_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_3_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan1_q3"
+  to_storage_domain_id: "storage_wan1_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_3_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan1_q3"
+  to_storage_domain_id: "storage_wan1_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_3_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan1_q3"
+  to_storage_domain_id: "storage_wan1_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_3_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_3" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan1_q3"
+  to_storage_domain_id: "storage_wan1_q3"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_4_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan1_q4"
+  to_storage_domain_id: "storage_wan1_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_4_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan1_q4"
+  to_storage_domain_id: "storage_wan1_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_4_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan1_q4"
+  to_storage_domain_id: "storage_wan1_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_4_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan1_q4"
+  to_storage_domain_id: "storage_wan1_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_4_to_nat_lane_5_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_4" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_5" } }
+  from_storage_domain_id: "storage_wan1_q4"
+  to_storage_domain_id: "storage_wan1_q4"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_5_to_nat_lane_0_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_0" } }
+  from_storage_domain_id: "storage_wan1_q5"
+  to_storage_domain_id: "storage_wan1_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_5_to_nat_lane_1_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_1" } }
+  from_storage_domain_id: "storage_wan1_q5"
+  to_storage_domain_id: "storage_wan1_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_5_to_nat_lane_2_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_2" } }
+  from_storage_domain_id: "storage_wan1_q5"
+  to_storage_domain_id: "storage_wan1_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_5_to_nat_lane_3_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_3" } }
+  from_storage_domain_id: "storage_wan1_q5"
+  to_storage_domain_id: "storage_wan1_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+storage_transition_bindings {
+  transition_id: "acl1_lane_5_to_nat_lane_4_share"
+  from_endpoint { stage { logical_stage_id: "acl1" lane_id: "lane_5" } }
+  to_endpoint { stage { logical_stage_id: "nat" lane_id: "lane_4" } }
+  from_storage_domain_id: "storage_wan1_q5"
+  to_storage_domain_id: "storage_wan1_q5"
+  configuration {
+    [type.googleapis.com/kinetum.transition.core.v1.ZeroCopyShareConfig] {}
+  }
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_0"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_0"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_0"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_0"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_1"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_1"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_1"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_1"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_2"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_2"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_2"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_2"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_3"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_3"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_3"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_3"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_4"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_4"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_4"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_4"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl0"
+  lane_id: "lane_5"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "acl1"
+  lane_id: "lane_5"
+  context_memory_capacity_bytes: 1048576
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "nat"
+  lane_id: "lane_5"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+module_context_resource_bindings {
+  logical_stage_id: "qos"
+  lane_id: "lane_5"
+  context_memory_capacity_bytes: 16777216
+  epoch_arena_capacity_bytes: 1048576
+}
+
+boundary_data_capacity: 256
+boundary_hold_capacity: 256
+
+receive_affinities { logical_stage_id: "nat" reference_port: "wan0" }

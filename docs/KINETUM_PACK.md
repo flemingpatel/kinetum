@@ -430,7 +430,7 @@ informational JSON file at `modules/modules.json`:
 
 ```json
 {
-  "abi_version": 131072,
+  "abi_version": 196608,
   "modules": [
     { "module_id": "kinetum.acl", "so": "modules/kinetum.acl.so" },
     { "module_id": "kinetum.qos", "so": "modules/kinetum.qos.so" }
@@ -447,7 +447,7 @@ self-contained, as the three built-ins are. Generated host-authoring schemas
 do not appear in it.
 
 `abi_version` records the packer's compiled `KINETUM_MODULE_ABI_VERSION`;
-0.2.0 is encoded as `0x00020000`, or `131072` in JSON. Pack does not inspect
+0.3.0 is encoded as `0x00030000`, or `196608` in JSON. Pack does not inspect
 module descriptors to derive this value. Runtime admission independently
 checks each image's descriptor against the exact supported ABI.
 Failure to write this required file aborts publication. Verifiers check its

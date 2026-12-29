@@ -22,8 +22,9 @@
  *
  * @par Packet-path performance
  * Each packet record occupies two cache lines, with storage followed by metadata.
- * Each role-specific operation table is immutable and occupies one
- * cache line. The loader and component descriptor are cold-path mechanisms and
+ * RX and TX queue operations each occupy one cache line. The immutable
+ * driver table isolates the cold receive-query binding on its second line.
+ * The loader and component descriptor are cold-path mechanisms and
  * are never consulted after worker materialization.
  *
  * @par Thread safety
@@ -522,18 +523,21 @@ static inline uint8_t kinetum_packet_rx_burst_result_is_valid(kinetum_packet_rx_
  *
  * The table has exactly one packet-worker caller. state may be mutable queue
  * state, but no second worker may invoke the same receive table concurrently.
- * receive_burst transfers only the result's transferred_count prefix and
- * reports provider-owned discards separately. Neither count conveys delivery
- * evidence or changes packet ownership outside this call.
+ * Both receive operations accept any positive multiple of request_multiple
+ * through maximum_burst. The multiple constrains the requested capacity.
+ * Either operation may return a shorter prefix of any length, including zero.
+ * Only transferred_count entries become worker-owned. The provider retires
+ * rejected_count inputs. Neither count conveys delivery evidence.
  */
 typedef struct KINETUM_PROVIDER_ALIGNAS(64) kinetum_packet_rx_burst_operations {
 	void *state;  ///< Opaque mutable state owned by the exact RX queue worker.
 	/** @brief Transfer ownership of one bounded prefix into caller storage. */
 	kinetum_packet_rx_burst_result (*receive_burst)(void *state, kinetum_packet_record **records,
 							uint16_t capacity) KINETUM_PROVIDER_NOEXCEPT;
-	uint16_t maximum_burst;	 ///< Maximum admitted destination capacity.
-	uint16_t logical_port;	 ///< Exact logical ingress port.
-	uint8_t padding[4];	 ///< Zeroed pointer alignment.
+	uint16_t maximum_burst;	    ///< Maximum admitted destination capacity.
+	uint16_t logical_port;	    ///< Exact logical ingress port.
+	uint16_t request_multiple;  ///< Positive divisor of maximum_burst.
+	uint8_t padding[2];	    ///< Zeroed pointer alignment.
 	/** @brief Transfer a compact native prefix; leave every unused requested entry zero. */
 	kinetum_packet_rx_burst_result (*receive_native)(void *state, kinetum_packet_native_view *views,
 							 uint16_t capacity) KINETUM_PROVIDER_NOEXCEPT;
@@ -914,6 +918,20 @@ typedef struct KINETUM_PROVIDER_ALIGNAS(64) kinetum_provider_process_facility_op
 } kinetum_provider_process_facility_operations;
 
 /**
+ * @brief Generation-stable prediction supplied by an admitted input driver.
+ *
+ * Queue arguments are host-order IPv4 addresses, ports and IP protocol.
+ * Return a driver queue or UINT32_MAX for an uncovered protocol. Concurrent
+ * calls are read-only and perform no device access, allocation or locking.
+ */
+typedef struct kinetum_provider_receive_query {
+	const void *state;  ///< Driver-owned mapping valid until driver teardown.
+	/** Predict a receive queue without retaining the caller's data. */
+	uint32_t (*queue)(const void *state, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+			  uint8_t protocol) KINETUM_PROVIDER_NOEXCEPT;
+} kinetum_provider_receive_query;
+
+/**
  * @brief Immutable operations and queue tables for one exact I/O driver.
  *
  * The compiled `streams` fact array is strictly ascending by io_stream_index.
@@ -938,6 +956,10 @@ typedef struct KINETUM_PROVIDER_ALIGNAS(64) kinetum_provider_io_driver_operation
 	uint32_t tx_queue_count;				///< Exact TX table count.
 	uint32_t io_driver_index;				///< Exact compiled driver identity.
 	uint8_t padding[4];					///< Zeroed cache-line geometry padding.
+	/** Bind one compiled RX port before activation. Return one on success. */
+	uint8_t (*bind_receive_query)(void *state, uint32_t port_index,
+				      kinetum_provider_receive_query *result) KINETUM_PROVIDER_NOEXCEPT;
+	uint8_t tail_padding[56];  ///< Isolate the optional cold operation.
 } kinetum_provider_io_driver_operations;
 
 /**
@@ -1203,15 +1225,16 @@ static inline uint8_t kinetum_provider_native_storage_is_valid(const kinetum_pac
  * @brief Validate one exact receive-queue operation record.
  *
  * @param operations Candidate immutable RX operations.
- * @return One only for a complete queue, nonzero bound, exact logical port,
- *         and zero padding.
+ * @return One for a complete queue with a legal maximum request, exact port and zero padding.
  */
 static inline uint8_t
 kinetum_provider_rx_operations_are_valid(const kinetum_packet_rx_burst_operations *operations) KINETUM_PROVIDER_NOEXCEPT
 {
 	uint32_t index;
 	if (operations == NULL || operations->state == NULL || operations->receive_burst == NULL ||
-	    operations->maximum_burst == 0 || operations->logical_port == KINETUM_INVALID_PORT ||
+	    operations->maximum_burst == 0 || operations->request_multiple == 0 ||
+	    operations->maximum_burst % operations->request_multiple != 0 ||
+	    operations->logical_port == KINETUM_INVALID_PORT ||
 	    (operations->receive_native == NULL) != (operations->native_storage == NULL) ||
 	    !kinetum_provider_native_storage_is_valid(operations->native_storage)) {
 		return 0;
@@ -1261,6 +1284,30 @@ kinetum_provider_tx_operations_are_valid(const kinetum_packet_tx_burst_operation
 }
 
 /**
+ * @brief Return whether one fixed byte range is completely zero.
+ *
+ * @param bytes Non-null byte range when @p size is nonzero.
+ * @param size Exact byte count.
+ * @return One only for a null/zero pair or an all-zero nonempty range.
+ */
+static inline uint8_t kinetum_provider_bytes_are_zero(const uint8_t *bytes, uint32_t size) KINETUM_PROVIDER_NOEXCEPT
+{
+	uint32_t index;
+	if (size == 0) {
+		return bytes == NULL;
+	}
+	if (bytes == NULL) {
+		return 0;
+	}
+	for (index = 0; index < size; ++index) {
+		if (bytes[index] != 0) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/**
  * @brief Validate one exact I/O-driver operation record.
  *
  * Queue arrays are null exactly when their count is zero. Every published row
@@ -1279,7 +1326,9 @@ static inline uint8_t kinetum_provider_io_driver_operations_are_valid(
 	    (operations->rx_queue_count == 0) != (operations->rx_queues == NULL) ||
 	    (operations->tx_queue_count == 0) != (operations->tx_queues == NULL) ||
 	    (operations->rx_queue_count == 0 && operations->tx_queue_count == 0) ||
-	    operations->io_driver_index == UINT32_MAX) {
+	    operations->io_driver_index == UINT32_MAX ||
+	    (operations->rx_queue_count == 0 && operations->bind_receive_query != NULL) ||
+	    !kinetum_provider_bytes_are_zero(operations->tail_padding, (uint32_t)sizeof(operations->tail_padding))) {
 		return 0;
 	}
 	for (index = 0; index < operations->rx_queue_count; ++index) {
@@ -1292,12 +1341,7 @@ static inline uint8_t kinetum_provider_io_driver_operations_are_valid(
 			return 0;
 		}
 	}
-	for (index = 0; index < (uint32_t)sizeof(operations->padding); ++index) {
-		if (operations->padding[index] != 0) {
-			return 0;
-		}
-	}
-	return 1;
+	return kinetum_provider_bytes_are_zero(operations->padding, (uint32_t)sizeof(operations->padding));
 }
 
 /**
@@ -1435,30 +1479,6 @@ static inline int kinetum_provider_compare_text_views(kinetum_provider_text_view
 		return 1;
 	}
 	return 0;
-}
-
-/**
- * @brief Return whether one fixed byte range is completely zero.
- *
- * @param bytes Non-null byte range when @p size is nonzero.
- * @param size Exact byte count.
- * @return One only for a null/zero pair or an all-zero nonempty range.
- */
-static inline uint8_t kinetum_provider_bytes_are_zero(const uint8_t *bytes, uint32_t size) KINETUM_PROVIDER_NOEXCEPT
-{
-	uint32_t index;
-	if (size == 0) {
-		return bytes == NULL;
-	}
-	if (bytes == NULL) {
-		return 0;
-	}
-	for (index = 0; index < size; ++index) {
-		if (bytes[index] != 0) {
-			return 0;
-		}
-	}
-	return 1;
 }
 
 /**
@@ -2214,7 +2234,9 @@ KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, maxi
 			       "RX maximum-burst offset changed");
 KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, logical_port) == 18,
 			       "RX logical-port offset changed");
-KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, padding) == 20,
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, request_multiple) == 20,
+			       "RX request-multiple offset changed");
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_packet_rx_burst_operations, padding) == 22,
 			       "RX padding offset changed");
 KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_packet_tx_burst_operations) == 64,
 			       "TX operation table must remain one cache line");
@@ -2543,8 +2565,18 @@ KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_process_facility_operat
 			       "provider process-facility index offset changed");
 KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_process_facility_operations, padding) == 60,
 			       "provider process-facility padding offset changed");
-KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_provider_io_driver_operations) == 64,
-			       "provider I/O-driver operations must remain one cache line");
+KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_provider_receive_query) == 16, "receive query size changed");
+KINETUM_PROVIDER_STATIC_ASSERT(KINETUM_PROVIDER_ALIGNOF(kinetum_provider_receive_query) == 8,
+			       "receive query alignment changed");
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_receive_query, state) == 0,
+			       "receive query state offset changed");
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_receive_query, queue) == 8,
+			       "receive query callback offset changed");
+KINETUM_PROVIDER_STATIC_ASSERT(sizeof(kinetum_provider_io_driver_operations) == 128, "provider driver layout changed");
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_io_driver_operations, bind_receive_query) == 64,
+			       "provider query offset changed");
+KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_io_driver_operations, tail_padding) == 72,
+			       "provider tail offset changed");
 KINETUM_PROVIDER_STATIC_ASSERT(KINETUM_PROVIDER_ALIGNOF(kinetum_provider_io_driver_operations) == 64,
 			       "provider I/O-driver operations alignment changed");
 KINETUM_PROVIDER_STATIC_ASSERT(offsetof(kinetum_provider_io_driver_operations, state) == 0,
@@ -2766,6 +2798,7 @@ KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_endpoint_fact);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_storage_transition_facts);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_compiled_fact_record);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_process_facility_operations);
+KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_receive_query);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_io_driver_operations);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_execution_operations);
 KINETUM_PROVIDER_TYPE_TRAITS_ASSERT(kinetum_provider_storage_transition_operations);

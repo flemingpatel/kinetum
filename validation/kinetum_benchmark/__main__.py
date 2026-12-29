@@ -34,35 +34,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import math
 import os
 import sys
 import traceback
 from pathlib import Path
 
-from kinetum_validation import VALIDATION_ROOT
-from kinetum_validation.engine.json_contract import parse_exact_json_object
-from kinetum_validation.config.logger import set_log_application
-from kinetum_validation.config.types import (
-    CONSTANTS,
-    BackendType,
-    DEPLOYMENT_SPECS,
-    DeploymentMode,
-    StreamTopologyProfile,
-    StorageProfile,
-    TestType,
-    TrafficEndpointConfig,
-    epoch_window_has_capacity,
-    packet_shape_errors,
-    timed_packet_count_fits,
-    traffic_endpoint_errors,
-)
+from kinetum_validation.config.arguments import add_workload_arguments, endpoint_from_args, option_errors
+from kinetum_validation.logger import set_log_application
+from kinetum_validation.config.profiles import DEPLOYMENT_SPECS, DeploymentMode, TestType
 from kinetum_validation.process.installation import installed_root_errors
 from kinetum_validation.process.run_owner import ValidationRunOwner
-
-from .contracts import validate_benchmark_summary_identity
-from .aggregator import aggregate
-from .config.types import BenchmarkConfig, BenchmarkScenarioConfig
+from .aggregator import aggregate, read_aggregate
+from .contracts import require_benchmark_request
+from .config import BenchmarkConfig, BenchmarkScenarioConfig
 from .exporter import export_csv
 from .plotter import generate_figures, require_figure_backend
 from .raw_export import export_raw
@@ -123,103 +107,9 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Run inclusion policy for aggregation (default: passed-only)",
     )
 
-    # Scenario selection (pass-through to the validation orchestrator)
-    parser.add_argument(
-        "--deployment", "-d",
-        type=str,
-        choices=[mode.value.replace("_", "-") for mode in DeploymentMode],
-        default=DeploymentMode.FAN_IN_EDGE_GATEWAY.value.replace("_", "-"),
-        help="Deployment mode (default: fan-in-edge-gateway)",
-    )
-    parser.add_argument(
-        "--test-type", "-t",
-        type=str,
-        choices=[test_type.value.replace("_", "-") for test_type in TestType],
-        default=TestType.STANDARD.value,
-        help="Test type (default: standard)",
-    )
-    parser.add_argument(
-        "--backend",
-        type=str,
-        choices=[backend.value.replace("_", "-") for backend in BackendType],
-        default=BackendType.DPDK_TAP.value.replace("_", "-"),
-        help=(
-            "Physical validation profile: dpdk-tap (default) or dpdk-pci; "
-            "does not select a runtime provider"
-        ),
-    )
-    parser.add_argument(
-        "--stream-topology",
-        type=str,
-        choices=[profile.value.replace("_", "-") for profile in StreamTopologyProfile],
-        default=StreamTopologyProfile.DEFAULT.value.replace("_", "-"),
-        help="Binding topology profile selected before Gluon planning",
-    )
-    parser.add_argument(
-        "--storage-profile",
-        type=str,
-        choices=[profile.value.replace("_", "-") for profile in StorageProfile],
-        default=StorageProfile.SHARED.value,
-        help="Authored packet-storage profile selected before Gluon planning",
-    )
-    parser.add_argument("--traffic-host", type=str, default="",
-                        help="SSH host or alias for an external traffic endpoint")
-    parser.add_argument("--traffic-ssh-port", type=int, default=0,
-                        help="SSH port for --traffic-host (0 = SSH config/default)")
-    parser.add_argument("--traffic-python", type=str, default="/usr/bin/python3",
-                        help="Exact Python executable on the traffic endpoint")
-    parser.add_argument("--traffic-work-dir", type=str, default="/tmp/kinetum_traffic",
-                        help="Exact existing work directory on the traffic endpoint")
-    parser.add_argument("--trex-server", type=str, default="127.0.0.1",
-                        help="TRex stateless server address from the traffic endpoint")
-    parser.add_argument("--trex-api-path", type=str, default="",
-                        help="Optional path prepended before importing TRex APIs")
-    parser.add_argument("--trex-port", type=int, action="append", default=[],
-                        help="Traffic-generator port ID override; repeat in deployment port order")
-
-    # Packet configuration
-    parser.add_argument("--pps", type=int, default=1000,
-                        help="Packets per second (default: 1000)")
-    parser.add_argument("--count", type=int, default=1000,
-                        help="Packet count (default: 1000)")
-    parser.add_argument("--packet-size", type=int, default=64,
-                        help="Packet size in bytes (default: 64)")
+    add_workload_arguments(parser, benchmark=True)
     parser.add_argument("--no-all-sizes", dest="all_sizes", action="store_false",
                         help="Test one size (minimum-frame always uses the 64-byte wire size)")
-    parser.add_argument(
-        "--num-flows",
-        type=int,
-        default=None,
-        help=(
-            "Number of traffic-generator flows per ingress port; "
-            "parser-qos RSS epoch requires exactly 64; other rx-rss-2 workloads require at least "
-            f"{CONSTANTS.RX_RSS_2_MIN_NUM_FLOWS}. Transition evidence "
-            "must fit the bounded JSON result"
-        ),
-    )
-
-    # Process configuration
-    parser.add_argument("--runtime-root", type=Path, required=True,
-                        help="Explicit finalized installed runtime root")
-    parser.add_argument(
-        "--validation-root",
-        type=Path,
-        default=VALIDATION_ROOT,
-        help="Validation data directory containing examples/ and bin/ (default: %(default)s)",
-    )
-    # Epoch configuration
-    parser.add_argument("--epoch-duration", type=float, default=BenchmarkConfig.epoch_duration,
-                        help=f"Epoch traffic window (default: {BenchmarkConfig.epoch_duration:g}s)")
-    parser.add_argument("--epoch-pps", type=int, default=1000,
-                        help="Aggregate epoch PPS; doubles during TRex overlap (default: 1000)")
-    parser.add_argument("--epoch-initial-duration", type=float, default=5.0,
-                        help="Initial-generation duration before the next population starts")
-    parser.add_argument(
-        "--epoch-overlap-ms",
-        type=int,
-        default=500,
-        help="Minimum TRex initial/next generation-tag overlap in uint32 ms",
-    )
 
     # Output
     parser.add_argument("--output-dir", type=Path,
@@ -319,7 +209,7 @@ def parse_args() -> argparse.Namespace:
         test_type = TestType(args.test_type.replace("-", "_"))
         if args.num_flows is None:
             args.num_flows = test_type.default_num_flows
-        if test_type == TestType.MINIMUM_FRAME:
+        if test_type == TestType.MINIMUM_FRAME or args.epoch_traffic == "occupied":
             args.all_sizes = False
     return args
 
@@ -337,94 +227,10 @@ def validate_run_args(
     """
     errors = []
     try:
-        _inclusion_policy_from_cli(args.inclusion_policy)
+        require_benchmark_request(args.variant, args.runs, _inclusion_policy_from_cli(args.inclusion_policy))
     except ValueError as exc:
         errors.append(str(exc))
-    if (
-        not args.variant
-        or len(args.variant.encode("utf-8")) > 128
-        or not args.variant.isprintable()
-    ):
-        errors.append("--variant must be 1..128 printable UTF-8 bytes")
-    if args.runs <= 0 or args.runs > 999:
-        errors.append("--runs must be in the range 1..999")
-    if args.pps <= 0:
-        errors.append("--pps must be positive")
-    elif args.pps > CONSTANTS.MAX_PACKET_RATE_PPS:
-        errors.append("--pps exceeds the traffic-generator domain")
-    if args.count <= 0:
-        errors.append("--count must be positive")
-    elif args.count > (1 << 32) - 1:
-        errors.append("--count exceeds the packet sequence domain")
-    if args.packet_size < 64 or args.packet_size > 9000:
-        errors.append("--packet-size must be between 64 and 9000")
-    if args.num_flows < 1:
-        errors.append("--num-flows must be at least 1")
-    elif args.num_flows > 65535 - 10000 + 1:
-        errors.append("--num-flows exceeds the generated UDP source-port domain")
-    if not math.isfinite(args.epoch_duration) or args.epoch_duration <= 0:
-        errors.append("--epoch-duration must be positive")
-    if args.epoch_pps <= 0:
-        errors.append("--epoch-pps must be positive")
-    elif args.epoch_pps > CONSTANTS.MAX_PACKET_RATE_PPS:
-        errors.append("--epoch-pps exceeds the traffic-generator domain")
-    elif args.epoch_duration > 0 and not timed_packet_count_fits(args.epoch_pps, args.epoch_duration):
-        errors.append("epoch traffic must schedule between 1 and 4294967295 packets")
-    if not math.isfinite(args.epoch_initial_duration) or args.epoch_initial_duration <= 0:
-        errors.append("--epoch-initial-duration must be positive")
-    if args.epoch_initial_duration >= args.epoch_duration:
-        errors.append("--epoch-initial-duration must be less than --epoch-duration")
-    if args.epoch_overlap_ms <= 0:
-        errors.append("--epoch-overlap-ms must be positive")
-    elif args.epoch_overlap_ms > (1 << 32) - 1:
-        errors.append("--epoch-overlap-ms exceeds the uint32 evidence domain")
-    selected_profile = None
-    try:
-        stream_topology = StreamTopologyProfile(args.stream_topology.replace("-", "_"))
-        storage_profile = StorageProfile(args.storage_profile.replace("-", "_"))
-        deployment = DEPLOYMENT_SPECS[
-            DeploymentMode(args.deployment.replace("-", "_"))
-        ]
-        selected_profile = deployment.backend_profile(
-            BackendType(args.backend.replace("-", "_"))
-        )
-        selected_profile.bindings_file_for(stream_topology, storage_profile)
-        test_type = TestType(args.test_type.replace("-", "_"))
-        errors.extend(deployment.scenario_errors(test_type, selected_profile.backend_type))
-        errors.extend(packet_shape_errors(
-            DeploymentMode(args.deployment.replace("-", "_")), stream_topology, test_type,
-            args.packet_size, args.num_flows, args.all_sizes,
-        ))
-    except ValueError as exc:
-        errors.append(str(exc))
-    if args.test_type in ("epoch", "full") and not epoch_window_has_capacity(
-        args.epoch_duration, args.epoch_initial_duration, args.epoch_overlap_ms, args.backend == "dpdk-pci",
-    ):
-        errors.append(
-            "--epoch-duration must contain --epoch-initial-duration, both minimum load phases, "
-            "the minimum overlap and a final tail"
-        )
-    endpoint = TrafficEndpointConfig(
-        host=args.traffic_host,
-        ssh_port=args.traffic_ssh_port,
-        python=args.traffic_python,
-        work_dir=args.traffic_work_dir,
-        trex_server=args.trex_server,
-        trex_api_path=args.trex_api_path,
-        trex_ports=tuple(args.trex_port),
-    )
-    errors.extend(
-        traffic_endpoint_errors(
-            endpoint,
-            live=args.backend == "dpdk-pci",
-            expected_port_count=(
-                len(selected_profile.ports) if selected_profile else None
-            ),
-        )
-    )
-    if not args.output_dir.is_absolute():
-        errors.append("--output-dir must be absolute")
-
+    errors.extend(option_errors(args))
     for error in errors:
         print(f"Error: {error}", file=sys.stderr)
 
@@ -469,15 +275,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
         epoch_pps=args.epoch_pps,
         epoch_initial_duration=args.epoch_initial_duration,
         epoch_overlap_ms=args.epoch_overlap_ms,
-        traffic=TrafficEndpointConfig(
-            host=args.traffic_host,
-            ssh_port=args.traffic_ssh_port,
-            python=args.traffic_python,
-            work_dir=args.traffic_work_dir,
-            trex_server=args.trex_server,
-            trex_api_path=args.trex_api_path,
-            trex_ports=tuple(args.trex_port),
-        ),
+        traffic=endpoint_from_args(args),
+        epoch_traffic=args.epoch_traffic,
         verbose=args.verbose,
     )
 
@@ -526,35 +325,15 @@ def cmd_report(args: argparse.Namespace) -> int:
     artifacts_dir = args.input_dir / "artifacts"
     print(f"Generating report into {artifacts_dir}/", file=sys.stderr)
 
-    summary_path = args.input_dir / "benchmark_summary.json"
-    if not summary_path.is_file() or summary_path.is_symlink():
-        raise ValueError("benchmark summary is unavailable")
-    summary = parse_exact_json_object(
-        summary_path.read_text(encoding="utf-8"), "benchmark summary"
-    )
-    manifest_path = args.input_dir / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ValueError("benchmark manifest is unavailable")
-    manifest = parse_exact_json_object(
-        manifest_path.read_text(encoding="utf-8"), "benchmark manifest"
-    )
-    validate_benchmark_summary_identity(summary, manifest)
-    inclusion_policy = _inclusion_policy_from_cli(args.inclusion_policy)
-    if summary["inclusion_policy"] != inclusion_policy:
-        raise ValueError(
-            "report inclusion policy disagrees with the immutable aggregate"
-        )
+    policy = _inclusion_policy_from_cli(args.inclusion_policy)
+    evidence, summary = read_aggregate(args.input_dir, policy)
     require_figure_backend()
 
     print("\nRaw CSVs:", file=sys.stderr)
-    export_raw(
-        args.input_dir,
-        artifacts_dir,
-        inclusion_policy=inclusion_policy,
-    )
+    export_raw(args.input_dir, artifacts_dir, evidence)
 
     print("\nTables:", file=sys.stderr)
-    generate_tables(args.input_dir, artifacts_dir)
+    generate_tables(args.input_dir, artifacts_dir, summary)
 
     print("\nFigures:", file=sys.stderr)
     generate_figures(args.input_dir, artifacts_dir)

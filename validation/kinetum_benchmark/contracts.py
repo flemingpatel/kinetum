@@ -6,27 +6,32 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable
 
-from kinetum_validation.engine.plan_metadata import parse_plan_topology
+from kinetum_validation.plan_metadata import parse_plan_topology
 from kinetum_validation.process.installation import is_symlink_free_regular_file
-from kinetum_validation.config.types import (
-    BackendType, DEPLOYMENT_SPECS, DeploymentMode, StreamTopologyProfile, StorageProfile, TestType,
-    TrafficEndpointConfig, epoch_window_has_capacity, packet_shape_errors, timed_packet_count_fits,
+from kinetum_validation.config.profiles import (
+    BackendType,
+    DEPLOYMENT_SPECS,
+    DeploymentMode,
+    StreamTopologyProfile,
+    StorageProfile,
+    TestType,
 )
+from kinetum_validation.config.run import TrafficEndpointConfig, PacketConfig, EpochConfig, workload_errors
 from kinetum_validation.statistics import validate_percentile_population
-from kinetum_validation.minimum_frame import check_recorded_trial
-from kinetum_validation.process.epoch_load import require_epoch_load_artifact
-from kinetum_validation.engine.json_contract import (
+from kinetum_validation.evidence.minimum_frame import check_recorded_trial
+from kinetum_validation.evidence.gateway_epoch import check_gateway_bindings
+from kinetum_validation.evidence.epoch_load import require_epoch_load_artifact
+from kinetum_validation.evidence.suite import (
     EXPECTED_SCENARIO_METRICS_BY_TEST,
-    EXPECTED_TRANSITION_TYPES_BY_TEST,
-    JsonContractError,
-    PROTOCOL_FAULT_CODES,
-    _BACKENDS,
     _DEPLOYMENTS,
     _TEST_TYPES,
-    _TRAFFIC_DRIVERS,
+    validate_test_suite_result,
+)
+from kinetum_validation.evidence.transitions import EXPECTED_TRANSITION_TYPES_BY_TEST, PROTOCOL_FAULT_CODES
+from kinetum_validation.json_fields import (
+    JsonContractError,
     _UINT32_MAX,
     _UINT64_MAX,
-    _require_disjoint_release_roots,
     require_absolute_path,
     require_array,
     require_bool,
@@ -38,12 +43,17 @@ from kinetum_validation.engine.json_contract import (
     require_optional_string,
     require_string,
     require_timestamp,
+)
+from kinetum_validation.evidence.metadata import (
+    _BACKENDS,
+    _TRAFFIC_DRIVERS,
+    _require_disjoint_release_roots,
     require_trex_identity,
     require_validation_profile,
     validate_run_metadata,
     validate_runtime_release_record,
-    validate_test_suite_result,
 )
+from kinetum_validation.evidence.nat_exchange import require_nat_exchange
 
 
 def _validate_benchmark_scenario(value: object) -> Dict[str, Any]:
@@ -71,7 +81,7 @@ def _validate_benchmark_scenario(value: object) -> Dict[str, Any]:
         scenario["deployment"] in _DEPLOYMENTS,
         scenario["test_type"] in _TEST_TYPES,
         scenario["backend"] in _BACKENDS,
-        scenario["stream_topology"] in {"default", "rx_rss_2"},
+        scenario["stream_topology"] in {p.value for p in StreamTopologyProfile},
         scenario["storage_profile"] in {profile.value for profile in StorageProfile},
         scenario["traffic_driver"] in _TRAFFIC_DRIVERS,
         (scenario["backend"] == "dpdk_tap")
@@ -166,7 +176,7 @@ def _benchmark_profile(
     """Resolve one benchmark profile through the validation registry authority."""
     profile = require_validation_profile(deployment, backend)
     try:
-        profile.bindings_file_for(StreamTopologyProfile(stream_topology), StorageProfile(storage_profile))
+        profile.binding_for(StreamTopologyProfile(stream_topology), StorageProfile(storage_profile))
     except ValueError as exc:
         raise JsonContractError("benchmark scenario has no exact profile") from exc
     return profile
@@ -197,6 +207,16 @@ def validate_benchmark_transition_multiset(
         )
 
 
+def require_benchmark_request(variant: str, runs: int, policy: str) -> None:
+    """Reject an ambiguous experiment identity or count before taking any ownership."""
+    name = require_string(variant, "benchmark variant")
+    if not name.isprintable() or len(name.encode("utf-8")) > 128:
+        raise JsonContractError("benchmark variant is malformed")
+    require_int(runs, "benchmark run count", minimum=1, maximum=999)
+    if require_string(policy, "benchmark inclusion policy") not in {"passed_only", "all_runs"}:
+        raise JsonContractError("benchmark inclusion policy is undeclared")
+
+
 def validate_benchmark_manifest(value: Dict[str, Any], completed: bool) -> None:
     """Validate one initial or terminal benchmark reproducibility manifest."""
     initial_keys = {
@@ -209,19 +229,13 @@ def validate_benchmark_manifest(value: Dict[str, Any], completed: bool) -> None:
         "benchmark manifest",
     )
     require_timestamp(value["timestamp"], "benchmark timestamp")
-    variant = require_string(value["variant"], "benchmark variant")
-    if len(variant.encode("utf-8")) > 128 or not variant.isprintable():
-        raise JsonContractError("benchmark variant is malformed")
-    if require_string(
-        value["inclusion_policy"], "benchmark inclusion policy"
-    ) not in {"passed_only", "all_runs"}:
-        raise JsonContractError("benchmark inclusion policy is undeclared")
+    runs = value["runs"]
+    require_benchmark_request(value["variant"], runs, value["inclusion_policy"])
     arguments = require_array(value["argv"], "benchmark argv")
     if not arguments:
         raise JsonContractError("benchmark argv is empty")
     for argument in arguments:
         require_string(argument, "benchmark argv value", allow_empty=True)
-    runs = require_int(value["runs"], "benchmark run count", minimum=1, maximum=999)
 
     scenario = _validate_benchmark_scenario(value["scenario"])
 
@@ -231,7 +245,7 @@ def validate_benchmark_manifest(value: Dict[str, Any], completed: bool) -> None:
         {
             "pps", "count", "packet_size", "all_sizes", "num_flows",
             "epoch_duration", "epoch_pps", "epoch_initial_duration",
-            "epoch_overlap_ms", "runtime_root", "validation_root",
+            "epoch_overlap_ms", "epoch_traffic", "runtime_root", "validation_root",
         },
         "benchmark configuration",
     )
@@ -251,30 +265,21 @@ def validate_benchmark_manifest(value: Dict[str, Any], completed: bool) -> None:
         maximum=_UINT32_MAX,
     )
     require_bool(config["all_sizes"], "benchmark all-sizes selection")
-    errors = packet_shape_errors(
-        DeploymentMode(scenario["deployment"]), StreamTopologyProfile(scenario["stream_topology"]),
-        TestType(scenario["test_type"]), config["packet_size"], config["num_flows"], config["all_sizes"],
+    packet = PacketConfig(pps=config["pps"], count=config["count"], packet_size=config["packet_size"],
+                          all_sizes=config["all_sizes"], num_flows=config["num_flows"])
+    epoch = EpochConfig(
+        duration_s=require_number(config["epoch_duration"], "benchmark epoch duration"),
+        initial_duration_s=require_number(config["epoch_initial_duration"], "benchmark initial duration"),
+        pps=config["epoch_pps"], overlap_window_ms=config["epoch_overlap_ms"],
+        traffic=require_string(config["epoch_traffic"], "benchmark epoch traffic"),
+    )
+    errors = workload_errors(
+        DeploymentMode(scenario["deployment"]), BackendType(scenario["backend"]),
+        StreamTopologyProfile(scenario["stream_topology"]), StorageProfile(scenario["storage_profile"]),
+        TestType(scenario["test_type"]), packet, epoch,
     )
     if errors:
         raise JsonContractError(errors[0])
-    for name in ("epoch_duration", "epoch_initial_duration"):
-        require_number(config[name], f"benchmark {name}", minimum=0.0)
-    window_fits = (
-        scenario["test_type"] not in {"epoch", "full"}
-        or epoch_window_has_capacity(
-            config["epoch_duration"], config["epoch_initial_duration"], config["epoch_overlap_ms"],
-            scenario["backend"] == "dpdk_pci",
-        )
-    )
-    timing_exact = all((
-        config["epoch_duration"] > 0.0,
-        config["epoch_initial_duration"] > 0.0,
-        config["epoch_initial_duration"] < config["epoch_duration"],
-        timed_packet_count_fits(config["epoch_pps"], config["epoch_duration"]),
-        window_fits,
-    ))
-    if not timing_exact:
-        raise JsonContractError("benchmark epoch timing is contradictory")
     runtime_root = require_absolute_path(
         config["runtime_root"], "benchmark runtime root"
     )
@@ -344,8 +349,7 @@ def validate_benchmark_epoch_load(result: Dict[str, Any], manifest: Dict[str, An
         return
     config = manifest["config"]
     evidence = require_epoch_load_artifact(
-        run_dir, epoch["load_qualified"], epoch["passed"], epoch["execution_transition_validated"],
-        epoch["boundary_count"], (config["epoch_initial_duration"], config["epoch_overlap_ms"]),
+        run_dir, epoch, (config["epoch_initial_duration"], config["epoch_overlap_ms"]),
     )
     if evidence is None:
         return
@@ -358,10 +362,19 @@ def validate_benchmark_epoch_load(result: Dict[str, Any], manifest: Dict[str, An
     population_count = 2 if scenario["traffic_driver"] == "trex" else 1
     target = manifest["config"]["epoch_pps"] * population_count / ingress_count
     rss = scenario["deployment"] == "parser_qos" and scenario["stream_topology"] == "rx_rss_2"
-    if ("rss" in evidence) != rss:
-        raise JsonContractError("epoch benchmark RSS evidence differs from the selected profile")
-    if rss and epoch["passed"] and (evidence["rss"]["packet"]["size"] != manifest["config"]["packet_size"]
-                                    or manifest["config"]["num_flows"] != 64):
+    occupied = config["epoch_traffic"] == "occupied"
+    population = evidence.keys() & {"ordinary", "occupied", "rss"}
+    required = {"rss"} if rss else set()
+    if scenario["stream_topology"] == "rx_rss_6":
+        required.add(config["epoch_traffic"])
+    if not population <= required or (epoch["passed"] and population != required):
+        raise JsonContractError("epoch traffic evidence differs from the benchmark workload")
+    if "ordinary" in evidence and evidence["ordinary"]["num_flows"] != config["num_flows"]:
+        raise JsonContractError("ordinary gateway flow count differs from the benchmark workload")
+    if epoch["passed"] and occupied and evidence["occupied"]["size"] != config["packet_size"]:
+        raise JsonContractError("gateway frame size differs from the benchmark workload")
+    if rss and epoch["passed"] and (evidence["rss"]["packet"]["size"] != config["packet_size"]
+                                    or config["num_flows"] != 64):
         raise JsonContractError("RSS frame size or flow count differs from the benchmark workload")
     for phase in (evidence["old"], evidence["new"]):
         if phase is not None and (
@@ -372,7 +385,7 @@ def validate_benchmark_epoch_load(result: Dict[str, Any], manifest: Dict[str, An
 
 
 def validate_benchmark_run_artifacts(
-    result: Dict[str, Any],
+    result: Dict[str, Any] | None,
     metadata: Dict[str, Any],
     manifest: Dict[str, Any],
     run_root: str,
@@ -382,8 +395,8 @@ def validate_benchmark_run_artifacts(
 
     Parameters
     ----------
-    result : Dict[str, Any]
-        Parsed per-run test-results artifact.
+    result : Dict[str, Any] or None
+        Parsed per-run results, or None when an interrupted attempt wrote only metadata.
     metadata : Dict[str, Any]
         Parsed per-run runtime/topology metadata artifact.
     manifest : Dict[str, Any]
@@ -391,8 +404,9 @@ def validate_benchmark_run_artifacts(
     run_root : str
         Exact absolute path of the run directory being consumed.
     """
-    validate_benchmark_result_identity(result, manifest)
     validate_run_metadata(metadata)
+    if result is not None:
+        require_nat_exchange(Path(run_root), result["nat_exchange"])
     scenario = _validate_benchmark_scenario(manifest["scenario"])
     config = require_object(manifest["config"], "benchmark configuration")
     profile = _benchmark_profile(
@@ -409,10 +423,11 @@ def validate_benchmark_run_artifacts(
         "timestamp_source": profile.timestamp_source,
         "rate_control_source": profile.rate_control_source,
         "latency_source": profile.latency_source,
-        "binding_file": profile.bindings_file_for(
-            _benchmark_stream_topology(scenario["stream_topology"]),
+        "epoch_traffic": config["epoch_traffic"],
+        "binding_file": profile.binding_for(
+            StreamTopologyProfile(scenario["stream_topology"]),
             StorageProfile(scenario["storage_profile"]),
-        ),
+        ).filename,
         "hardware_inventory": profile.hw_file,
         "runtime_root": config["runtime_root"],
         "validation_root": config["validation_root"],
@@ -425,16 +440,22 @@ def validate_benchmark_run_artifacts(
         raise JsonContractError("benchmark run metadata disagrees with its manifest")
     exact_run_root = require_absolute_path(run_root, "benchmark run root")
     if (
-        result["dry_run"]
-        or metadata["dry_run"]
+        metadata["dry_run"]
         or metadata["bundle_root"] != f"{exact_run_root}/runtime_bundle"
     ):
         raise JsonContractError("benchmark run lifecycle identity is contradictory")
+    gateway = scenario["stream_topology"] == "rx_rss_6"
+    if gateway and "worker_topology" not in metadata:
+        raise JsonContractError("benchmark gateway lacks its runtime worker bindings")
     if "worker_topology" in metadata:
         plan_file = Path(exact_run_root) / "runtime_bundle" / "configs" / "plan.pbtxt"
         if str(plan_file) != metadata["plan_file"] or not is_symlink_free_regular_file(plan_file):
             raise JsonContractError("benchmark worker bindings lack their exact packed plan")
-        parse_plan_topology(plan_file).check_input_bindings(metadata["worker_topology"]["bindings"]["rows"])
+        plan = parse_plan_topology(plan_file)
+        if gateway:
+            check_gateway_bindings(plan, metadata)
+        else:
+            plan.check_input_bindings(metadata["worker_topology"]["bindings"]["rows"])
     endpoint = require_object(
         metadata["traffic_endpoint"], "run metadata traffic endpoint"
     )
@@ -450,7 +471,7 @@ def validate_benchmark_run_artifacts(
     if any(endpoint[name] != expected for name, expected in expected_endpoint.items()):
         raise JsonContractError("benchmark traffic endpoint identity disagrees")
     _validate_benchmark_profile_ports(metadata["ports"], profile.ports)
-    if scenario["test_type"] == "minimum_frame":
+    if result is not None and scenario["test_type"] == "minimum_frame":
         packets = result["packet_tests"]
         if len(packets) > 1 or any(row["packet_size"] != 64 for row in packets):
             raise JsonContractError("minimum-frame result contains a foreign packet population")
@@ -484,11 +505,6 @@ def validate_benchmark_result_identity(
     }
     if any(result[name] != expected for name, expected in expected_identity.items()):
         raise JsonContractError("benchmark result identity disagrees with its manifest")
-
-
-def _benchmark_stream_topology(value: str) -> Any:
-    """Convert an admitted stream-topology spelling to its registry enum."""
-    return StreamTopologyProfile(value)
 
 
 def _validate_benchmark_profile_ports(
@@ -936,7 +952,7 @@ def validate_benchmark_summary(value: Dict[str, Any]) -> None:
     require_exact_keys(
         value,
         {
-            "variant", "inclusion_policy", "scenario", "epoch_pps",
+            "variant", "inclusion_policy", "scenario", "epoch_pps", "epoch_traffic",
             "total_runs", "passed_runs", "failed_runs", "failed_run_ids",
             "failure_reasons", "trex_identity", "scenario_metrics",
             "transition_metrics",
@@ -958,6 +974,8 @@ def validate_benchmark_summary(value: Dict[str, Any]) -> None:
         minimum=1,
         maximum=1_000_000_000,
     )
+    if require_string(value["epoch_traffic"], "benchmark traffic") not in {"ordinary", "occupied"}:
+        raise JsonContractError("benchmark epoch traffic is undeclared")
     total = require_int(
         value["total_runs"], "benchmark summary runs", minimum=1, maximum=999
     )
@@ -1078,6 +1096,7 @@ def validate_benchmark_summary_identity(
         summary["inclusion_policy"] == manifest["inclusion_policy"],
         summary["scenario"] == manifest["scenario"],
         summary["epoch_pps"] == manifest["config"]["epoch_pps"],
+        summary["epoch_traffic"] == manifest["config"]["epoch_traffic"],
     ))
     run_identity_exact = all((
         summary["total_runs"] == results["total_runs"],

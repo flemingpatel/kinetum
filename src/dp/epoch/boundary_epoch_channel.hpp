@@ -39,6 +39,7 @@
  * yields. Endpoint observations publish only at a bounded worker-turn boundary.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -176,6 +177,8 @@ static_assert(offsetof(boundary_data_transfer_result, transferred_count) == 0u &
  */
 class boundary_epoch_channel final {
     public:
+	using data_prefix = numa_spsc_ring<packet_record *>::read_prefix;  ///< FIFO borrow during DATA admission.
+
 	/**
 	 * @brief Materialize one complete empty channel from compiled truth.
 	 *
@@ -214,47 +217,69 @@ class boundary_epoch_channel final {
 	[[nodiscard]] boundary_data_transfer_result try_send_data(std::span<packet_record *const> records) noexcept;
 
 	/**
+	 * @brief Claim announced DATA without polling every empty ring.
+	 * @return True when this receiver should inspect the ring.
+	 */
+	[[nodiscard]] bool receive_ready() noexcept
+	{
+		if ((arrivals_->pending & arrival_bit_) == 0u &&
+		    arrivals_->announced.load(std::memory_order_acquire) != 0u) {
+			arrivals_->pending |= arrivals_->announced.exchange(0u, std::memory_order_acquire);
+		}
+		return (arrivals_->pending & arrival_bit_) != 0u;
+	}
+
+	/** @brief Clear a short unblocked read locally. A concurrent release remains announced. */
+	void yield_receive() noexcept
+	{
+		arrivals_->pending &= ~arrival_bit_;
+	}
+
+	/**
 	 * @brief Consume one locally admitted DATA prefix through the shared SPSC core.
 	 *
-	 * The callback validates the record and reserves its destination before
-	 * accepting it, then establishes credit and local ownership before returning
-	 * true. False retains that record and the complete suffix in DATA. Completed
-	 * sequence truth advances only after accepted ownership and ring consumption.
+	 * The callback validates every accepted record, reserves its destination
+	 * and establishes credit and local ownership before returning the count.
+	 * The first refused record and its suffix remain in DATA. The completed
+	 * sequence advances only after the ring publishes its retired prefix.
 	 *
 	 * @tparam accept_type Nonthrowing owner-local admission and ownership callback.
 	 * @param maximum Maximum packets considered, bounded by the worker burst.
-	 * @param accept Receives the FIFO head. It may not invoke foreign callbacks,
-	 *        reenter this channel, or retain an unaccepted record borrow.
+	 * @param accept Receives a nonempty prefix within the remaining sequence
+	 *        range. It cannot invoke foreign code, reenter or retain the borrow.
 	 * @return Exact consumed prefix and any sequence exhaustion before the next
 	 *         affected transfer. No receive-completion claim escapes this call.
 	 */
 	template <typename accept_type>
 	[[nodiscard]] boundary_data_transfer_result receive_data(std::size_t maximum, accept_type &&accept) noexcept
-		requires std::is_nothrow_invocable_r_v<bool, accept_type &, packet_record *>
+		requires(std::is_nothrow_invocable_v<accept_type &, const data_prefix &> &&
+			 std::is_same_v<std::invoke_result_t<accept_type &, const data_prefix &>, std::size_t>)
 	{
 		auto &receiver = receiver_slot_->owner;
 		if (receiver.receive_in_progress || maximum > common::runtime_sizing::PACKET_MAX_BURST_SIZE) {
 			std::terminate();
 		}
+		const auto sequence = receiver.data_dequeued.value();
+		if (!valid_boundary_data_sequence(sequence)) {
+			std::terminate();
+		}
 		receiver.receive_in_progress = true;
 		boundary_data_transfer_result result;
-		const auto consumed = data_ring_->consume_prefix(maximum, [&](packet_record *const &record) noexcept {
-			if (record == nullptr) {
+		const auto admit = [&](const data_prefix &published) noexcept {
+			const auto limit =
+				std::min<std::size_t>(published.size(), MAX_BOUNDARY_DATA_SEQUENCE - sequence);
+			const auto offer = published.first(limit);
+			const auto count = limit == 0u ? std::size_t{0} : std::invoke(accept, offer);
+			if (count > limit) {
 				std::terminate();
 			}
-			if (!successful_data_sequence::can_advance(receiver.data_dequeued.value(),
-								   result.transferred_count + 1u)) {
-				result.sequence_exhausted = true;
-				return false;
-			}
-			if (!std::invoke(accept, record)) {
-				return false;
-			}
-			++result.transferred_count;
-			return true;
-		});
-		if (consumed != result.transferred_count ||
-		    (consumed != 0u && !receiver.data_dequeued.record_success(consumed))) {
+			// Reaching the last legal sequence is valid until another head needs it.
+			result.sequence_exhausted = count == limit && limit < published.size();
+			return count;
+		};
+		result.transferred_count = data_ring_->consume_batch(maximum, admit);
+		if (result.transferred_count != 0u &&
+		    !receiver.data_dequeued.record_success(result.transferred_count)) {
 			std::terminate();
 		}
 		receiver.receive_in_progress = false;
@@ -454,16 +479,18 @@ class boundary_epoch_channel final {
 			       boundary_epoch_worker_slab &receiver_slab, std::size_t receiver_slot_index,
 			       boundary_epoch_worker_slab::receiver_slot &receiver_slot) noexcept;
 
-	uint32_t boundary_index_{0};					 ///< Exact compact boundary identity.
-	uint32_t from_stage_instance_index_{0};				 ///< Exact executable source endpoint.
-	uint32_t to_stage_instance_index_{0};				 ///< Exact executable destination endpoint.
-	uint32_t sender_worker_index_{0};				 ///< Sole DATA/CUT producer and ACK consumer.
-	uint32_t receiver_worker_index_{0};				 ///< Sole DATA/CUT consumer and ACK producer.
-	uint64_t runtime_generation_{0};				 ///< Exact materialized generation identity.
-	int32_t data_ring_numa_node_{-1};				 ///< Exact receiver-local DATA placement.
-	numa_owner<numa_spsc_ring<packet_record *>> data_ring_;		 ///< Sole plan-sized DATA owner.
-	boundary_epoch_worker_slab *sender_slab_{nullptr};		 ///< Stable sender-worker storage lifetime.
-	std::size_t sender_slot_index_{0};				 ///< Exact claimed outbound ordinal.
+	uint32_t boundary_index_{0};					///< Exact compact boundary identity.
+	boundary_epoch_worker_slab::arrival_group *arrivals_{nullptr};	///< Borrowed receiver group.
+	uint64_t arrival_bit_{0};				 ///< Exact endpoint bit within the arrival group.
+	uint32_t from_stage_instance_index_{0};			 ///< Exact executable source endpoint.
+	uint32_t to_stage_instance_index_{0};			 ///< Exact executable destination endpoint.
+	uint32_t sender_worker_index_{0};			 ///< Sole DATA/CUT producer and ACK consumer.
+	uint32_t receiver_worker_index_{0};			 ///< Sole DATA/CUT consumer and ACK producer.
+	uint64_t runtime_generation_{0};			 ///< Exact materialized generation identity.
+	int32_t data_ring_numa_node_{-1};			 ///< Exact receiver-local DATA placement.
+	numa_owner<numa_spsc_ring<packet_record *>> data_ring_;	 ///< Sole plan-sized DATA owner.
+	boundary_epoch_worker_slab *sender_slab_{nullptr};	 ///< Stable sender-worker storage lifetime.
+	std::size_t sender_slot_index_{0};			 ///< Exact claimed outbound ordinal.
 	boundary_epoch_worker_slab::sender_slot *sender_slot_{nullptr};	 ///< Borrowed sender-local state.
 	boundary_epoch_worker_slab *receiver_slab_{nullptr};		 ///< Stable receiver-worker storage lifetime.
 	std::size_t receiver_slot_index_{0};				 ///< Exact claimed inbound ordinal.

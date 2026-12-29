@@ -6,7 +6,8 @@
 import ipaddress
 import struct
 
-from ..config.types import CONSTANTS, PacketConfig
+from ..config.limits import CONSTANTS
+from ..config.run import PacketConfig
 
 
 def internet_checksum(data: bytes) -> int:

@@ -266,6 +266,7 @@ udp_rx_port::udp_rx_port(const packet_storage_domain_operations &storage_operati
 {
 	burst_operations_.state = this;
 	burst_operations_.receive_burst = &udp_rx_port::receive_burst_;
+	burst_operations_.request_multiple = 1u;
 	burst_operations_.maximum_burst = static_cast<uint16_t>(
 		std::min<uint32_t>(descriptor_count, kinetum::common::runtime_sizing::PACKET_MAX_BURST_SIZE));
 	burst_operations_.logical_port = logical_port;

@@ -243,15 +243,15 @@ struct io_storage_binding;
 
 /** @brief I/O-driver transfer and steering capabilities. */
 struct io_driver_projection {
-	packet_access_agent_mask packet_access_agents;	    ///< Agents used by native transfer.
-	io_direction_mask directions;			    ///< Supported RX/TX directions.
-	steering_capability_mask steering;		    ///< Supported steering mechanisms.
-	std::span<const std::string_view> rss_hash_fields;  ///< Exact supported RSS field sequence.
-	uint32_t maximum_rss_key_bytes;			    ///< Largest exact RSS key accepted by the contract.
-	bool supports_symmetric_rss;			    ///< Contract admits native symmetric RSS proof.
-	uint32_t maximum_driver_queue_id;		    ///< Largest representable queue ID per port/direction.
-	uint32_t maximum_descriptor_count;		    ///< Largest representable queue descriptor count.
-	bool dense_zero_based_queues;			    ///< Queue IDs must form the exact range [0, count).
+	packet_access_agent_mask packet_access_agents;				 ///< Agents used by native transfer.
+	io_direction_mask directions;						 ///< Supported RX/TX directions.
+	steering_capability_mask steering;					 ///< Supported steering mechanisms.
+	std::span<const std::span<const std::string_view>> rss_field_sequences;	 ///< Complete admitted RSS selections.
+	uint32_t maximum_rss_key_bytes;	    ///< Largest exact RSS key accepted by the contract.
+	bool supports_symmetric_rss;	    ///< Contract admits native symmetric RSS proof.
+	uint32_t maximum_driver_queue_id;   ///< Largest representable queue ID per port/direction.
+	uint32_t maximum_descriptor_count;  ///< Largest representable queue descriptor count.
+	bool dense_zero_based_queues;	    ///< Queue IDs must form the exact range [0, count).
 	/**
 	 * @brief Prove native storage-shape and facility compatibility for the complete set.
 	 * @param binding Call-borrowed queue facts after common direction/access validation.

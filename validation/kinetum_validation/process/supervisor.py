@@ -18,12 +18,10 @@ import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, TextIO
 
-from ..config.types import CONSTANTS, ProcessConfig, control_socket_directories
-from ..config.logger import log_info, log_warn
-from .installation import (
-    is_symlink_free_directory,
-    is_symlink_free_regular_file,
-)
+from ..config.limits import CONSTANTS
+from ..config.run import ProcessConfig, control_socket_directories
+from ..logger import log_info, log_warn
+from .installation import is_symlink_free_directory, is_symlink_free_regular_file
 from .system_tools import exact_subprocess_environment
 from .kinetumctl import KinetumCtl
 

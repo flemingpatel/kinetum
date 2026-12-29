@@ -31,22 +31,12 @@ class TestBenchmarkReportPreflight(unittest.TestCase):
         """Matplotlib unavailability rejects before CSV/table publication."""
         with tempfile.TemporaryDirectory() as directory:
             benchmark_root = Path(directory).resolve()
-            (benchmark_root / "benchmark_summary.json").write_text(
-                "{}\n", encoding="utf-8"
-            )
-            (benchmark_root / "manifest.json").write_text(
-                "{}\n", encoding="utf-8"
-            )
             arguments = Namespace(
                 input_dir=benchmark_root,
                 inclusion_policy="passed-only",
             )
             with patch.object(
-                benchmark_cli,
-                "parse_exact_json_object",
-                side_effect=[{"inclusion_policy": "passed_only"}, {}],
-            ), patch.object(
-                benchmark_cli, "validate_benchmark_summary_identity"
+                benchmark_cli, "read_aggregate", return_value=(None, {})
             ), patch.object(
                 benchmark_cli,
                 "require_figure_backend",

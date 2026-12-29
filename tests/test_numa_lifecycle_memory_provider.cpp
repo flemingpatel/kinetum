@@ -338,7 +338,7 @@ TEST(numa_lifecycle_memory_provider, failed_numa_mapping_rolls_back_reservation_
 	}
 }
 
-/** @brief The real lifecycle producer requests advice while preserving exact size and caller alignment. */
+/** @brief The lifecycle provider withdraws advice before publishing a block of the requested size and alignment. */
 TEST(numa_lifecycle_memory_provider, advice_preserves_caller_geometry)
 {
 	const int32_t numa_node = test::required_memory_numa_node();
@@ -356,7 +356,7 @@ TEST(numa_lifecycle_memory_provider, advice_preserves_caller_geometry)
 	EXPECT_EQ(block.alignment, TEST_ALIGNMENT);
 	EXPECT_EQ(block.numa_node, numa_node);
 	EXPECT_EQ(reinterpret_cast<std::uintptr_t>(block.data) % TEST_ALIGNMENT, 0u);
-	EXPECT_TRUE(test::has_hugepage_advice(block.data, block.size, true));
+	EXPECT_TRUE(test::has_thp_exclusion(block.data, block.size, true));
 }
 
 /** @brief Concurrent callers retain exact independent mapping ownership. */

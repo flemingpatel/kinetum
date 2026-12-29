@@ -1226,8 +1226,8 @@ compiler validates the graph; providers reserve and construct native resources.
   `io_driver_instances[]`, `packet_storage_domains[]`,
   `execution_provider_instances[]`, `storage_transitions[]`, `ports[]`,
   `stage_instances[]`, `io_streams[]`, `traffic_steering_profiles[]`,
-  `module_context_domains[]`, worker/service placements, and cross-worker
-  `boundaries[]`.
+  `receive_affinities[]`, `module_context_domains[]`, worker/service
+  placements, and cross-worker `boundaries[]`.
 - Every provider configuration is a role-correct canonical `Any` under the
   pure contract catalog. Provider instance and facility-reference arrays are
   exact, deterministic, and validated in both directions; no provider enum,
@@ -1235,10 +1235,20 @@ compiler validates the graph; providers reserve and construct native resources.
   order supplies missing meaning.
 - One shared cold-path compiler validates exact facilities, workers, streams,
   queues, sources, sinks, reachable storage domains, execution access,
-  transition-set equality, participant DAG, runtime-service and lifecycle NUMA
-  coverage, steering, bounded transition policy, and packet-buffer floors.
+  transition-set equality, acyclic executable packet routes, acyclic output
+  CUT dependencies and sufficient staging capacity for every admitted storage
+  and worker transfer, runtime-service and lifecycle NUMA coverage, steering,
+  bounded transition policy, and packet-buffer floors.
   Gluon self-checks its emission through that compiler; Quark and DP consume
   the same compact artifact instead of rebuilding structural truth.
+  Worker identities may recur along an acyclic packet path. The compiler
+  derives which incoming boundaries can still feed each output. The sender
+  may seal an output only after old source admission has closed, the worker
+  has retired its currently held old work and all inputs that can still feed
+  that output have drained. Worker activation still requires every inbound
+  CUT drained, all local old work retired and every outbound CUT published.
+  Capacity admission covers every slot retained across a storage or worker
+  transfer and every possible FIFO head.
 - Access-agent identity does not imply packet shape. Storage and execution
   projections state contiguous CPU read and write independently, and the
   compiler proves the exact requirement for every reachable domain. Writable
@@ -1269,7 +1279,8 @@ compiler validates the graph; providers reserve and construct native resources.
   worker reports `RUNNING` behind the closed packet-body gate, the generation
   owner activates the canonical driver set, publishes `PACKET_READY`, and only
   then releases packet execution. Shutdown closes worker source polling,
-  drains and joins the worker DAG, then deactivates drivers in reverse order
+  propagates terminal closure through the compiled output dependencies,
+  drains and joins every worker, then deactivates drivers in reverse order
   before retiring their storage, facility, or component dependencies. A
   partial activation rolls back its exact prefix; unprovable rollback or
   retirement fails stop.

@@ -7,13 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from kinetum_validation.backend.dpdk_tap import DPDKTapBackend
-from kinetum_validation.config.types import (
-    BackendConfig,
-    BackendType,
-    CONSTANTS,
-    DEPLOYMENT_SPECS,
-    DeploymentMode,
-)
+from kinetum_validation.config.run import BackendConfig
+from kinetum_validation.config.profiles import BackendType, DEPLOYMENT_SPECS, DeploymentMode
+from kinetum_validation.config.limits import CONSTANTS
 
 
 @contextmanager

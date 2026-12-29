@@ -287,7 +287,11 @@ class prefix_descriptor_storage final {
 	uint32_t stop_after{0};				///< Inject zero progress after this many accepted records.
 	bool duplicate_next{false};			///< Inject one duplicate across cold prefix calls.
 
-	/** @brief Construct real records whose operation and byte identities match this storage. */
+	/**
+	 * @brief Construct records bound to this storage and its operation table.
+	 * @param population Number of records in the pool.
+	 * @param prefix_limit Maximum records issued by one acquisition.
+	 */
 	prefix_descriptor_storage(uint32_t population, uint16_t prefix_limit)
 		: stop_after(population)
 		, records_(std::make_unique<packet_record[]>(population))
@@ -330,7 +334,12 @@ class prefix_descriptor_storage final {
 	prefix_descriptor_storage &operator=(const prefix_descriptor_storage &) = delete;
 
     private:
-	/** @brief Issue a valid short prefix until the configured no-progress edge. */
+	/**
+	 * @param state Storage fixture that owns the records.
+	 * @param[out] output Caller slots for the issued prefix.
+	 * @param capacity Number of available slots.
+	 * @return Issued prefix length, or zero at the configured stop.
+	 */
 	static uint16_t acquire_(void *state, packet_record **output, uint16_t capacity) noexcept
 	{
 		auto &self = *static_cast<prefix_descriptor_storage *>(state);
@@ -353,12 +362,18 @@ class prefix_descriptor_storage final {
 		}
 		return count;
 	}
-	/** @brief No writable-clone capability is advertised by this fixture. */
+	/** @return Null because the fixture does not support writable clones. */
 	static packet_record *decline_clone_(void *, const packet_record *) noexcept
 	{
 		return nullptr;
 	}
-	/** @brief Preflight complete one-byte origins and initialize only the accepted prefix. */
+	/**
+	 * @param state Storage owner supplying the destination records.
+	 * @param origins One-byte payloads checked before acquiring storage.
+	 * @param[out] records Destination slots for the copied prefix.
+	 * @param count Number of offered origins.
+	 * @return Copied prefix length, or zero on invalid input or exhaustion.
+	 */
 	static uint16_t copy_origins_(void *state, const packet_origin_view *origins, packet_record **records,
 				      uint16_t count) noexcept
 	{
@@ -379,7 +394,12 @@ class prefix_descriptor_storage final {
 		}
 		return acquired;
 	}
-	/** @brief Report the fixture's quiescent exact population through the complete ABI. */
+	/**
+	 * @param state Quiescent storage owner.
+	 * @param[out] observation Exact available and in-use counts.
+	 * @param[out] diagnostic Optional diagnostic cleared on success.
+	 * @return OK on success or INVALID_ARGUMENT for a missing owner or output.
+	 */
 	static kinetum_provider_status observe_(void *state, kinetum_provider_storage_observation *observation,
 						kinetum_provider_diagnostic *diagnostic) noexcept
 	{
@@ -398,7 +418,12 @@ class prefix_descriptor_storage final {
 		}
 		return KINETUM_PROVIDER_STATUS_OK;
 	}
-	/** @brief Validate and retire the exact accepted prefix through the original operation table. */
+	/**
+	 * @brief Validate and retire each record through the original storage owner.
+	 * @param state Storage fixture that issued the records.
+	 * @param records Returned prefix.
+	 * @param count Number of records to retire.
+	 */
 	static void release_(void *state, packet_record *const *records, uint16_t count) noexcept
 	{
 		auto &self = *static_cast<prefix_descriptor_storage *>(state);
@@ -829,6 +854,7 @@ TEST(udp_io, rx_rejects_truncation_and_compacts_valid_prefix)
 
 	packet_record *records[3]{};
 	const auto &operations = port->burst_operations();
+	EXPECT_EQ(operations.request_multiple, 1u);
 	const auto outcome = operations.receive_burst(operations.state, records, 3);
 	const uint16_t received = outcome.transferred_count;
 

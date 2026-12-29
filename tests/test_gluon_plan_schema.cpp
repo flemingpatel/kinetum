@@ -112,7 +112,7 @@ void expect_exact_message_schema(const google::protobuf::Descriptor *descriptor,
  */
 TEST(gluon_plan_schema, deployment_plan_fields_are_compact_and_complete)
 {
-	constexpr std::array<expected_field, 20> EXPECTED_FIELDS{{
+	constexpr std::array<expected_field, 21> EXPECTED_FIELDS{{
 		{"plan_id", 1, field_descriptor::TYPE_STRING, false, nullptr},
 		{"pipeline", 2, field_descriptor::TYPE_MESSAGE, false, "kinetum.axiom.v1.Pipeline"},
 		{"regions", 3, field_descriptor::TYPE_MESSAGE, true, "kinetum.gluon.v1.Region"},
@@ -140,6 +140,7 @@ TEST(gluon_plan_schema, deployment_plan_fields_are_compact_and_complete)
 		 "kinetum.gluon.v1.RuntimeServicePlacement"},
 		{"module_context_domains", 21, field_descriptor::TYPE_MESSAGE, true,
 		 "kinetum.gluon.v1.ModuleContextDomain"},
+		{"receive_affinities", 22, field_descriptor::TYPE_MESSAGE, true, "kinetum.gluon.v1.ReceiveAffinity"},
 	}};
 
 	expect_exact_message_schema(kinetum::gluon::v1::DeploymentPlan::descriptor(), EXPECTED_FIELDS);
@@ -397,7 +398,12 @@ TEST(gluon_plan_schema, deployment_binding_root_and_transition_fields_are_compac
 		{"staging_capacity", 8, field_descriptor::TYPE_UINT32, false, nullptr},
 		{"staging_numa_node", 9, field_descriptor::TYPE_INT32, false, nullptr, true},
 	}};
-	constexpr std::array<expected_field, 10> ROOT_FIELDS{{
+	constexpr std::array<expected_field, 2> AFFINITY_FIELDS{{
+		{"logical_stage_id", 1, field_descriptor::TYPE_STRING, false, nullptr},
+		{"reference_port", 2, field_descriptor::TYPE_STRING, false, nullptr},
+	}};
+	expect_exact_message_schema(kinetum::gluon::v1::ReceiveAffinity::descriptor(), AFFINITY_FIELDS);
+	constexpr std::array<expected_field, 13> ROOT_FIELDS{{
 		{"process_facility_instances", 1, field_descriptor::TYPE_MESSAGE, true,
 		 "kinetum.gluon.v1.ProcessFacilityInstance"},
 		{"io_driver_instances", 2, field_descriptor::TYPE_MESSAGE, true, "kinetum.gluon.v1.IoDriverInstance"},
@@ -416,6 +422,9 @@ TEST(gluon_plan_schema, deployment_binding_root_and_transition_fields_are_compac
 		 "kinetum.gluon.v1.ActiveOriginBinding"},
 		{"module_context_resource_bindings", 10, field_descriptor::TYPE_MESSAGE, true,
 		 "kinetum.gluon.v1.ModuleContextResourceBinding"},
+		{"receive_affinities", 11, field_descriptor::TYPE_MESSAGE, true, "kinetum.gluon.v1.ReceiveAffinity"},
+		{"boundary_data_capacity", 12, field_descriptor::TYPE_UINT32, false, nullptr, true},
+		{"boundary_hold_capacity", 13, field_descriptor::TYPE_UINT32, false, nullptr, true},
 	}};
 
 	expect_exact_message_schema(kinetum::gluon::v1::StorageTransitionBinding::descriptor(), TRANSITION_FIELDS);

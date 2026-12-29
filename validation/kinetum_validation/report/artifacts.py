@@ -7,28 +7,29 @@ import math
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, TextIO
+from typing import List, Optional, TextIO, Any
 
-from ..config.types import (
-    AnalysisResult, BackendProfile, PacketStats, TestSuiteResult, TrafficDriverType, TransitionType,
-)
-from ..engine.json_contract import (
+from ..results import AnalysisResult, PacketStats, TestSuiteResult
+from ..config.run import TestConfig
+from ..config.profiles import BackendProfile, TrafficDriverType, TransitionType
+from ..evidence.transitions import (
     EXPECTED_TRANSITION_TYPES_BY_TEST,
-    MAX_JSON_DOCUMENT_CHARACTERS,
-    parse_exact_json_object,
     read_transition_metrics,
-    validate_test_suite_result,
     validate_transition_metric_record,
 )
+from ..json_fields import MAX_JSON_DOCUMENT_CHARACTERS, parse_exact_json_object
+from ..evidence.suite import validate_test_suite_result
 from ..process.installation import is_symlink_free_regular_file
-from ..process.telemetry import PortStatsResult, StatsResult
-from ..process.epoch_load import EpochLoadPhase, require_epoch_load_artifact, validate_epoch_load_evidence
-from ..process.kinetumctl import ApplyConfigResult
-from ..process.guardrails_observation import GuardrailsRead, parse_guardrails_json
+from ..control.telemetry import PortStatsResult, StatsResult
+from ..evidence.epoch_load import EpochLoadPhase, require_epoch_load_artifact, validate_epoch_load_evidence
+from ..control.mutations import ApplyConfigResult
+from ..control.guardrails_observation import GuardrailsRead, parse_guardrails_json
 from .console import ConsoleReporter
 from ..statistics import nearest_rank_percentile
-from ..process.telemetry_validation import boundary_transition_is_complete, worker_counters_are_exact
+from ..control.telemetry_validation import boundary_transition_is_complete, worker_counters_are_exact
 from ..process.system_tools import RECOVERABLE_EXCEPTIONS
+from ..evidence.metadata import validate_run_metadata
+from ..evidence.nat_exchange import require_nat_exchange
 
 
 class RunArtifacts:
@@ -38,6 +39,73 @@ class RunArtifacts:
         """Bind an already-owned output directory and the run's reporter."""
         self.output_dir = output_dir
         self.reporter = reporter
+
+    def save_run_metadata(
+        self,
+        config: TestConfig,
+        release: dict | None,
+        plan_file: Path,
+        bundle_root: Path,
+        trex_identity: Optional[dict[str, Any]],
+        observed: Optional[StatsResult] = None,
+    ) -> None:
+        """Persist backend, topology, and observed generator provenance."""
+        if release is None:
+            raise RuntimeError("run metadata requires admitted runtime release identity")
+        profile = config.backend_profile
+        metadata = {
+            "epoch_traffic": config.epoch.traffic,
+            "backend": config.backend.backend_type.value,
+            "traffic_driver": profile.traffic_driver.value,
+            "stream_topology": config.stream_topology.value,
+            "storage_profile": config.storage_profile.value,
+            "timestamp_source": profile.timestamp_source,
+            "rate_control_source": profile.rate_control_source,
+            "latency_source": profile.latency_source,
+            "binding_file": config.bindings_file,
+            "hardware_inventory": profile.hw_file,
+            "runtime_release": release,
+            "runtime_root": str(config.process.runtime_root),
+            "validation_root": str(config.process.validation_root),
+            "bundle_root": str(bundle_root),
+            "plan_file": str(plan_file),
+            "dry_run": config.dry_run,
+            "ports": [
+                {
+                    "logical_name": port.logical_name,
+                    "traffic_role": port.traffic_role,
+                    "runtime_direction": port.runtime_direction,
+                    "tap_iface": port.tap_iface,
+                    "peer_iface": port.peer_iface,
+                    "peer_ip": port.peer_ip,
+                    "traffic_port_id": port.traffic_port_id,
+                    "runtime_mac": port.runtime_mac,
+                }
+                for port in config.backend.ports
+            ],
+            "traffic_endpoint": {
+                "host": config.traffic.host,
+                "ssh_port": config.traffic.ssh_port,
+                "python": config.traffic.python,
+                "work_dir": config.traffic.work_dir,
+                "trex_server": config.traffic.trex_server,
+                "trex_api_path": config.traffic.trex_api_path,
+                "trex_ports": list(config.traffic.trex_ports),
+                "trex_identity": trex_identity,
+            },
+        }
+        if observed is not None:
+            metadata["worker_topology"] = {
+                "runtime_generation": observed.runtime_generation,
+                "worker_count": observed.expected_workers,
+                "bindings": {"rows": [row.wire_row() for row in observed.packet_bindings]},
+            }
+        validate_run_metadata(metadata)
+        metadata_file = config.output_dir / "run_metadata.json"
+        with open(metadata_file, "x", encoding="utf-8") as f:
+            json.dump(metadata, f, allow_nan=False, indent=2, sort_keys=True)
+            f.write("\n")
+        self.reporter.print_progress(f"Run metadata saved to {metadata_file}")
 
     def write_stats(self, stats: StatsResult) -> None:
         """Write observations or a query-failure note; only success yields JSON and a summary."""
@@ -902,7 +970,7 @@ class RunArtifacts:
     def write_epoch_load(
         self, old: Optional[EpochLoadPhase], new: Optional[EpochLoadPhase],
         applied: Optional[ApplyConfigResult], failure: str, *, execution: Optional[dict] = None,
-        rss: Optional[dict] = None,
+        rss: Optional[dict] = None, occupied: Optional[dict] = None, ordinary: Optional[dict] = None,
     ) -> None:
         """Retain bounded load witnesses even when the mutation or qualification fails.
 
@@ -917,6 +985,8 @@ class RunArtifacts:
             "apply": asdict(applied) if applied is not None else None,
             "load_qualified": qualified, "failure": failure,
             **({"rss": rss} if rss is not None else {}),
+            **({"occupied": occupied} if occupied is not None else {}),
+            **({"ordinary": ordinary} if ordinary is not None else {}),
             **({"execution": execution} if execution is not None else {}),
         }
         validate_epoch_load_evidence(payload)
@@ -1095,18 +1165,10 @@ class RunArtifacts:
 
             validate_test_suite_result(data)
             if result.nat_exchange is not None:
-                evidence_file = self.output_dir / "nat_exchange.json"
-                if not is_symlink_free_regular_file(evidence_file):
-                    raise RuntimeError("NAT exchange result omitted its packet evidence")
-                evidence = parse_exact_json_object(evidence_file.read_text(encoding="utf-8"), "NAT exchange evidence")
-                if evidence.get("passed") is not result.nat_exchange.passed:
-                    raise RuntimeError("NAT exchange result contradicts its packet evidence")
+                require_nat_exchange(self.output_dir, data["nat_exchange"])
             self._require_transition_artifacts(result)
             if result.epoch_test is not None and not result.dry_run:
-                require_epoch_load_artifact(
-                    self.output_dir, result.epoch_test.load_qualified, result.epoch_test.passed,
-                    result.epoch_test.execution_transition_validated, result.epoch_test.boundary_count,
-                )
+                require_epoch_load_artifact(self.output_dir, data["epoch_test"])
 
             with open(results_file, "x", encoding="utf-8") as f:
                 json.dump(data, f, allow_nan=False, indent=2, sort_keys=True)

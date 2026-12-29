@@ -9,17 +9,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from kinetum_validation.engine.json_contract import (
-    parse_exact_json_object,
-    require_exact_keys,
-    require_object,
-)
+from kinetum_validation.json_fields import require_exact_keys, require_object
 from kinetum_validation.statistics import format_number as _fmt
 
-from .contracts import validate_benchmark_summary_identity
 
-
-def generate_tables(input_dir: Path, artifacts_dir: Path) -> None:
+def generate_tables(input_dir: Path, artifacts_dir: Path, summary: dict) -> None:
     """
     Generate markdown tables from benchmark_summary.json.
 
@@ -34,6 +28,8 @@ def generate_tables(input_dir: Path, artifacts_dir: Path) -> None:
         Benchmark root directory.
     artifacts_dir : Path
         Output directory for derived artifacts.
+    summary : dict
+        Admitted aggregate checked against the same ledger as the raw CSVs.
     """
     if (
         artifacts_dir != input_dir / "artifacts"
@@ -41,21 +37,6 @@ def generate_tables(input_dir: Path, artifacts_dir: Path) -> None:
         or artifacts_dir.is_symlink()
     ):
         raise ValueError("benchmark table output lacks the exact artifact owner")
-    summary_path = input_dir / "benchmark_summary.json"
-    if not summary_path.is_file() or summary_path.is_symlink():
-        raise ValueError(f"benchmark_summary.json not found in {input_dir}")
-
-    with open(summary_path, encoding="utf-8") as f:
-        summary = parse_exact_json_object(f.read(), "benchmark summary")
-    manifest_path = input_dir / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ValueError(f"manifest.json not found in {input_dir}")
-    with open(manifest_path, encoding="utf-8") as manifest_file:
-        manifest = parse_exact_json_object(
-            manifest_file.read(), "benchmark manifest"
-        )
-    validate_benchmark_summary_identity(summary, manifest)
-
     tables_dir = artifacts_dir / "tables"
     tables_dir.mkdir(mode=0o750)
 

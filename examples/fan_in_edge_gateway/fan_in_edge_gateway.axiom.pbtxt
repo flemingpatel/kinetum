@@ -1,29 +1,14 @@
 # Fan-In Edge Gateway Pipeline
 #
-# Multi-ingress edge gateway pipeline:
-# - Each ingress worker owns RX, parsing, and its ACL context
-# - NAT is the join point; its selector chooses the exact session owner
-# - Exact BoundaryPlacement ownership derives from executable stage instances
-#   and workers; logical region IDs alone never authorize a boundary
+# The deployment binding and region count determine the packet workers.
+# RSS selects an ingress queue. NAT selects the connection owner. Gluon
+# creates one directed boundary for each allowed cross-worker stage pair.
+# Local and remote predecessors participate in the same policy change.
 #
-# During an ordered transition, each NAT worker drains all its inbound DATA cuts
-# and retires local old work before activating and acknowledging either input.
-#
-# The preferred-region pins are load-bearing:
-#   rx0 -> parse0 -> acl0 @ region 0
-#   rx1 -> parse1 -> acl1 @ region 1
-#   nat -> qos -> tx @ region 2
-#
-# Executable boundary IDs and owners derive from stage-instance and worker IDs,
-# not region-pair naming or a join-marker switch.
-#
-# Flow:
 #   wan0 -> rx0 -> parse0 -> acl0 \
-#                                 -> NAT -> QoS -> lan0 (tx, r2)
+#                                 -> NAT -> QoS -> lan0
 #   wan1 -> rx1 -> parse1 -> acl1 /
 #
-# Uses the built-in ACL, NAT44, and QoS modules.
-
 pipeline_id: "fan_in_edge_gateway_v1"
 allow_dag: true  # Pipeline has fan-in (acl0 + acl1 -> nat)
 
@@ -35,7 +20,7 @@ metadata {
 }
 
 # ============================================================================
-# Multi-Ingress RX Stages (Separate Regions Required for Join Gating)
+# Multi-Ingress RX Stages
 # ============================================================================
 
 stages {
@@ -43,8 +28,7 @@ stages {
   kind: STAGE_KIND_RX
   execution_mode: EXECUTION_MODE_PASSIVE
   io { interface: "wan0" }
-  preferred_region: 0
-  description: "Ingress from WAN port 0 (region 0)"
+  description: "Ingress from WAN port 0"
 }
 
 stages {
@@ -52,19 +36,17 @@ stages {
   kind: STAGE_KIND_RX
   execution_mode: EXECUTION_MODE_PASSIVE
   io { interface: "wan1" }
-  preferred_region: 1
-  description: "Ingress from WAN port 1 (region 1)"
+  description: "Ingress from WAN port 1"
 }
 
 # ============================================================================
-# Ingress Parsing and ACL (One Chain Per Ingress Worker)
+# Ingress Parsing and ACL
 # ============================================================================
 
 stages {
   stage_id: "parse0"
   kind: STAGE_KIND_PARSE_IPV4
   execution_mode: EXECUTION_MODE_PASSIVE
-  preferred_region: 0
   description: "Parse IPv4 headers from wan0"
 }
 
@@ -72,7 +54,6 @@ stages {
   stage_id: "parse1"
   kind: STAGE_KIND_PARSE_IPV4
   execution_mode: EXECUTION_MODE_PASSIVE
-  preferred_region: 1
   description: "Parse IPv4 headers from wan1"
 }
 
@@ -81,7 +62,6 @@ stages {
   kind: STAGE_KIND_MODULE
   execution_mode: EXECUTION_MODE_PASSIVE
   module { module_id: "kinetum.acl" context_selection: MODULE_CONTEXT_SELECTION_SAME_LANE }
-  preferred_region: 0
   description: "Firewall for wan0 ingress"
 }
 
@@ -90,12 +70,11 @@ stages {
   kind: STAGE_KIND_MODULE
   execution_mode: EXECUTION_MODE_PASSIVE
   module { module_id: "kinetum.acl" context_selection: MODULE_CONTEXT_SELECTION_SAME_LANE }
-  preferred_region: 1
   description: "Firewall for wan1 ingress"
 }
 
 # ============================================================================
-# NAT Ownership, QoS, and TX (Region 2)
+# NAT Ownership, QoS, and TX
 # ============================================================================
 
 stages {
@@ -103,7 +82,6 @@ stages {
   kind: STAGE_KIND_MODULE
   execution_mode: EXECUTION_MODE_PASSIVE
   module { module_id: "kinetum.nat44" context_selection: MODULE_CONTEXT_SELECTION_MODULE }
-  preferred_region: 2
   description: "Stateful IPv4 address and port translation"
 }
 
@@ -112,7 +90,6 @@ stages {
   kind: STAGE_KIND_MODULE
   execution_mode: EXECUTION_MODE_PASSIVE
   module { module_id: "kinetum.qos" context_selection: MODULE_CONTEXT_SELECTION_SAME_LANE }
-  preferred_region: 2
   description: "Per-flow rate limiting"
 }
 
@@ -121,7 +98,6 @@ stages {
   kind: STAGE_KIND_TX
   execution_mode: EXECUTION_MODE_PASSIVE
   io { interface: "lan0" }
-  preferred_region: 2
   description: "Egress to LAN interface"
 }
 

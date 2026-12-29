@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -21,9 +22,60 @@
 
 #include "src/common/runtime_sizing.hpp"
 #include "src/common/status.hpp"
+#include "src/dp/worker_packet_staging.hpp"
+#include "src/provider/compiled_provider_topology.hpp"
 
 namespace kinetum::dp
 {
+
+common::status_or<rx_request_sizes> rx_domain_binding::bind(const common::compiled_transition_worker &worker,
+							    const provider::compiled_packet_storage_domain &domain,
+							    const provider::compiled_provider_io_stream &stream,
+							    const packet_rx_burst_operations &queue,
+							    const packet_epoch_input_staging &staging)
+{
+	static_assert(common::runtime_sizing::PACKET_MAX_BURST_SIZE <= std::numeric_limits<uint64_t>::digits);
+	const auto multiple = queue.request_multiple;
+	if (!kinetum_provider_rx_operations_are_valid(&queue) ||
+	    queue.maximum_burst > common::runtime_sizing::PACKET_MAX_BURST_SIZE ||
+	    stream.direction != provider::compiled_io_stream_direction::RX ||
+	    stream.worker_index != worker.worker_index ||
+	    stream.rx_storage_domain_index != domain.storage_domain_index ||
+	    staging.storage_domain_index() != domain.storage_domain_index) {
+		return common::status::failed_precondition("RX queue does not match its worker and storage domain");
+	}
+	if (first_ != nullptr && multiple_ != multiple) {
+		return common::status::failed_precondition(
+			"conflicting RX request multiples on worker " + worker.worker_id + " storage " +
+			domain.storage_domain_id + " for " + first_->io_stream_id + " (" + std::to_string(multiple_) +
+			") and " + stream.io_stream_id + " (" + std::to_string(multiple) + ")");
+	}
+
+	// The future role becomes active with its reservations intact.
+	for (const bool future : {false, true}) {
+		if (future && !staging.has_future()) {
+			continue;
+		}
+		const auto capacity = future ? staging.future_capacity() : staging.active_capacity();
+		const auto usable = capacity > stream.admission_reserve ? capacity - stream.admission_reserve : 0u;
+		if (usable < multiple) {
+			return common::status::failed_precondition(
+				"RX stream " + stream.io_stream_id + (future ? " future" : " active") +
+				" role requires " + std::to_string(multiple) + " slots but has " +
+				std::to_string(usable) + " usable");
+		}
+	}
+
+	if (first_ == nullptr) {
+		first_ = &stream;
+		multiple_ = multiple;
+	}
+	rx_request_sizes sizes;
+	for (uint32_t bit = multiple - 1u; bit < queue.maximum_burst; bit += multiple) {
+		sizes.mask |= UINT64_C(1) << bit;
+	}
+	return sizes;
+}
 
 common::status_or<numa_owner<worker_input_scheduler>>
 worker_input_scheduler::create(std::span<const worker_input_binding> bindings, int32_t numa_node)

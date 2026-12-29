@@ -60,8 +60,14 @@ enum class compiled_runtime_service_role : uint8_t {
 };
 
 /**
- * @brief One compact execution participant compiled from WorkerPlacement.
+ * @brief Output ordinals with one identical set of required incoming cuts.
  */
+struct compiled_output_cut_group {
+	std::vector<uint32_t> inputs;	///< Receiver ordinals whose remaining local path can emit here.
+	std::vector<uint32_t> outputs;	///< Sender ordinals with that identical dependency set.
+};
+
+/** @brief One compact execution participant compiled from WorkerPlacement. */
 struct compiled_transition_worker {
 	std::string worker_id;			    ///< Stable plan-owned worker identity.
 	uint32_t worker_index{0};		    ///< Compact index equal to vector position.
@@ -80,6 +86,7 @@ struct compiled_transition_worker {
 	std::vector<uint32_t> stage_instance_indices;		       ///< Exact executable instances owned here.
 	std::vector<uint32_t> io_stream_indices;		       ///< Exact executable streams owned here.
 	std::vector<uint32_t> inbound_boundary_indices;		       ///< Exact inbound boundaries.
+	std::vector<compiled_output_cut_group> cut_groups{};	       ///< Groups use worker-local endpoint ordinals.
 	std::vector<uint32_t> outbound_boundary_indices;	       ///< Exact outbound boundaries.
 };
 

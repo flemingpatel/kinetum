@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <vector>
 
+#include <kinetum/kinetum_sdk.h>
 #include <kinetum/algo/bounded_index_pool.hpp>
 #include <kinetum/algo/cidr.hpp>    // Header-owned strict IPv4 parser
 #include <kinetum/algo/cuckoo.hpp>  // cuckoo_map (Platform Engineering Guide)
@@ -275,11 +276,13 @@ class nat44_table {
 	 * @param dst_port Destination port
 	 * @param out_ip Output translated IP
 	 * @param out_port Output translated port
+	 * @param affinity Optional borrowed view for the first outbound packet only.
 	 * @return true if translation succeeded
 	 */
 	[[nodiscard]] bool translate(uint64_t now_ns, const nat_pools_compiled &pools, bool outbound, uint8_t proto,
 				     uint32_t src_ip, uint16_t src_port, uint32_t dst_ip, uint16_t dst_port,
-				     uint32_t *out_ip, uint16_t *out_port);
+				     uint32_t *out_ip, uint16_t *out_port,
+				     const kinetum_receive_affinity *affinity = nullptr);
 
     private:
 	/** @brief Outbound protocol/internal/remote tuple indexing one session. */
@@ -364,11 +367,12 @@ class nat44_table {
 	kinetum::algo::cuckoo_map<out_key, uint32_t, out_key_hash> out_map_;  ///< Outbound-to-slab index.
 	kinetum::algo::cuckoo_map<in_key, uint32_t, in_key_hash> in_map_;     ///< Inbound-to-slab index.
 
-	uint32_t max_sessions_;	     ///< Slab capacity
-	uint64_t alloc_counter_{0};  ///< Deterministic address/port selection sequence.
-	uint64_t gc_counter_{0};     ///< Packet-operation cadence for bounded GC.
-	uint32_t gc_cursor_{0};	     ///< Cursor for incremental slab-walk GC
-	nat_stats stats_;	     ///< Owner-local cumulative session statistics.
+	uint32_t max_sessions_;		///< Slab capacity
+	uint64_t alloc_counter_{0};	///< Deterministic address/port selection sequence.
+	uint64_t preferred_cursor_{0};	///< Next public endpoint to inspect for receive locality.
+	uint64_t gc_counter_{0};	///< Packet-operation cadence for bounded GC.
+	uint32_t gc_cursor_{0};		///< Cursor for incremental slab-walk GC
+	nat_stats stats_;		///< Owner-local cumulative session statistics.
 
 	/**
 	 * @brief Acquire one slab entry and publish both direction keys atomically.
@@ -380,11 +384,12 @@ class nat44_table {
 	 * @param remote_ip Remote peer IPv4 address.
 	 * @param remote_port Remote peer transport port.
 	 * @param[out] out Complete session copy written only on success.
+	 * @param affinity Optional arrival query borrowed during allocation.
 	 * @return True after exact dual-map publication; false on policy or capacity rejection.
 	 */
 	bool allocate_and_insert_(const nat_pools_compiled &pools, uint64_t now_ns, uint8_t proto, uint32_t internal_ip,
-				  uint16_t internal_port, uint32_t remote_ip, uint16_t remote_port,
-				  nat_session *out) noexcept;
+				  uint16_t internal_port, uint32_t remote_ip, uint16_t remote_port, nat_session *out,
+				  const kinetum_receive_affinity *affinity) noexcept;
 	/**
 	 * @brief Reclaim one bounded cursor slice of idle context-local sessions.
 	 * @param now_ns Current monotonic packet-arrival time.

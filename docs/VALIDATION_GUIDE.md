@@ -112,7 +112,7 @@ in `CONCEPTS.md` (pipeline, plan, region, boundary, epoch, snapshot).
 
 ## 3. Quick Start
 
-The canonical live run uses `fan-in-edge-gateway`: two ingress RX/parse/ACL
+The default TAP run uses `fan-in-edge-gateway`: two ingress RX/parse/ACL
 chains feeding NAT44 and QoS in the third region. It
 exercises the same baseline no-mutation path used by the benchmark harness.
 
@@ -330,7 +330,7 @@ short option is accepted.
 | `--deployment`, `-d` | `fan-in-edge-gateway` | `fan-in-edge-gateway`, `passthrough` or `parser-qos`. |
 | `--test-type`, `-t` | `standard` | `standard`, `minimum-frame`, `epoch`, `commit-confirmed`, `rollback`, `guardrails`, `full`. |
 | `--backend`, `-b` | `dpdk-tap` | Selects `dpdk-tap` or `dpdk-pci` validation infrastructure. It is never propagated to Gluon or DP. |
-| `--stream-topology` | `default` | Deployment-binding topology selected before Gluon planning. `rx-rss-2` is available for the fan-in d430 PCI profile. |
+| `--stream-topology` | `default` | Deployment-binding topology selected before Gluon planning. `rx-rss-6` selects the fan-in gateway on PCI. `rx-rss-2` selects the independent parser-QoS PCI fixture. |
 | `--storage-profile` | `shared` | Select `per-rx-queue` for separate ingress pools in either fan-in d430 PCI topology. Selects the authored bindings file before planning. |
 | `--dry-run` | off | Build and self-verify the complete selected runtime bundle and write metadata without starting Photon/DP/CP. Useful for validating `dpdk-pci` bindings before traffic runs. |
 | `--traffic-host` | empty | SSH host or alias for an external traffic endpoint. Required for `dpdk-pci` plus TRex non-dry-run tests. |
@@ -345,7 +345,7 @@ short option is accepted.
 | `--duration` | `0.0` | Traffic duration in seconds. Zero uses `count / pps`. A positive duration must schedule at least one packet and keep `pps * duration` inside uint32. |
 | `--packet-size` | `64` | Supplied bytes for tagged tests, in `[64, 9000]`. For `minimum-frame`, 64 is the wire size including FCS. |
 | `--all-sizes` | off | Sweep `(64, 128, 256, 512, 1024, 1514)` for standard packet tests. Leave off for `minimum-frame`. |
-| `--num-flows` | `64` for `minimum-frame`, otherwise `1` | TRex flows per ingress port, varying the UDP source port from 10000. Minimum-frame requires exactly 64. Tagged TRex traffic accepts `1..55536`. Gateway `rx-rss-2` requires at least 64 flows. The two-lane `parser-qos` epoch test requires exactly 64. Generation admission requires enough counters at every observation port and a result within the shared 16 MiB JSON limit. Native TAP uses one flow. |
+| `--num-flows` | `64` for `minimum-frame`, otherwise `1` | TRex flows per ingress port (`1..55536`). Minimum-frame, the two-lane `parser-qos` epoch and the occupied gateway epoch require exactly 64. Other gateway `rx-rss-6` runs require at least 64 per WAN. Generation admission also requires enough tester counters and a result within the 16 MiB JSON limit. Native TAP uses one flow. |
 | `--src-ip` | `10.0.0.100` | Source IP of generated UDP flow. |
 | `--dst-ip` | `192.168.1.1` | Destination IP. |
 | `--runtime-root` | required | Explicit finalized installed runtime root. It and every consumed `bin/` or `lib/` path component must be absolute and symlink-free. Exact regular runtime executables and, for module deployments, `lib/modules/` are required. |
@@ -355,6 +355,7 @@ short option is accepted.
 | `--epoch-duration` | `30.0` | Requested epoch traffic window in seconds, including load qualification but excluding setup, drain and analysis. |
 | `--epoch-pps` | `1000` | Aggregate PPS across ingress ports for epoch, commit-confirmed and rollback traffic, in `1..1000000000`. Each TRex epoch population uses this rate, so overlap doubles it. Epoch rate times duration must schedule at least one packet and fit uint32. |
 | `--epoch-initial-duration` | `5.0` | Initial-generation interval before requesting the next traffic population. Apply follows qualified load. |
+| `--epoch-traffic` | `ordinary` | `occupied` selects reciprocal handoffs for the standalone six-lane gateway epoch. |
 | `--epoch-overlap-ms` | `500` | Minimum TRex initial/next generation-tag overlap in positive uint32 milliseconds. Completion and target-load qualification may extend it. Native TAP requests one pre-authored tag change. |
 | `--output-dir` | `/tmp/kinetum_validation` | Absent absolute final path created once for CP state, logs, captures, and JSON artifacts. Existing output rejects. |
 | `--verbose`, `-v` | off | Starts Photon, CP, and DP at DEBUG instead of INFO; includes ordinary TRex stderr details and CLI error tracebacks. Process output is streamed unchanged in both modes. |
@@ -398,6 +399,21 @@ existing privilege checks.
 `validation/kinetum_validation/orchestrator.py` own this lifecycle. Direct and
 benchmark runs admit disjoint runtime/kit roots and the complete selected
 example-file set before acquiring the [run lock and output root](#16-per-run-files).
+
+The validation package separates the following responsibilities.
+
+| Package or module | Responsibility |
+|---|---|
+| `config/`, `plan_metadata.py` | Resolve arguments, profiles and run inputs. Read the emitted plan and check receiver ownership. |
+| `backend/`, `process/` | Admit host resources, hold the run lock, verify installation and supervise processes. |
+| `control/` | Decode control replies, telemetry and policy observations. |
+| `traffic/tap/`, `traffic/trex/` | Drive local helpers or the isolated TRex endpoint. |
+| `scenarios/` | Sequence live observations, traffic and mutations on one asyncio loop. |
+| `evidence/`, `json_fields.py` | Check the same bounded packet and transition evidence live and on replay. |
+| `results.py`, `report/` | Retain verdicts and publish artifacts and console output. |
+
+The benchmark runner uses this same validation lifecycle. Its `evidence.py`
+checks manifest membership and inclusion before aggregation and raw export.
 
 Admission then executes the protected runtime's `kinetum-info --check --json`
 through a held image descriptor. Runtime, kit, and information-image versions
@@ -508,13 +524,13 @@ simultaneous hardware snapshot.
 ## 7. Deployments
 
 The validation and benchmark CLIs and the orchestrator read deployment inputs
-and supported scenarios from `DEPLOYMENT_SPECS` in `config/types.py`.
+and supported scenarios from `DEPLOYMENT_SPECS` in `config/profiles.py`.
 
 | Deployment | Regions | Ports | needs_modules | allow_dag | Snapshots |
 |------------|---------|-------|---------------|-----------|-----------|
 | `passthrough` | 1 | `wan0` RX, `lan0` TX (PCI or TAP interfaces `neb_rx`, `neb_tx`, respectively) | no | no | `config_snapshot.pbtxt` |
 | `parser-qos` | 1 | `wan0` RX, `lan0` TX (PCI) | yes | no | QoS bootstrap and Apply snapshots |
-| `fan-in-edge-gateway` | 3 | `wan0` and `wan1` RX, `lan0` TX (PCI or TAP interfaces `neb_rx0`, `neb_rx1`, `neb_tx`, respectively) | yes | yes | `config_snapshot.pbtxt`, `config_snapshot_v2.pbtxt`, `config_snapshot_guardrails_degradation.pbtxt` |
+| `fan-in-edge-gateway` | 3 (`default`), 1 (`rx-rss-6`) | `wan0` and `wan1` RX, `lan0` TX (PCI or TAP interfaces `neb_rx0`, `neb_rx1`, `neb_tx`, respectively) | yes | yes | `config_snapshot.pbtxt`, `config_snapshot_v2.pbtxt`, `config_snapshot_guardrails_degradation.pbtxt` |
 
 The registry resolves public sources under `examples/` and kit-only inputs
 under `fixtures/`. Passthrough's TAP and PCI bindings ship together in
@@ -554,9 +570,8 @@ The columns:
   module, or closure mismatch rejects bundle production; no warning-only
   module path or temporary link exists.
 - **allow_dag.** This is the authored pipeline contract carried by the input
-  protobuf. The fan-in pipeline sets it because two ingress regions meet at a
-  join stage in a third region; the others are linear. The harness does not
-  manufacture or override it.
+  protobuf. The gateway sets it because both ingress chains join at NAT44.
+  The other pipelines are linear. The harness never overrides this setting.
 - **Snapshots.** Names of config snapshot files in the example directory.
   `v1` is the permissive baseline; `v2` is the post-transition target used by
   epoch, commit-confirmed, and rollback tests. Guardrails uses only the
@@ -697,8 +712,10 @@ and egress `ierrors`; mismatch reports both pairs. Abort retires capture without
 completed evidence. Analysis requires a completed run.
 
 **Epoch evidence.** The endpoint creates both generation-tag stream sets and
-starts only the initial set. Stream IDs are port-local; PGIDs are session-wide.
-Requests and receipts preserve both identities. The
+starts only the initial set. On each port, the kit assigns whole flows to TRex
+cores round-robin and staggers their first packets to avoid bursts at low rates.
+Both tags of a flow use the same core. Stream IDs are port-local and PGIDs are
+session-wide. Requests and receipts preserve both identities. The
 [epoch scenario](#10-epoch) owns apply, overlap, and shutdown timing. Its sidecar
 retains raw PGIDs, requested overlap, its lower bound from
 post-resume/pre-pause samples, both generation-active intervals, target
@@ -781,26 +798,25 @@ select one of the following files in `examples/fan_in_edge_gateway/`.
 |---|---|---|
 | `default` | `shared` | `fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt` |
 | `default` | `per-rx-queue` | `fan_in_edge_gateway_cloudlab_d430_per_rx_queue_bindings.pbtxt` |
-| `rx-rss-2` | `shared` | `fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt` |
-| `rx-rss-2` | `per-rx-queue` | `fan_in_edge_gateway_cloudlab_d430_rx_rss_2_per_rx_queue_bindings.pbtxt` |
+| `rx-rss-6` | `shared` | `fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt` |
+| `rx-rss-6` | `per-rx-queue` | `fan_in_edge_gateway_cloudlab_d430_rx_rss_6_per_rx_queue_bindings.pbtxt` |
 
-The default topology has one RX queue per ingress. RSS has two lanes and
-ordinary steering on each ingress. Separate storage assigns one pool to each
-RX queue and lets either NAT/TX owner accept every original domain. Setup verifies
-that the emitted plan matches the selected queues, steering, and storage layout
-and has no domain-changing conversion before starting Photon. Unsupported
-selector combinations reject before effects.
+The default topology has one queue per ingress and uses three regions.
+The six-lane gateway uses one region. Setup checks both six-queue WANs,
+six TX queues, all 24 module contexts, both steering profiles and the
+60 directed ACL-to-NAT channels. Shared storage uses one pool. Separate
+storage uses twelve pools. Each TX accepts all original RX domains without
+conversion. The [queue diagram](diagrams/platform_architecture.md#4-execution-lanes-and-rss)
+shows the packet paths.
 
-At the end of an RSS live run, the harness fails closed unless
-`dp_stats.json` proves every requested RX/TX stream was materialized, every RX
-stream saw traffic, software stream rejections remained zero, the
-matching RSS steering profiles and module-context populations were
-admitted, each RX queue carried at least 25% of its ingress port's packets, and
-each final storage-domain observation reported available buffers. This validates
-queue-level RSS stream evidence and runtime worker ownership; physical
-scale-out still depends on the corresponding on-target throughput run. Use
-`--num-flows >= 64`; TRex varies UDP source ports across flows to exercise both
-RX queues.
+The kit checks the emitted placement before starting Photon, then matches
+each live receiver to its plan and requires full records for the gateway.
+RSS admission requires all stream observations, zero software rejections,
+available buffers and at least half an equal share on every RX queue.
+For Q queues on one port, each queue must satisfy
+`packets * (2 * Q) >= port_total` with a positive total. This gives 1/12
+for the gateway and 1/4 for the two-lane parser-QoS fixture. The occupied
+test uses deltas from its drained baseline.
 
 Per-queue storage without RSS requires the same stream, pool-pressure, and
 RX-port evidence, without RSS balance or steering predicates. Run metadata records
@@ -841,7 +857,7 @@ to end with loss within threshold, while recording the achieved rate.
 - Packet config: PPS, count or duration, packet size, src/dst IP.
 - `--max-loss` (default `1.0`%).
 
-**Driver.** `scenarios.run_packet_test(context, packet_size)`.
+**Driver.** `run_packet_test(context, packet_size)` in `scenarios/standard.py`.
 
 **Recipe.**
 
@@ -897,14 +913,16 @@ the presence of a NAT module in an arbitrary deployment.
 
 **Artifacts.** `capture_<size>.pcap` or its TRex counter sidecar, `photon.log`,
 and `packet_tests[]` in `test_results.json` (Section 17). The NAT check records
-sent/captured bytes in `nat_exchange.json` and its verdict in `nat_exchange`.
-Its packets do not enter throughput, latency, or RSS-balance measurements.
+the requests, captured frames and active policy in `nat_exchange.json`.
+Replay checks the plan, snapshot, owner coverage and return packets before
+accepting the saved counts. The exchange stays outside throughput, latency
+and RSS-balance measurements.
 
 **Variants.**
 
 - `--all-sizes`: one packet test per standard size.
 - `--num-flows`: TRex varies UDP source port per flow; the native sender
-  remains single-flow. `rx-rss-2` requires at least 64 flows.
+  remains single-flow. Multi-queue tests require at least 64 flows.
 
 ### Minimum Ethernet frames on PCI
 
@@ -965,6 +983,36 @@ and leaves `boundary_ordering_validated` false.
 - Snapshots `config_snapshot.pbtxt` (already active during setup) and
   `config_snapshot_v2.pbtxt` (the Apply target).
 
+On the PCI gateway, select `--test-type epoch`, `--stream-topology rx-rss-6`
+and `--num-flows 64` with either storage profile. Ordinary traffic sends
+original packets only. Each channel's DATA sequence must stay at its
+starting value through the final drain. All 60 CUTs can be zero.
+Use `--epoch-traffic occupied` to check actual handoffs. Leave `--src-ip`
+and `--dst-ip` at their defaults. This workload uses a fixed UDP service
+at `198.51.100.9:9999` and sends replies to the observed public endpoints.
+Storage never selects the workload.
+
+Before timing starts the kit admits 90,000 UDP sessions, learns 192 more
+translations in three exchanges and probes return packets by destination
+owner. It selects one session per directed worker pair plus two disjoint
+pairs and checks both directions on both WANs. The same 32 sessions yield
+64 directional flows per WAN. Both traffic tags require 256 tester counters
+in total. Preparation time and packets are excluded from the scored run.
+
+Each phase requires three consecutive qualifying intervals on every ingress
+and stream. Lane targets follow the ten or eleven flows observed on that
+WAN queue. Every channel must advance in each interval and satisfy
+`drained_start < cut_sequence < drained_end`. The kit reconciles those
+increments against actual per-flow transmissions and requires zero loss.
+It samples four packets from one original and one reply stream per WAN
+on each side of Apply, checking sequence, translation, checksums and DSCP
+10 then 20. These samples do not establish marking on unsampled flows.
+
+A complete Apply and a successful traffic test are separate results.
+`epoch_load.json` retains the observations for replay with the plan,
+transition metrics and tester counters. Missing, inconsistent or idle
+channels fail the occupied test. Benchmark runs must use one population.
+
 On `parser-qos` with `--stream-topology rx-rss-2`, the kit probes UDP keys
 against the two queues and freezes 32 flows per lane.
 It checks the combined offer before timing and requires three qualifying
@@ -979,7 +1027,7 @@ requested aggregate PPS across ingress ports, so overlap doubles the target.
 Native TAP changes its tag at unchanged aggregate PPS. Size the workload for
 the rate, burst allowance and egress capacity.
 
-**Driver.** `scenarios.run_epoch_test(context)`.
+**Driver.** `run_epoch_test(context)` in `scenarios/epoch.py`.
 
 **Recipe.**
 
@@ -1035,7 +1083,8 @@ not a rate denominator; TRex endpoint clocks are not subtracted from DUT clocks.
 
 Progress, elapsed time, common coverage and resolution determine completeness.
 Incomplete evidence waits. Exceeding the three-second owner ceiling breaks the
-streak and starts a new interval; a complete out-of-band rate does the same.
+streak and starts a new interval. A complete out-of-band rate or an idle
+channel in an occupied interval also breaks that streak.
 Contradictory identities or regressed counters fail immediately. In particular,
 a zero measured rate is a rate failure only after its interval is complete.
 
@@ -1087,13 +1136,13 @@ traffic is flowing.
 
 **Inputs.**
 
-- `fan-in-edge-gateway`. Setup applies its bootstrap snapshot once without
-  commit-confirmed before the test starts.
+- `fan-in-edge-gateway` with its bootstrap and v2 snapshots.
 - The runner uses `epoch.pps` for one continuous 30 s traffic window spanning
   both measured transitions (default `1000` PPS).
-- The scenario owns a fixed 5,000 ms confirmation timeout.
+- The confirmation timeout is 5,000 ms for v2 and 1,500 ms for the
+  unconfirmed return to the baseline.
 
-**Driver.** `scenarios.run_commit_confirmed_test(context)`.
+**Driver.** `run_commit_confirmed_test(context)` in `scenarios/commit_confirmed.py`.
 
 **Recipe.**
 
@@ -1167,7 +1216,7 @@ the hybrid snapshot creation behaviour.
 - The runner uses `--epoch-pps` for one fixed 20 s traffic window and tracks
   per-transition stats deltas across four transitions.
 
-**Driver.** `scenarios.run_rollback_test(context)`.
+**Driver.** `run_rollback_test(context)` in `scenarios/rollback.py`.
 
 **Recipe.**
 
@@ -1267,7 +1316,7 @@ baseline. The harness consumes policy behavior; it does not redefine it.
 ## 14. kinetum_tap_sender
 
 `validation/native/kinetum_tap_sender.cpp` generates local TAP traffic.
-`NativeSender` in `engine/native_sender.py` launches it asynchronously and
+`NativeSender` in `traffic/tap/sender.py` launches it asynchronously and
 parses stdout JSON.
 
 ### 14.1 CLI Surface
@@ -1456,7 +1505,7 @@ Readiness, retirement, and post-send drain bounds are not CLI tuning.
 ### 15.3 kinetum_tap_analyzer
 
 `validation/native/kinetum_tap_analyzer.cpp` is the native pcap analyzer. The
-Python `PacketAnalyzer` in `engine/analyzer.py` is a thin
+Python `PacketAnalyzer` in `traffic/tap/analyzer.py` is a thin
 `subprocess.run` wrapper.
 
 CLI:
@@ -2031,6 +2080,8 @@ requires `load_qualified` and this artifact's matching successful verdict.
 | `apply` | The collected Apply result, including a late result after the traffic deadline, or null if unavailable. |
 | `execution` | The observed completion, worker activations, boundary owners, certificate and reader grace. Present after completion. |
 | `rss` | On two-lane `parser-qos`, the measured flow map, commissioning counts, sampled frames and DUT counter endpoints gathered during the run. |
+| `ordinary` | On the six-lane gateway, flows per WAN and drained DATA sequences before and after traffic. |
+| `occupied` | On the six-lane gateway, session setup, captured translations, measured paths, scored counters, CUT sequences and sampled frames. |
 | `load_qualified` | Both phases completed the required streak under the exact advancing Apply identity. |
 | `failure` | Empty on scenario success; otherwise its diagnostic, including retirement failure. |
 
@@ -2042,9 +2093,10 @@ completeness before rate classification, as defined in [Section 10](#10-epoch).
 The last old and first target observations bracket the configuration change;
 their cross-epoch delta contributes to neither phase's rate verdict. The file
 is bounded by the shared JSON size limit and contains no polling history.
-Writers and readers recompute the retained interval verdicts from those
-endpoints. Benchmark aggregation and raw export also require targets to match
-the manifest's PPS and ingress population; the verdict flag alone is insufficient.
+Writers and readers recompute the interval verdicts from those endpoints.
+For RSS runs they also match each tag's sent and received counts to the
+tester record. Benchmark aggregation and export check the offer and ingress
+population against the manifest.
 
 ---
 
@@ -2102,7 +2154,7 @@ These options use the defaults and meanings from
 | Traffic endpoint | `--traffic-host`, `--traffic-ssh-port`, `--traffic-python`, `--traffic-work-dir` |
 | TRex | `--trex-server`, `--trex-api-path`, `--trex-port` |
 | Packet generation | `--pps`, `--count`, `--packet-size`, `--num-flows` |
-| Epoch traffic | `--epoch-duration`, `--epoch-pps`, `--epoch-initial-duration`, `--epoch-overlap-ms` |
+| Epoch traffic | `--epoch-traffic`, `--epoch-duration`, `--epoch-pps`, `--epoch-initial-duration`, `--epoch-overlap-ms` |
 | Installation | `--runtime-root` (required), `--validation-root` |
 | Runtime DEBUG logs and diagnostic detail | `--verbose` (`-v`) |
 
@@ -2144,10 +2196,9 @@ summary retains the complete scenario identity, including the nullable latency
 source, plus the nullable observed TRex identity. Every TRex run selected for
 one distribution must report the same identity; different versions, drivers,
 counter capabilities, or filtering modes reject rather than being averaged.
-The summary validates each metric-family and transition
-distribution against the selected run population. Unsupported latency has no distribution. A standalone
-aggregate must repeat the terminal manifest's inclusion policy; a flag cannot
-reinterpret an existing run set.
+The summary records `epoch_traffic` and `epoch_pps`. Unsupported latency
+has no distribution. A standalone aggregate must use the terminal
+manifest's inclusion policy.
 
 Benchmark percentiles use the same nearest-rank rule as the native analyzer,
 over observations from selected runs. Null measurements contribute no sample.
@@ -2157,8 +2208,10 @@ they are not percentiles over all captured packets pooled together.
 
 ### 18.4 export-csv
 
-Reads and fully validates the aggregated summary before creating CSV files for
-plotting. Existing CSV output rejects rather than being overwritten.
+Both export and reporting replay the run evidence, check the full merged
+ledger against its source records, and recompute the selected distributions.
+A missing or altered observation that changes the verdict or summary stops
+publication. Existing CSV output is never overwritten.
 
 ### 18.5 report
 
@@ -2451,7 +2504,7 @@ This section summarizes the exact validation-profile and evidence boundaries.
 | Dry run | Bundle construction, verification, and metadata only; no live packet or transition evidence. |
 | Standard and transition scenarios | The recipes in Sections 9-13 define each verdict. `full` composes them under the shared lifecycle; a successful run qualifies only its recorded workload and environment. |
 | Local TAP | Packet identity, loss, per-input ordering, and local sender-to-capture latency. Native generation is single-flow. |
-| Physical PCI/TRex | Port counters, generation-separated PGIDs for epoch traffic, and a finite byte-checked capture for minimum frames. Flows vary UDP source ports. Timed runs report aggregate delivery and rate. The two-lane epoch test also checks the sequence of sampled markers. Per-packet latency is unavailable. |
+| Physical PCI/TRex | Port counters and aggregate rates, per-generation flow counters for epoch traffic, and byte-checked captures for minimum frames. The two-lane `parser-qos` and occupied gateway epochs also verify sampled marker sequences. Per-packet latency is unavailable. |
 | Unavailable latency | TRex artifacts carry null latency, aggregation omits its distributions, tables show `n/a`, and no latency figure is emitted. |
 | RSS and per-queue storage | [Section 8.3](#83-dpdkpcibackend) requires exact topology and final stream/pool/port evidence. This does not establish a throughput ceiling. |
 | Runtime wiring and launch | The verified plan owns runtime resources; installed Photon owns DP/CP. [Section 20](#20-process-lifecycle) defines the harness's process ownership. |

@@ -7,11 +7,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from kinetum_validation.config.types import CONSTANTS, EpochConfig, epoch_window_has_capacity
-from kinetum_validation.process.epoch_load import (
-    EpochLoadPhase, require_epoch_load_artifact, validate_epoch_load_evidence,
+from kinetum_validation.config.limits import CONSTANTS
+from kinetum_validation.config.run import EpochConfig, epoch_window_has_capacity
+from kinetum_validation.evidence.epoch_load import (
+    EpochLoadPhase,
+    require_epoch_load_artifact,
+    validate_epoch_load_evidence,
 )
-from kinetum_validation.process.telemetry_validation import require_stream_observation
+from kinetum_validation.control.telemetry_validation import require_stream_observation
 
 from .epoch_load_fixtures import load_snapshot, load_topology, qualified_load_evidence
 
@@ -76,13 +79,18 @@ class TestEpochLoad(unittest.TestCase):
         """Missing failure evidence is allowed; successful or foreign evidence has exact ownership."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            self.assertIsNone(require_epoch_load_artifact(root, False, False, False, None))
+            missing = {"load_qualified": False, "passed": False, "execution_transition_validated": False,
+                       "boundary_count": None}
+            successful = {"load_qualified": True, "passed": True, "execution_transition_validated": True,
+                          "boundary_count": 2}
+            failed = dict(successful, passed=False)
+            self.assertIsNone(require_epoch_load_artifact(root, missing))
             with self.assertRaisesRegex(ValueError, "omitted"):
-                require_epoch_load_artifact(root, True, True, True, 2)
+                require_epoch_load_artifact(root, successful)
             proof = qualified_load_evidence(root, record_execution=True)
             path = root / "epoch_load.json"
             path.write_text(json.dumps(proof), encoding="utf-8")
-            self.assertEqual(require_epoch_load_artifact(root, True, True, True, 2), proof)
+            self.assertEqual(require_epoch_load_artifact(root, successful), proof)
             for fault in ("runtime_generation", "revision", "missing_cut", "foreign_cut", "foreign_apply"):
                 with self.subTest(fault=fault):
                     changed = copy.deepcopy(proof)
@@ -103,21 +111,21 @@ class TestEpochLoad(unittest.TestCase):
                     metrics.write_text(json.dumps(row) + "\n", encoding="utf-8")
                     path.write_text(json.dumps(changed), encoding="utf-8")
                     with self.assertRaises(ValueError):
-                        require_epoch_load_artifact(root, True, True, True, 2)
+                        require_epoch_load_artifact(root, successful)
                     metrics.write_text(original, encoding="utf-8")
             proof["failure"] = "capture failed after qualification"
             path.write_text(json.dumps(proof), encoding="utf-8")
-            self.assertIsNotNone(require_epoch_load_artifact(root, True, False, True, 2))
+            self.assertIsNotNone(require_epoch_load_artifact(root, failed))
             with self.assertRaisesRegex(ValueError, "contradicts"):
-                require_epoch_load_artifact(root, True, True, True, 2)
+                require_epoch_load_artifact(root, successful)
             proof["run_root"] = str(root / "foreign")
             path.write_text(json.dumps(proof), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "different run"):
-                require_epoch_load_artifact(root, True, False, True, 2)
+                require_epoch_load_artifact(root, failed)
             path.unlink()
             path.symlink_to(root / "missing")
             with self.assertRaisesRegex(ValueError, "regular file"):
-                require_epoch_load_artifact(root, False, False, False, None)
+                require_epoch_load_artifact(root, missing)
 
     def test_phased_workers_qualify_three_intervals_with_short_common_coverage(self):
         """One-second owner intervals remain valid with only 0.10 seconds of common coverage."""

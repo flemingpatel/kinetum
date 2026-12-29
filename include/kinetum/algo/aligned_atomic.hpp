@@ -10,7 +10,7 @@
  *
  * `aligned_atomic` gives each independently written counter or gauge its own
  * cache line. The wrapper preserves caller-selected ordering for the required
- * load, store, add, and exchange operations and adds explicit relaxed
+ * load, store, add, bitwise OR, and exchange operations and adds explicit relaxed
  * operations for owner-local telemetry.
  * Cold relocation samples the source without changing it so standard
  * containers can relocate unpublished counter arrays.
@@ -130,6 +130,17 @@ class alignas(CACHE_LINE_SIZE) aligned_atomic final {
 	value_type fetch_add(value_type increment, std::memory_order order = std::memory_order_seq_cst) noexcept
 	{
 		return value_.fetch_add(increment, order);
+	}
+
+	/**
+	 * @brief Set selected bits atomically.
+	 * @param mask Bits to publish.
+	 * @param order Atomic read-modify-write ordering.
+	 * @return Value immediately preceding the operation.
+	 */
+	value_type fetch_or(value_type mask, std::memory_order order = std::memory_order_seq_cst) noexcept
+	{
+		return value_.fetch_or(mask, order);
 	}
 
 	/**

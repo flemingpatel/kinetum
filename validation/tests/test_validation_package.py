@@ -89,7 +89,7 @@ class ValidationPackageTest(unittest.TestCase):
     build_directory: Path
 
     def test_installed_forwarding_fixtures_produce_verified_bundles(self) -> None:
-        """Pack the public passthrough and private parser/QoS deployments from the installed kit."""
+        """Pack all three PCI examples from the installed kit and verify the selected queue and storage layouts."""
         with tempfile.TemporaryDirectory(dir=self.working_directory) as temporary:
             root = Path(temporary)
             _run_tool(["/usr/bin/cmake", "--install", os.fspath(self.build_directory), "--config", "Release",
@@ -99,16 +99,15 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from kinetum_validation import VALIDATION_ROOT
-from kinetum_validation.config.types import (
-    BackendConfig, BackendType, DeploymentMode, PacketConfig, ProcessConfig, StreamTopologyProfile,
-    TestConfig, TestType,
-)
+from kinetum_validation.config.run import BackendConfig, PacketConfig, ProcessConfig, TestConfig
+from kinetum_validation.config.profiles import (BackendType, DeploymentMode, StorageProfile,
+                                                StreamTopologyProfile, TestType)
 from kinetum_validation.process.installation import installed_input_errors
-workload = TestType.MINIMUM_FRAME
+workload = TestType.STANDARD if sys.argv[4] == "rx_rss_6" else TestType.MINIMUM_FRAME
 config = TestConfig(process=ProcessConfig(Path(sys.argv[2]), VALIDATION_ROOT), deployment=DeploymentMode(sys.argv[3]),
                     backend=BackendConfig(backend_type=BackendType.DPDK_PCI), test_type=workload,
-                    stream_topology=StreamTopologyProfile(sys.argv[4]),
-                    packet=PacketConfig(num_flows=workload.default_num_flows))
+                    stream_topology=StreamTopologyProfile(sys.argv[4]), storage_profile=StorageProfile(sys.argv[5]),
+                    dry_run=True, packet=PacketConfig(num_flows=64))
 errors = config.workload_errors()
 errors.extend(installed_input_errors(
     config.process, config.spec, config.backend_profile, config.required_example_files,
@@ -120,25 +119,44 @@ print(json.dumps([str(config.input_path(name)) for name in
                    config.spec.config_snapshot)]))
 """
             runtime = root / "runtime"
-            for name, topology in (("passthrough", "default"), ("parser_qos", "default"), ("parser_qos", "rx_rss_2")):
+            cases = (("passthrough", "default", "shared"), ("parser_qos", "default", "shared"),
+                     ("parser_qos", "rx_rss_2", "shared"), ("fan_in_edge_gateway", "rx_rss_6", "shared"),
+                     ("fan_in_edge_gateway", "rx_rss_6", "per_rx_queue"))
+            for name, topology, storage in cases:
                 selected = _run_tool([sys.executable, "-I", "-B", "-c", program, os.fspath(self.installed),
-                                      os.fspath(runtime), name, topology], root)
+                                      os.fspath(runtime), name, topology, storage], root)
                 pipeline, hardware, binding, snapshot = json.loads(selected.stdout)
-                bundle = root / f"{name}-{topology}"
+                bundle = root / f"{name}-{topology}-{storage}"
                 arguments = [os.fspath(runtime / "bin/kinetum_pack"), "--axiom", pipeline, "--hw", hardware,
                              "--bindings", binding, "--bootstrap-snapshot", snapshot, "--regions", "1",
                              "--out", os.fspath(bundle)]
-                if name == "parser_qos":
+                if name != "passthrough":
                     arguments.extend(["--modules-dir", os.fspath(runtime / "lib/modules")])
                 _run_tool(arguments, root)
                 plan = bundle / "configs/plan.pbtxt"
                 self.assertTrue(plan.is_file())
+                if topology == "rx_rss_6":
+                    inspect_gateway = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from kinetum_validation.evidence.gateway_epoch import GatewayPaths
+from kinetum_validation.plan_metadata import parse_plan_topology
+plan = parse_plan_topology(Path(sys.argv[2]))
+paths = GatewayPaths.from_plan(plan)
+assert len(paths.edges) == 60 and len(paths.receivers) == 12
+assert len(plan.storage_domains) == (1 if sys.argv[3] == "shared" else 12)
+assert not any(name in sys.modules for name in (
+    "kinetum_validation.orchestrator", "kinetum_validation.traffic.trex.transport", "matplotlib"))
+"""
+                    _run_tool([sys.executable, "-I", "-B", "-c", inspect_gateway,
+                               os.fspath(self.installed), str(plan), storage], root)
                 if topology == "rx_rss_2":
                     inspect_plan = """
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from kinetum_validation.engine.plan_metadata import parse_plan_topology
+from kinetum_validation.plan_metadata import parse_plan_topology
 plan_file = Path(sys.argv[2])
 plan = parse_plan_topology(plan_file)
 assert plan_file.read_text(encoding="utf-8").count("context_selection: MODULE_CONTEXT_SELECTION_SAME_LANE") == 1

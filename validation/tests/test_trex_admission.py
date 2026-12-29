@@ -12,7 +12,7 @@ import types
 import unittest
 from unittest import mock
 
-from kinetum_validation.traffic.trex_remote_script import REMOTE_TREX_SCRIPT
+from kinetum_validation.traffic.trex.transport import endpoint_source
 from tests.traffic_fixtures import complete_trex_identity, native_trex_port_info
 
 
@@ -43,6 +43,10 @@ class InstrumentClient:
     def get_server_version(self):
         """Return the externally supplied server identity without modifying counters."""
         return {"version": self.identity["version"], "mode": self.identity["mode"]}
+
+    def get_server_system_info(self):
+        """Expose the transmitter count used to place whole flows."""
+        return {"dp_core_count_per_port": 2}
 
     def get_port_info(self, ports):
         """Return only the requested native port-information rows."""
@@ -185,7 +189,8 @@ class TestTRexEndpointAdmission(unittest.TestCase):
                         contextlib.redirect_stderr(standard_error),
                         self.assertRaises(SystemExit) as terminal,
                     ):
-                        exec(compile(REMOTE_TREX_SCRIPT, "<trex_endpoint>", "exec"), {})  # pylint: disable=exec-used
+                        program = compile(endpoint_source(), "<trex_endpoint>", "exec")
+                        exec(program, {"__name__": "__main__"})  # pylint: disable=exec-used
                 finally:
                     os.chdir(original_directory)
             self.assertEqual(client.disconnect_arguments, (False, False))
@@ -243,6 +248,20 @@ class TestTRexEndpointAdmission(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertFalse(result["mutation_attempted"])
                 self.assertIn("changed" if changed else "requires 256 distinct PGID", result["error"])
+                self.assertEqual(client.mutations, [])
+
+    def test_invalid_sender_count_is_rejected_before_port_acquisition(self):
+        """A generation cannot place streams on an absent or invalid core population."""
+        identity = complete_trex_identity()
+        for count in (None, False, 0, 256):
+            with self.subTest(count=count):
+                client = InstrumentClient(identity)
+                info = {"dp_core_count_per_port": count}
+                with mock.patch.object(client, "get_server_system_info", return_value=info):
+                    code, result = self._execute(client, "generation_start", identity)
+                self.assertNotEqual(code, 0)
+                self.assertIn("TRex data cores per port", result["error"])
+                self.assertFalse(result["mutation_attempted"])
                 self.assertEqual(client.mutations, [])
 
     def test_partial_acquisition_retires_only_the_acknowledged_prefix(self):

@@ -420,8 +420,8 @@ TEST(transition_topology, rejects_boundary_owner_mismatch)
 	expect_transition_reject(plan, "disagrees with deterministic endpoint or worker ownership");
 }
 
-/** @brief Verify a complete boundary set cannot form a participant cycle. */
-TEST(transition_topology, rejects_worker_boundary_cycle)
+/** @brief Reject a true packet loop even when every boundary is present. */
+TEST(transition_topology, rejects_executable_packet_cycle)
 {
 	auto plan = make_linear_transition_plan();
 	add_edge(*plan.mutable_pipeline(), "tx", "rx");

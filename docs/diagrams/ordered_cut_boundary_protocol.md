@@ -17,14 +17,15 @@ sequence.
 
 The result is an epoch-exclusive owner handoff:
 
-- each sender closes old source admission, drains all inbound cuts and retires
-  its local old work before sealing outbound cuts;
+- a sender closes old source admission and retires its held old work.
+  Each output can seal after its contributing inputs have drained;
 - every old DATA prefix is drained exactly;
 - retained packets, timers, control work, pull readiness, callbacks, and
   tracked asynchronous work remain visible through the same worker ledger;
 - each worker publishes one bounded activation edge with no packet callback
   interleaving;
-- new DATA crosses a boundary only after the destination has activated;
+- new DATA crosses only after the sender activates and receives the
+  receiver's exact ACK, in either order;
 - old configuration remains owned until the global certificate and reader
   grace are complete.
 
@@ -79,12 +80,14 @@ workers.
 ```{uml}
 @startuml
 skinparam linetype ortho
+skinparam ranksep 44
+skinparam nodesep 36
 node "Sender worker / sender NUMA" {
-    queue "Source-domain input queues\nActive and future roles" as INPUT
+    queue "Source-domain input queues\nActive and future roles of equal capacity" as INPUT
     component "Sender kernel\nStage execution + owner-local ledger" as SK
-    component "Sender policy\nSeal old DATA, exact ACK gate\nDrain held prefix before newer output" as SP
-    queue "Future-output hold\nN output before ACK\nOldest prefix after ACK\nSender-owned packet records" as HOLD
-    queue "ACK ring\nCapacity 2; sender polls" as ACK
+    component "Sender policy\nSeal old DATA at q\nRelease DATA(N) only after\nlocal activation and ACK(N, q)" as SP
+    queue "Future-output hold\nSender owns held N records\nDrain before newer output" as HOLD
+    queue "ACK ring\nCapacity 2 / sender polls\nExact echo of N and q" as ACK
     INPUT --> SK
     SK --> SP
     SP --> HOLD
@@ -92,23 +95,23 @@ node "Sender worker / sender NUMA" {
     ACK --> SP
 }
 node "Receiver worker / receiver NUMA" {
-    queue "DATA ring\nPlan capacity; receiver polls\npacket_record pointer ownership" as DATA
-    queue "CUT ring\nCapacity 2; receiver polls\nTarget epoch + final old DATA sequence" as CUT
+    queue "DATA ring\nPlan capacity / receiver polls\nCounted prefix of packet_record pointers" as DATA
+    queue "CUT ring\nCapacity 2 / receiver polls\nTarget epoch + final old DATA sequence" as CUT
     component K [
       Receiver kernel
       ----
       Admit a bounded FIFO prefix
       Reserve destination and acquire receiver credit
-      Stage local work before completed sequence
+      Stage records before advancing the sequence
       Own the local epoch ledger
     ]
     component R [
       Receiver policy
       ----
       Validate and latch each exact CUT
-      Drain gate: every cut drained + zero old credit
-      ACK gate: whole local activation complete
-      Publish exact ACK only after both gates
+      Require every input drained through its CUT,
+      zero E credit and all outbound CUTs published
+      Return ACK(N, q) after local activation
     ]
     queue "Destination staging\nand stage execution" as NEXT
     DATA --> K
@@ -117,7 +120,7 @@ node "Receiver worker / receiver NUMA" {
     R --> K
     K --> NEXT
 }
-SP --> DATA : counted compatible prefix
+SP --> DATA
 SP --> CUT
 R --> ACK
 note bottom of HOLD
@@ -129,13 +132,11 @@ end note
 @enduml
 ```
 
-Each ring is placed with the endpoint that polls it. Mutable sender and receiver
-state is cache-line separated and worker-NUMA local. Construction binds stable
-addresses and validates boundary, worker, stage-instance, storage-domain, and
-ledger membership in both directions. Packet execution performs no provider or
-topology lookup.
-The boxes may occupy the same NUMA node. Ring placement does not move packet
-payloads between pools; the record retains its admitted storage owner.
+Construction binds stable addresses and validates boundary, worker,
+stage-instance, storage-domain, and ledger membership in both directions.
+The sender offers a prefix of records with the same boundary, reservation
+domain, and epoch. The accepted count determines which records transfer
+to DATA. The handoff requires no provider or topology lookup.
 
 ## 5. One Complete Single-Boundary Transition
 
@@ -181,11 +182,14 @@ and asynchronous drain use the additional ownership paths in Section 7.
     R->R: validate target N and sequence q
     loop until DATA dequeued through q
         R->D: consume bounded prefix with local admission callback
-        loop each available head, until refusal or allowance
-            D->R: borrow next E record for admission
-            R->R: validate and reserve destination\nacquire credit and stage accepted record
+        D->R: borrow the published E prefix
+        loop consecutive same-domain runs until refusal or allowance
+            R->R: validate each record and reserve the run\nacquire credits and commit accepted work
         end
-        D->D: consume accepted prefix, publish cursor once\nadvance completed packet sequence
+        R-->D: return accepted count
+        opt nonempty accepted prefix
+            D->D: retire prefix, publish cursor once\nadvance completed packet sequence
+        end
         D-->R: accepted count
         R->R: execute and retire E ownership
     end
@@ -231,17 +235,22 @@ partition "Join worker: bounded service turn" {
     end note
     :Resolve local E packets, retained work,
     timers, control, PULL, callbacks, and async work;
-    if (Both cuts drained, old ledger zero,
-    and source admission already N?) then (yes)
-        :Seal every outbound E prefix
-        and submit its CUT;
-        if (Every outbound CUT published?) then (yes)
+    :Retry pending CUTs and submit newly eligible cuts
+    in one publication batch;
+    note right
+      A new seal requires source admission N,
+      no held E work and all contributing cuts drained.
+      A retry keeps the original sequence.
+    end note
+    if (Source admission N and held E credit zero?) then (yes)
+        if (All incoming cuts drained and
+        all outbound CUTs published?) then (yes)
             :Preflight and perform one local activation;
             :Mark every inbound receiver activated;
             :Publish ACK(N, qA) to A
             and ACK(N, qB) to B;
-        else (pending control)
-            :Retry publication in a later bounded turn;
+        else (pending)
+            :Continue DATA and control service;
         endif
     else (not yet)
         :Return to the next bounded turn;
@@ -406,10 +415,10 @@ Backpressure preserves ownership instead of spinning:
 
 - DATA transfers only its capacity-accepted prefix; every refused suffix
   record retains its caller reservation, credit and retry continuation;
-- a full CUT or ACK lane retains exactly one pending control record and retries
-  once in a later bounded turn;
+- a full CUT or ACK lane retains exactly one pending control record.
+  Each later turn retries at most once until publication;
 - target output behind a sealed boundary enters a finite preallocated hold;
-- after ACK, the held prefix drains before new target output can overtake it.
+- after local activation and ACK, the held prefix drains before newer output.
 
 Queue capacity bounds retained ownership. Per-turn service budgets separately
 bound input admission, local dispatch, and held-output work.
@@ -462,19 +471,23 @@ elseif (RETIRING shutdown?) then (yes)
         :Fail stop without uncertain reclamation;
     endif
 else (clean IDLE shutdown)
-    :Close sources and drain the worker DAG;
+    :Close sources and drain each output
+    through its input dependencies;
     :Join workers, then retire dependencies;
 endif
 stop
 @enduml
 ```
 
-Normal shutdown publishes level-triggered `STOP`, closes source polling, and
-drains local, boundary, async, and pending-control work. PREPARING/PREPARED
-first completes abort; COMMITTING terminates with its evidence intact;
-RETIRING can finish only with provable reader/callback/claim ownership. Every
-clean path joins workers before I/O deactivation, module finalization, image
-unload, or slab destruction.
+Normal shutdown publishes level-triggered `STOP` and closes source polling.
+After local work retires, each output closes when all inputs that can feed
+it are closed and empty. Workers keep draining the remaining inputs.
+
+Shutdown in PREPARING or PREPARED first completes abort. COMMITTING
+terminates with its evidence intact. RETIRING can finish only with
+provable reader, callback and claim ownership. Every clean path joins
+workers before I/O deactivation, module finalization, image unload or slab
+destruction.
 
 ## 10. Why an Epoch-Only Marker Is Insufficient
 
@@ -565,13 +578,13 @@ The safety argument reduces to these invariants:
 
 1. Every worker-owned packet and nonpacket work item has one exact epoch
    credit; a DATA ring owns transferred records between worker handoffs.
-2. A sender seals only after old source admission is closed, every inbound cut
-   is drained, and its own old credit is zero.
+2. An output seals only after old source admission closes, held old credit
+   reaches zero and every input that can feed that output has drained.
 3. `CUT(N, q)` names the final successful old-DATA enqueue sequence.
-4. A receiver activates only after every inbound dequeue sequence reaches its
-   exact cut and its old ledger is zero.
+4. A receiver activates only after every inbound dequeue sequence reaches
+   its cut, old credit is zero and all its outbound CUTs are published.
 5. Every inbound receiver is marked active before the first ACK is published.
-6. Target DATA crosses only after the exact ACK opens its sender.
+6. Target DATA crosses only after sender activation and the exact ACK.
 7. The certificate accepts only complete frozen membership and coherent exact
    publications.
 8. Old configuration is reclaimed only after the execution/boundary

@@ -60,9 +60,9 @@ status validate_module_descriptor(const kinetum_module *descriptor)
 			"module descriptor module_id violates the bounded printable-ASCII ABI contract");
 	}
 	if (!kinetum::sdk::valid_module_abi_text(descriptor->module_version)) {
-		return descriptor_failure(
-			"module descriptor module_version violates the bounded printable-ASCII ABI contract: module_id=" +
-			std::string(descriptor->module_id));
+		return descriptor_failure("module descriptor module_version violates the bounded "
+					  "printable-ASCII ABI contract: module_id=" +
+					  std::string(descriptor->module_id));
 	}
 	if (descriptor->abi_version != KINETUM_MODULE_ABI_VERSION) {
 		std::ostringstream message;
@@ -75,6 +75,9 @@ status validate_module_descriptor(const kinetum_module *descriptor)
 					  std::string(descriptor->module_id));
 	}
 	const bool selects_contexts = (descriptor->flags & KINETUM_MOD_F_CONTEXT_SELECTION) != 0u;
+	if (!selects_contexts && (descriptor->flags & KINETUM_MOD_F_RECEIVE_AFFINITY) != 0u) {
+		return descriptor_failure("receive affinity requires context selection");
+	}
 	if (selects_contexts != (descriptor->select_contexts != nullptr)) {
 		return descriptor_failure("module context-selection flag and callback disagree: module_id=" +
 					  std::string(descriptor->module_id));

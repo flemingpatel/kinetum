@@ -20,6 +20,7 @@
 
 #include "acl_impl.hpp"
 #include <kinetum/kinetum_sdk.hpp>
+#include "src/modules/builtin_modules.hpp"
 
 namespace kinetum::modules
 {
@@ -44,7 +45,7 @@ class acl_module : public sdk::module_base<acl_module> {
 	 */
 	[[nodiscard]] static constexpr const char *module_id() noexcept
 	{
-		return "kinetum.acl";
+		return kinetum::modules::ACL.id;
 	}
 
 	/**

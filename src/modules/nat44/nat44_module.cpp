@@ -11,7 +11,7 @@
  * - Uses KINETUM_LIKELY/UNLIKELY for branch prediction hints
  * - Uses one preallocated context-local session table
  * - Processes bounded SoA batches with packet prefetching
- * - Selects exact context ownership independently of hardware RSS
+ * - Uses the optional receive view for original tuples and the translated port for replies
  */
 
 #include "nat44_module.hpp"
@@ -251,11 +251,21 @@ uint64_t nat44_module::select_contexts(const kinetum_context_selection_batch *ba
 		const bool has_transport = (flags & KINETUM_PKT_F_L3_IPV4) != 0u &&
 					   (flags & KINETUM_PKT_F_FRAGMENT) == 0u &&
 					   (protocol == 6u || protocol == 17u);
-		uint32_t ordinal;
+		uint32_t ordinal = UINT32_MAX;
 		if (has_transport && !is_private_ip(batch->src_ip[index])) {
 			ordinal = static_cast<uint32_t>(batch->dst_port[index]) % targets->context_count;
-		} else {
-			// Portless traffic follows stateless selection; process owns its pass/drop policy.
+		} else if (has_transport && targets->receive_affinity) {
+			const kinetum_flow_tuple4 tuple{batch->src_ip[index],
+							batch->dst_ip[index],
+							batch->src_port[index],
+							batch->dst_port[index],
+							protocol,
+							{}};
+			const auto *binding = targets->receive_affinity;
+			ordinal = binding->locate(binding->state, binding->reference_input, &tuple).context;
+		}
+		if (ordinal == UINT32_MAX) {
+			// Uncovered tuples use the same deterministic owner as deployments without a view.
 			const uint64_t addresses = (static_cast<uint64_t>(batch->src_ip[index]) << 32u) |
 						   static_cast<uint64_t>(batch->dst_ip[index]);
 			const uint32_t ports = has_transport ? (static_cast<uint32_t>(batch->src_port[index]) << 16u) |
@@ -451,7 +461,8 @@ uint64_t nat44_module::do_process(kinetum_batch_t *batch) noexcept
 		// Session activity retains its maximum; different inputs need not arrive in time order.
 		const uint64_t packet_time_ns = KINETUM_PKT_TS(batch, i);
 		const bool translated = sessions.translate(packet_time_ns, pools, outbound, proto, src_ip, src_port,
-							   dst_ip, dst_port, &new_ip, &new_port);
+							   dst_ip, dst_port, &new_ip, &new_port,
+							   batch->ctx->receive_affinity);
 
 		if (KINETUM_LIKELY(translated)) {
 			// Preserve metadata/wire coherence: downstream stages consume the SoA

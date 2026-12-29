@@ -20,6 +20,7 @@
 
 #include "nat44_impl.hpp"
 #include <kinetum/kinetum_sdk.hpp>
+#include "src/modules/builtin_modules.hpp"
 
 namespace kinetum::modules
 {
@@ -40,7 +41,7 @@ class nat44_module : public sdk::module_base<nat44_module> {
 	 */
 	[[nodiscard]] static constexpr const char *module_id() noexcept
 	{
-		return "kinetum.nat44";
+		return kinetum::modules::NAT44.id;
 	}
 
 	/**
@@ -54,14 +55,14 @@ class nat44_module : public sdk::module_base<nat44_module> {
 	}
 
 	/**
-	 * @brief Return declared replication and live-transition capabilities.
+	 * @brief Return replication, transition and receive-aware selection capabilities.
 	 *
 	 * @return Exact KINETUM_MOD_F_* descriptor mask.
 	 */
 	[[nodiscard]] static constexpr uint32_t flags() noexcept
 	{
 		return KINETUM_MOD_F_REPLICABLE_CONTEXTS | KINETUM_MOD_F_LIVE_EPOCH_TRANSITION |
-		       KINETUM_MOD_F_CONTEXT_SELECTION;
+		       KINETUM_MOD_F_CONTEXT_SELECTION | KINETUM_MOD_F_RECEIVE_AFFINITY;
 	}
 
 	/**

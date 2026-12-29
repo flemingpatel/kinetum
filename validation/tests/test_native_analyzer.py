@@ -14,13 +14,12 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from kinetum_validation.config.types import (
-    AnalysisResult, BackendConfig, BackendType, DEPLOYMENT_SPECS, DeploymentMode,
-    PacketStats, ProcessConfig, TestConfig as ValidationConfig, TrafficDriverType,
-)
-from kinetum_validation.engine.analyzer import PacketAnalyzer
+from kinetum_validation.results import AnalysisResult, PacketStats
+from kinetum_validation.config.run import BackendConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import BackendType, DEPLOYMENT_SPECS, DeploymentMode, TrafficDriverType
+from kinetum_validation.traffic.tap.analyzer import PacketAnalyzer
 from kinetum_validation.report.artifacts import RunArtifacts
-from kinetum_validation.scenario_context import ScenarioContext
+from kinetum_validation.scenarios.context import ScenarioContext
 
 from .traffic_fixtures import complete_native_analysis
 
@@ -83,7 +82,7 @@ class TestNativeAnalyzer(unittest.TestCase):
     def parse(self, reply: dict, expected: int = 4, streams: int = 2) -> AnalysisResult:
         """Pass one native JSON observation through the production reader."""
         with patch(
-            "kinetum_validation.engine.analyzer.subprocess.run",
+            "kinetum_validation.traffic.tap.analyzer.subprocess.run",
             return_value=CompletedProcess([], 0, json.dumps(reply), ""),
         ) as invoke:
             result = PacketAnalyzer(self.capture, self.binary, expected, streams).analyze()
@@ -152,7 +151,7 @@ class TestNativeAnalyzer(unittest.TestCase):
         """Unknown stream counts and non-integer packet counts cannot launch analysis."""
         for expected, streams in ((4, 0), (4, 65), (4, True), (-1, 2), (True, 2), (1 << 32, 2)):
             with self.subTest(expected=expected, streams=streams), patch(
-                "kinetum_validation.engine.analyzer.subprocess.run",
+                "kinetum_validation.traffic.tap.analyzer.subprocess.run",
             ) as invoke, self.assertRaisesRegex(RuntimeError, "out of range"):
                 PacketAnalyzer(self.capture, self.binary, expected, streams).analyze()
             invoke.assert_not_called()

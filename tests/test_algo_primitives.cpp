@@ -840,6 +840,44 @@ TEST(algo_queue, conditional_prefix_preserves_nontrivial_lifetimes)
 	EXPECT_TRUE(ring.empty());
 }
 
+/** @brief A counted borrow spans wrap and keeps every offered object alive until admission returns. */
+TEST(algo_queue, counted_batch_retires_only_the_accepted_prefix)
+{
+	using value = tracked_batch_value;
+	using queue = spsc_ring_view<value>;
+	static_assert(!std::is_copy_constructible_v<queue::read_prefix>);
+	static_assert(!std::is_move_constructible_v<queue::read_prefix>);
+	ASSERT_EQ(value::live_count, 0u);
+	alignas(value) std::array<std::byte, 4u * sizeof(value)> storage{};
+	queue ring(storage.data(), storage.size(), 4u);
+	const std::array input{value(7), value(11), value(13), value(17), value(19), value(23)};
+	ASSERT_EQ(ring.push_batch(input.data(), 4u), 4u);
+	std::size_t calls = 0u;
+	const auto admit = [&](const queue::read_prefix &prefix) noexcept {
+		++calls;
+		EXPECT_EQ(value::live_count, input.size() + 4u);
+		EXPECT_EQ(prefix.size(), 4u);
+		EXPECT_TRUE(ring.full());
+		for (std::size_t i = 0; i < prefix.size(); ++i) {
+			EXPECT_EQ(prefix[i].value, input[(calls - 1u) * 2u + i].value);
+		}
+		return std::size_t{2};
+	};
+	EXPECT_EQ(ring.consume_batch(0u, admit), 0u);
+	ASSERT_EQ(ring.consume_batch(4u, admit), 2u);
+	EXPECT_EQ(value::live_count, input.size() + 2u);
+	ASSERT_EQ(ring.push_batch(input.data() + 4u, 2u), 2u);
+	ASSERT_EQ(ring.consume_batch(4u, admit), 2u);
+	EXPECT_EQ(value::live_count, input.size() + 2u);
+	EXPECT_EQ(ring.consume_batch(2u, [](const auto &) noexcept { return std::size_t{0}; }), 0u);
+	ASSERT_NE(ring.peek(), nullptr);
+	EXPECT_EQ(ring.peek()->value, 19);
+	EXPECT_EQ(ring.consume_prefix(2u, [](const value &) noexcept { return true; }), 2u);
+	EXPECT_EQ(value::live_count, input.size());
+	EXPECT_EQ(ring.consume_batch(4u, admit), 0u);
+	EXPECT_EQ(calls, 2u);
+}
+
 /** @brief Producer bursts and conditional consumer prefixes publish exact ordered values across repeated wrap. */
 TEST(algo_queue, conditional_prefix_preserves_cross_thread_publication)
 {

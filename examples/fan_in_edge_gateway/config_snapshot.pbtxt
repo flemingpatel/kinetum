@@ -1,7 +1,7 @@
 # Fan-In Edge Gateway Configuration Snapshot (v1)
 #
 # Baseline module configuration for the fan-in edge gateway. The topology
-# exercises region boundaries and join gating; the modules are the built-in
+# exercises worker boundaries and join gating; the modules are the built-in
 # ACL, NAT44, and QoS modules.
 # Each config_blob is the module's strict snake-case JSON runtime contract;
 # alternate encodings, aliases, duplicate fields, and unknown fields reject.

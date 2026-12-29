@@ -77,6 +77,8 @@ struct dpdk_ethdev_api {
 	int (*rss_hash_conf_get)(
 		void *state, uint16_t port_id,
 		rte_eth_rss_conf *configuration) noexcept;  ///< Read the complete native key and hash classes.
+	/** Read a bounded native register dump for receive-query admission. */
+	int (*read_registers)(void *state, uint16_t port_id, rte_dev_reg_info *info) noexcept;
 	int (*reta_query)(void *state, uint16_t port_id, rte_eth_rss_reta_entry64 *entries,
 			  uint16_t reta_size) noexcept;	 ///< Read every requested RETA entry.
 	int (*statistics)(void *state, uint16_t port_id,
@@ -280,6 +282,15 @@ class dpdk_io_driver final {
 	 * @return OK only after the complete driver is cold.
 	 */
 	[[nodiscard]] kinetum_provider_status deactivate_packet_io_(kinetum_provider_diagnostic *diagnostic) noexcept;
+	/**
+	 * @brief Resolve an immutable transport projection before first activation.
+	 * @param state Cold driver instance.
+	 * @param port_index Compiled logical input port.
+	 * @param[out] result Borrowed mapping written only on success.
+	 * @return One on success, zero for an unsupported or unavailable query.
+	 */
+	static uint8_t bind_receive_query_(void *state, uint32_t port_index,
+					   kinetum_provider_receive_query *result) noexcept;
 	/**
 	 * @brief Exact C-ABI adapter for whole-driver activation.
 	 *

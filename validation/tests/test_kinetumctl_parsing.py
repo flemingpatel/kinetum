@@ -8,14 +8,11 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-from kinetum_validation.engine.json_contract import (
-    JsonContractError,
-    parse_exact_json_object,
-)
-from kinetum_validation.config.types import CONSTANTS
+from kinetum_validation.json_fields import JsonContractError, parse_exact_json_object
+from kinetum_validation.config.limits import CONSTANTS
 from kinetum_validation.process.kinetumctl import KinetumCtl
-from kinetum_validation.process.response_reader import parse_stats_json
-from kinetum_validation.process.telemetry import StatsSelection
+from kinetum_validation.control.response_reader import parse_stats_json
+from kinetum_validation.control.telemetry import StatsSelection
 from kinetum_validation.report.artifacts import RunArtifacts
 
 

@@ -1,3 +1,11 @@
 .rst-content table code.literal {
   white-space: inherit;
 }
+
+.rst-content p {
+  overflow-wrap: anywhere;
+}
+
+.rst-content p code.literal .pre {
+  white-space: inherit;
+}

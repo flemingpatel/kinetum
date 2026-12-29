@@ -114,7 +114,7 @@ as customer modules. Their source is the implementation reference for Sections
 | **Active module** | Owner-loop-driven descriptor with required `run()` and optional `ingest()` / `on_control()`. |
 | **Prepared artifact** | Immutable exact-epoch state returned by PREPARE as `{owner_handle, packet_config}`. |
 | **Packet config** | Borrowed immutable view selected by the platform's exact tagged slot and passed in `batch->epoch_config` or `active_ctx->active_packet_config`. |
-| **Live context** | One cache-line `kinetum_ctx` containing only context-local state and immutable placement facts. |
+| **Live context** | One cache-line `kinetum_ctx` containing context-local state, immutable placement facts and an optional receive view. |
 | **Cold lifecycle context** | Opaque `kinetum_lifecycle_ctx` exposing bounded allocation, registration, logging, deadline, and cancellation services. It is unreachable from packet callbacks. |
 | **Owner worker** | The sole thread allowed to mutate a live context or invoke packet, ACTIVATE, active, control, and health callbacks for it. |
 | **Hot path** | `process`, `ingest`, `run`, `on_control`, ACTIVATE, and owner-worker health. These paths are bounded and allocation-free. |
@@ -411,6 +411,7 @@ the descriptor exposes no Drain- or Shutdown-RPC callbacks.
 | `KINETUM_MOD_F_LIVE_EPOCH_TRANSITION` | PREPARE, ACTIVATE, and RETIRE satisfy the exact live-transition contract. A module without it can bootstrap at one fixed epoch but cannot join a live-transition plan. |
 | `KINETUM_MOD_F_TRACKED_ASYNC_EPOCH_WORK` | Every foreign/asynchronous epoch reference uses exact platform tokens, bounded completion delivery, cancellation, and worker-ledger ownership. The flag must agree exactly with nonzero authored async capacity/grace on every bound active instance. Synchronous retained/timer work does not require it. |
 | `KINETUM_MOD_F_CONTEXT_SELECTION` | The module selects one permitted destination context for each admitted input. Bound stages explicitly author `MODULE_CONTEXT_SELECTION_MODULE`. |
+| `KINETUM_MOD_F_RECEIVE_AFFINITY` | The selector and processing callback may borrow a requested receive-location view. Requires context selection. |
 
 Unknown bits fail descriptor validation. Flags are not locks, scheduling hints,
 or compatibility switches.
@@ -424,9 +425,9 @@ same number as Kinetum 0.1.0 but is an independent version domain: product
 releases do not change the ABI unless its binary contract changes. There is no
 same-major or lower-minor acceptance rule.
 
-The current module ABI is `0.2.0` (`0x00020000`). It requires the immutable
-batch processing-time field `now_ns`. Modules built for `0.1.0` must rebuild
-against the matching SDK; equal structure sizes do not imply compatibility.
+The module ABI is `0.3.0` (`0x00030000`). It adds the borrowed
+`receive_affinity` pointer to the processing context and selection targets.
+Rebuild all modules against the matching SDK, even if their sizes are unchanged.
 
 Both module modes, including ACTIVE modules with tracked async work, share
 that same ABI and descriptor layout.
@@ -522,12 +523,17 @@ struct KINETUM_ALIGNED kinetum_ctx {
     int32_t numa_node;
     int32_t cpu_core_id;
     uint32_t worker_index;
+    uint8_t padding[4];
+    const kinetum_receive_affinity *receive_affinity;
+    uint8_t tail_padding[32];
 };
 ```
 
 `state` is the exact pointer returned by successful INIT. The placement fields
-are immutable facts for the context's sole owner worker. Padding is implicit;
-the ABI asserts a 64-byte size and alignment.
+are immutable facts for the context's sole owner worker. The borrowed
+`receive_affinity` view is null unless the deployment requests it for
+[module context selection](#module-context-selection). The ABI asserts a
+64-byte size and alignment.
 
 The live context deliberately contains no epoch mirrors, backend-native
 resources, allocator/logger/telemetry-registration function tables, capability
@@ -744,8 +750,20 @@ owners.
 
 The selector may run concurrently on different packet workers. It is stateless
 and bounded: no allocation, lock, clock, logging,
-context/config lookup, or provider access. The C++ wrapper binds a static
+mutable context or configuration lookup. The C++ wrapper binds a static
 `select_contexts` method with the same arguments when the flag is declared.
+
+`KINETUM_MOD_F_RECEIVE_AFFINITY` requires context selection. A deployment
+can request the view for a stage whose module advertises this flag. Without
+a request the pointer is null. The selector and processing callback borrow
+the same immutable view. Do not retain it.
+
+Pass a host-order `kinetum_flow_tuple4` and an input index below `input_count`
+to `locate(state, input, &tuple)`. The result gives a context ordinal and
+`on_receiver`, which indicates whether that context runs on the receiving
+worker. An uncovered tuple returns `UINT32_MAX` with locality clear. The
+provider owns the queue calculation. The module still selects a permitted
+ordinal or rejects the lane.
 
 ### 11. Exact Prepared Ownership
 
@@ -1557,15 +1575,15 @@ when compiling pools. This connects the SDK's generation identity to the
 
 The descriptor advertises `KINETUM_MOD_F_CONTEXT_SELECTION` and supplies
 `select_contexts`. Its inputs are parsed packet lanes and the permitted target
-set; it needs no live session table or configuration pointer. Outbound hashing
-selects an owner, while the translated destination port identifies the return
-owner. If that owner is unavailable on the compiled edge, selection rejects
-the packet. Portless traffic follows stateless selection, leaving its packet
-policy to `do_process`.
+set. For an original TCP or UDP packet, the selector asks where the tuple
+would arrive on the reference input. Without a view or a covered tuple,
+it hashes into the permitted set. The translated destination port identifies
+the owner of a reply. A disallowed owner rejects the input. Portless traffic
+uses stateless selection and leaves packet policy to `do_process`.
 
-Hardware RSS selects an ingress queue independently. A stateful module that
-uses multiple contexts must establish its own same-context rule through the
-[selection contract](#module-context-selection).
+The [allocation rule](../src/modules/README.md#session-ownership) can keep
+both directions local. A reply that lands elsewhere takes the compiled
+handoff to the same owner.
 
 ### 19. QoS Module (`kinetum.qos`)
 

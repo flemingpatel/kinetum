@@ -168,8 +168,8 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     end
 
     note over O,S: FORWARD A WAN0 PACKET AT EPOCH E
-    W0->W0: reserve local role capacity
-    W0->RX0: receive bounded burst
+    W0->W0: reserve a legal RX request in the source role
+    W0->RX0: receive within the reservation
     RX0-->W0: record P backed by storage_dpdk_0
     W0->W0: stamp E, ingress, time, and stage\nacquire E credit and stage P
     W0->W0: execute RX and parse0, batch ACL0 against view E\nselect NAT owner before the exact SHARE handoff
@@ -188,7 +188,8 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     W2->W2: retire accepted credits and queue reservations
     TX->S: reclaim original storage after native completion or teardown
     opt Concurrent wan1 traffic
-        W1->RX1: reserve capacity and receive bounded burst
+        W1->W1: reserve a legal RX request in the source role
+        W1->RX1: receive within the reservation
         RX1-->W1: record Q backed by the same domain
         W1->W1: stamp E and acquire local credit\nexecute RX, parse1, and ACL1; select NAT owner
         W1->B1: transfer Q, then retire sender credit
@@ -220,7 +221,7 @@ record; [Section 13](#13-packet-lifecycle) expands drops and backpressure.
     W1->W1: require zero old local credit and seal outbound
     W1->B1: publish CUT(N, q1)
     W1->W1: ACTIVATE ACL1 at N, switch banks/queues, promote ledger\npublish activation and reader safe point
-    note over W0,B1: Each sender holds its N output until its own exact ACK
+    note over W0,B1: Each sender waits for local activation and its own exact ACK
     W2->W2: acquire-observe the same command
     W2->B0: consume CUT(N, q0) and drain E DATA through q0
     W2->B1: consume CUT(N, q1) and drain E DATA through q1
@@ -562,9 +563,10 @@ Workers use resolved operation tables without component discovery.
 
 ### RX allocation, shared TX, and reclamation
 
-The canonical d430 shared-storage and per-RX-queue bindings keep the same worker
-graph. Their storage bindings select each RX queue's pool and the domains
-accepted by TX.
+The default single-queue d430 bindings keep the same three workers.
+Storage bindings select each RX queue's pool and the domains accepted
+by TX. The [six-lane deployment](#4-execution-lanes-and-rss) uses the
+same ownership rules.
 
 ```{uml}
 @startuml
@@ -716,9 +718,9 @@ the pipeline across regions. Each region/lane slice has one packet worker and
 its own stage instances, module contexts, queues, and CPU placement. Storage
 may be shared across workers.
 
-RSS selects an RX queue; the compiled stream binds it to a lane and worker.
-Module-context selection then chooses the session owner independently of that
-ingress lane. A selected PUSH edge can cross lanes through exact boundaries.
+RSS chooses an RX queue. The plan binds the queue to a lane and its worker.
+Module selection determines where the packet must run next. A handoff exists
+when those workers differ.
 
 ### From authored queues to executable ownership
 
@@ -791,74 +793,143 @@ end note
 @enduml
 ```
 
-### Two RSS lanes through the fan-in gateway
+### Six RSS lanes through the fan-in gateway
 
-The shipped d430 `rx-rss-2` profile has three regions and two lanes: six packet
-workers, plus separately placed cold services. Each ingress contributes one
-stream to each lane. Ingress workers own parsing and ACL. Each join worker owns
-one NAT44 context followed by QoS and TX; every ACL context can select either NAT owner.
+The d430 `rx-rss-6` plan places six parallel workers in region 0.
+Each worker polls the same queue number on both WANs and owns the
+matching TX queue on `lan0`. The CPU numbers follow the example inventory.
+
+After either ACL, the NAT44 selector chooses the session owner. Solid
+arrows trace the local paths. Dashed arrows show in-memory handoffs
+from the ingress worker's ACL to another worker's NAT44 context.
 
 ```{uml}
 @startuml
 skinparam linetype ortho
-component "wan0\nRSS with authored key" as WAN0
-component "wan1\nRSS with authored key" as WAN1
-queue "wan0 RX q0" as Q00
-queue "wan0 RX q1" as Q01
-queue "wan1 RX q0" as Q10
-queue "wan1 RX q1" as Q11
-package "lane_0" {
-    node "Region 0 worker\nrx0 -> parse0 -> ACL0" as R00
-    node "Region 1 worker\nrx1 -> parse1 -> ACL1" as R10
-    node "Region 2 worker" as J0 {
-        component "NAT44 -> QoS -> TX\nNAT context ordinal 0" as BODY0
+skinparam nodesep 38
+skinparam ranksep 43
+title Region 0  /  Six RSS lanes on the d430
+
+component "**wan0**\nRSS" as WAN0
+component "**wan1**\nRSS" as WAN1
+WAN0 -[hidden]right-> WAN1
+
+!$lanes = [0, 3, 1, 2, 4, 5]
+!$cpus = [2, 4, 6, 8, 10, 12]
+!foreach $i in $lanes
+    rectangle "W$i / lane_$i\nCPU $cpus[$i]" as W$i {
+        queue "wan0\nRX q$i" as Q0$i
+        queue "wan1\nRX q$i" as Q1$i
+        queue "lan0 TX q$i" as T$i
+        rectangle "rx0\nparse0\nACL0" as A0$i
+        rectangle "rx1\nparse1\nACL1" as A1$i
+        component "NAT44 context $i\nQoS -> tx" as N$i
+        A0$i --> N$i
+        A1$i --> N$i
     }
-    R00 --> J0
-    R10 --> J0
-}
-package "lane_1" {
-    node "Region 0 worker\nrx0 -> parse0 -> ACL0" as R01
-    node "Region 1 worker\nrx1 -> parse1 -> ACL1" as R11
-    node "Region 2 worker" as J1 {
-        component "NAT44 -> QoS -> TX\nNAT context ordinal 1" as BODY1
-    }
-    R01 --> J1
-    R11 --> J1
-}
-R00 --> J1
-R10 --> J1
-R01 --> J0
-R11 --> J0
-queue "lan0 TX q0" as TX0
-queue "lan0 TX q1" as TX1
-WAN0 --> Q00
-WAN0 --> Q01
-WAN1 --> Q10
-WAN1 --> Q11
-Q00 --> R00
-Q10 --> R10
-Q01 --> R01
-Q11 --> R11
-J0 --> TX0
-J1 --> TX1
+!endfor
+
+A10 -[dashed]-> N3
+A03 -[dashed]-> N0
+A13 -[dashed]-> N1
+A01 -[dashed]-> N3
+A11 -[dashed]-> N2
+A02 -[dashed]-> N1
+A12 -[dashed]-> N4
+A04 -[dashed]-> N2
+A14 -[dashed]-> N5
+A05 -[dashed]-> N4
+
+component "**lan0**\nTX" as LAN
+WAN0 -[norank]-> Q00
+WAN0 -------> Q03
+WAN0 -------> Q01
+WAN0 -[norank]-> Q02
+WAN0 -[norank]-> Q04
+WAN0 -[norank]-> Q05
+WAN1 -[norank]-> Q10
+WAN1 -[norank]-> Q13
+WAN1 -[norank]-> Q11
+WAN1 -------> Q12
+WAN1 -------> Q14
+WAN1 -[norank]-> Q15
+
+!foreach $i in $lanes
+    Q0$i --> A0$i
+    Q1$i --> A1$i
+!endfor
+!foreach $i in $lanes
+    N$i --> T$i
+!endfor
+!foreach $i in $lanes
+    T$i --> LAN
+!endfor
+
+legend
+  Each ACL can reach all six NAT44 contexts. Each forwarded packet uses one.
+  Dashed arrows show 10 of the 60 cross-worker channels.
+  On Apply, every worker sends 10 CUTs and receives 10, including on idle channels.
+endlegend
 @enduml
 ```
 
-The eight edges are permitted destinations, not packet fan-out. Each packet
-selects one NAT context before its storage handoff. Each boundary also carries
-CUT forward and ACK back. Both lanes share one global epoch transition, and
-each NAT worker requires all four inbound cuts.
-Replicated contexts never share mutable session or policer state.
+Each worker has two channels to each of the other five workers, one per
+ACL. A CUT follows the direction of the handoff. The receiver sends the
+ACK back after activating the new configuration.
+
+In this UDP session, the original arrives on `wan0` queue 0 and W0 creates
+the mapping. RSS delivers the reply to W3 on queue 3. The translated port
+44178 is divisible by six, so NAT44 selects context 0. W3 hands the reply
+from its ACL0 to W0's NAT44 context, and W0 transmits it on queue 0.
+The channel from W0's ACL1 to W3's NAT44 context is idle in this example.
+
+```{uml}
+@startuml
+participant "wan0" as RX
+participant "W3 / lane_3" as S
+participant "W0 / lane_0" as O
+participant "lan0" as TX
+
+== Original and reply in epoch E ==
+RX -> O: q0   10.0.0.105:2006\nto 198.51.100.9:9999
+O -> O: rx0, parse0, ACL0, NAT44\nallocate 192.0.2.2:44178
+O -> TX: QoS, TX q0
+RX -> S: q3   reply to 192.0.2.2:44178
+S -> S: rx0, parse0, ACL0
+S -> O: DATA(E) from ACL0 to NAT44
+O -> O: NAT44 restores 10.0.0.105:2006
+O -> TX: QoS, TX q0
+
+== Apply to epoch N ==
+S -> O: CUT(N, 1) on the used channel
+O -> S: CUT(N, 0) on the idle channel
+note over S,O
+  Each worker drains all its inputs, retires local E work
+  and publishes all its outgoing CUTs before activation.
+end note
+O -> S: ACK(N, 1) after W0 activation
+S -> O: ACK(N, 0) after W3 activation
+@enduml
+```
+
+A CUT counts successful DATA enqueues on that channel since startup.
+The two sequences above assume initially empty channels at sequence zero.
+The Ethernet queues carry packets only. The CUT and ACK use separate
+in-memory control queues.
 
 ### Queue storage is independent of lane replication
 
-The shared-storage profile binds every stream to one domain. The per-queue
-profile keeps the same six workers and eight boundaries but uses this mapping:
+Shared storage uses one 131,071-buffer pool. Separate storage uses twelve
+pools of 26,048 buffers each. The workers and 60 channels are unchanged.
 
 | Lane | wan0 RX allocation | wan1 RX allocation | lan0 TX accepted domains |
 |------|--------------------|--------------------|--------------------------|
-| `lane_0` | `storage_wan0_q0` | `storage_wan1_q0` | All four RX domains. |
-| `lane_1` | `storage_wan0_q1` | `storage_wan1_q1` | All four RX domains. |
+| `lane_0` | `storage_wan0_q0` | `storage_wan1_q0` | All twelve RX domains. |
+| `lane_1` | `storage_wan0_q1` | `storage_wan1_q1` | All twelve RX domains. |
+| `lane_2` | `storage_wan0_q2` | `storage_wan1_q2` | All twelve RX domains. |
+| `lane_3` | `storage_wan0_q3` | `storage_wan1_q3` | All twelve RX domains. |
+| `lane_4` | `storage_wan0_q4` | `storage_wan1_q4` | All twelve RX domains. |
+| `lane_5` | `storage_wan0_q5` | `storage_wan1_q5` | All twelve RX domains. |
 
 Each selected owner forwards original records through its NAT/QoS/TX chain without
 payload conversion. Extra pools do not create workers, and extra lanes do not
@@ -871,8 +942,8 @@ provider gates prove the complete queue, steering, context, and storage mapping.
 `StageInstance`, `IoStream`, and `ModuleContextDomain`,
 `src/gluon/deployment_bindings_lowering.cpp`, and
 `src/provider/compiled_provider_topology.cpp` own lane expansion. The concrete
-profiles are `fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt` and
-`fan_in_edge_gateway_cloudlab_d430_rx_rss_2_per_rx_queue_bindings.pbtxt` under
+profiles are `fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt` and
+`fan_in_edge_gateway_cloudlab_d430_rx_rss_6_per_rx_queue_bindings.pbtxt` under
 `examples/fan_in_edge_gateway/`. See
 [`GLUON.md`](../GLUON.md#74-final-port-and-executable-topology),
 [`MODULE_SDK.md`](../MODULE_SDK.md#session-ownership-across-ingress-queues), and
@@ -1693,7 +1764,7 @@ telemetry bank, and claim.
     C->S: stage PREPARED N beside PUBLISHED E
     C->C: preflight all contexts and commit exact transition
     C->W: publish TRANSITION E to N
-    W->W: drain E work and seal outbound CUTs
+    W->W: drain E work and seal each output when its inputs drain
     W->M: bounded infallible ACTIVATE N
     W->S: publish N view and retain E artifact
     W->W: publish activation, inbound ACKs, and reader safe point
@@ -1790,12 +1861,16 @@ end
 group Construct the complete cold generation
     D->D: create coordinator and immutable command owner
     D->M: admit images; place context controls on owner NUMA\nINIT exact contexts; place epoch stores on the same node
-    note over D,M: Lifecycle-provider mappings: exact NUMA bind,\noptional large-page advice, prefault and resident proof.\nPhysical page size follows Linux policy.
+    note over D,M: Bind lifecycle memory to the exact NUMA node.\nRequest huge pages, then zero and prefault.\nWithdraw any accepted request before verifying residency.\nLinux chooses the page size.
     D->L: pre-create bounded lifecycle executors
     D->P: reserve resources; construct facilities in dependency order
     P->P: construct storage, cold drivers, execution, and transitions
-    D->D: allocate NUMA-local endpoint slabs, DATA/CUT/ACK,\ninput/future queues, holds, telemetry, and active state
-    D->D: freeze kernel roots, tables, and scratch on owner NUMA\nbind activation, lifecycle records, readers, and certificate
+    D->D: allocate NUMA-local endpoint slabs, DATA/CUT/ACK,\narrival words, holds and telemetry
+    opt stage requests receive affinity
+        D->P: bind each upstream port query once
+        D->D: bind permitted contexts to queue locations
+    end
+    D->D: construct input/future queues and active state\ncheck RX multiples per worker and storage domain\ncheck capacity per staging role\nfreeze kernel roots, tables and scratch on owner NUMA\nbind activation, lifecycle records, readers and certificate
     D->L: start planned services
     D->D: check coordinator state and publish runtime CONTROL_READY\nbind and verify the socket, then admit control RPCs
     note over D,W: No packet source or worker packet body is open
@@ -1811,7 +1886,7 @@ group Bootstrap exact durable epoch E
     D->D: commit snapshot, allocator identity, and runtime status
     W-->D: all RUNNING, with packet bodies still blocked
     D->P: activate the complete driver set
-    P-->D: native ingress activation complete
+    P-->D: verify native steering and any bound queries
     D->D: publish PACKET_READY
     D->W: release packet bodies
 end
@@ -1924,7 +1999,7 @@ queue "wan0 RX queue" as RX0
 queue "wan1 RX queue" as RX1
 
 node "W0 / CPU" as W0 {
-    rectangle "W0 input-order state\nRX0: one input, quantum 64" as ORDER0
+    rectangle "W0 input-order state\nRX0: one input, quantum 32" as ORDER0
     component "Admit input" as ADMIT0
     queue "Active role\nStage/continuation queues\nOne shared capacity" as LOCAL0
     component "Packet work\nrx0 -> parse0 -> acl0" as EXEC0
@@ -1935,7 +2010,7 @@ node "W0 / CPU" as W0 {
 }
 
 node "W1 / CPU" as W1 {
-    rectangle "W1 input-order state\nRX1: one input, quantum 64" as ORDER1
+    rectangle "W1 input-order state\nRX1: one input, quantum 32" as ORDER1
     component "Admit input" as ADMIT1
     queue "Active role\nStage/continuation queues\nOne shared capacity" as LOCAL1
     component "Packet work\nrx1 -> parse1 -> acl1" as EXEC1
@@ -2033,7 +2108,7 @@ the existing queues and ledger retain packet ownership.
         K->K: refresh cached turn time once
     end
     opt transition active
-        K->B: receiver CUT service, then sender ACK service
+        K->B: consume CUTs, retry ACKs, consume returning ACKs
     end
     opt compiled active worker
         K->A: selected synchronous or tracked-async turn
@@ -2042,14 +2117,21 @@ the existing queues and ledger retain packet ownership.
         K->IN: next input and remaining allowance
         IN-->K: exact RX or boundary ordinal
         alt RX input and source polling open
-            K->K: select active/future role and reserve available prefix
-            K->RX: receive within the service allowance
-            RX-->K: transferred records and rejected count
-            K->K: stamp source epoch, acquire transferred credits,\nstage prefix and release unused reservations
+            K->K: select the source role and the largest legal request\nwithin the allowance and unprotected space
+            alt request fits
+                K->K: reserve the requested slots
+                K->RX: receive within the reservation
+                RX-->K: transferred prefix and rejected count
+                K->K: stamp source epoch and acquire transferred credits\nstage the prefix and release unused slots
+            else no legal request fits
+                K->K: retain allowance without polling
+            end
         else inbound DATA
-            K->B: consume bounded DATA prefix with local admission
-            B->K: validate each head, reserve destination,\nacquire credit and stage accepted work
-            B-->K: consume prefix, advance completed sequence, return count
+            K->B: check arrival on ordinary turns\ninspect the FIFO directly on transition or STOP
+            B->K: offer the published FIFO prefix
+            K->K: validate records, reserve each same-domain run,\nacquire its credits and stage it
+            K-->B: return accepted count
+            B-->K: retire accepted prefix and advance sequence by that count
         else RX input during STOP
             K->K: yield without polling
         end
@@ -2058,13 +2140,19 @@ the existing queues and ledger retain packet ownership.
     K->K: finish pending stage output
     loop each active storage-domain role
         K->K: snapshot this role's ready-key count
-        K->ST: service initial keys at most once, within 64 record dispatches\nvalidate every record; finish output prefixes between keys
+        K->ST: serve the first key up to 64 records\nstop before a later key exceeds the remaining budget
+        note over K,ST
+            The deferred key stays first for the next turn.
+            Validate every record and finish output prefixes between keys.
+        end note
         ST-->K: forward, drop, retain, emit, async, or recirculate
     end
     K->TX: flush transition, TX, and release prefixes
     opt transition active
-        K->B: require every inbound cut drained and zero old credit\nseal outbound prefixes and submit CUTs
-        opt all cuts published and local activation preflight passes
+        K->B: record drained inputs
+        K->B: retry pending CUTs and submit new seals in one batch
+        note over K,B: New seals require source switch, no held old work\nand drained inputs for the selected output.
+        opt all inputs drained, all cuts published and local activation preflight passes
             K->ST: for each context: switch module telemetry bank,\nthen infallible ACTIVATE of its prepared view
             K->K: switch worker telemetry, exchange source roles, promote ledger/scheduler
             K->PUB: publish exact local activation
@@ -2076,13 +2164,17 @@ the existing queues and ledger retain packet ownership.
     opt not stopping
         K->PUB: worker telemetry cadence, schedule next context sweep
     end
-    K->PUB: publish ledger, then boundary transport once
-    opt STOP, local work empty, inbound closed/empty, final banks ready
-        K->K: require zero ledger credits
-        K->B: close every outbound producer
-        K->TX: final owned TX flush
-        K->PUB: publish final context and worker banks
-        K->K: exit loop
+    K->PUB: publish ledger and changed transport counters
+    opt STOP, local work empty, transition complete
+        K->B: close each output whose inputs have closed and drained
+        opt every output closed and every input closed and empty
+            K->K: require zero ledger credits, service telemetry returns
+            opt final banks ready
+                K->TX: final owned TX flush
+                K->PUB: publish final context and worker banks
+                K->K: exit loop
+            end
+        end
     end
 @enduml
 ```
@@ -2150,8 +2242,8 @@ participant "Bound TX queue" as TX
 participant "Original storage domain" as S
 
 alt Physical RX
-    W->L: reserve bounded local capacity
-    W->P: receive burst, limited by free capacity and burst bound
+    W->L: reserve the largest legal request within\nthe allowance and usable role capacity
+    W->P: receive within the reservation
     P-->W: transferred prefix + rejected count
     note over P,W: Provider already reclaimed rejected native inputs; they acquire no worker credit
     alt Full records
@@ -2175,7 +2267,7 @@ else Active origin
 end
 W->L: take staged work only at the exact active epoch
 alt Worker-local input
-    W->L: service each ready key in FIFO order
+    W->L: take ready keys in FIFO order within the role budget
     opt Parser or passive module needs bytes
         W->S: map the occupied ranges at first byte access
         S-->W: writable ranges for the synchronous borrow
@@ -2265,7 +2357,8 @@ partition "Choose logical successors" {
 partition "Dispatch each admitted output" {
     if (Module context selection applies?) then (yes)
         :Project the contiguous read-only flow prefix;
-        :Call the selector with the exact permitted contexts;
+        :Call the selector with the permitted contexts
+        and any bound receive view;
         if (Input lane admitted?) then (yes)
             :Validate and retain its selected context;
         else (no)
@@ -2277,6 +2370,10 @@ partition "Dispatch each admitted output" {
     endif
     :Stamp the selected executable target
     and apply any authored storage transition;
+    note right
+      A copy first reserves destination capacity.
+      A short result keeps the source suffix for retry.
+    end note
     if (Target worker is the current owner?) then (yes)
         :Stage in the selected work-key queue,
         preserving the same credit;
@@ -2300,7 +2397,7 @@ publication and completed dequeue are separate transfer edges.
     participant "DATA ring" as D
     participant "Receiver worker" as R
 
-    alt target output waits for exact ACK
+    alt target output waits for local activation or exact ACK
         S->H: offer compatible bounded prefix
         H-->S: accepted count
         S->S: release accepted local reservations; retain their credits\nretry refused suffix with unchanged ownership
@@ -2309,7 +2406,7 @@ publication and completed dequeue are separate transfer edges.
         D-->S: accepted count; packet sequence advanced once
         S->S: retire accepted credits and local reservations\nretry refused suffix without touching transferred records
     end
-    opt exact ACK received and held prefix remains
+    opt locally active, exact ACK received and held prefix remains
         H-->S: borrow oldest held record
         S->D: try publish before any newer target output
         alt DATA space available
@@ -2320,13 +2417,21 @@ publication and completed dequeue are separate transfer edges.
             S->S: keep hold ownership and return to next bounded turn
         end
     end
-    note over D: Ring owns records until receiver transfer
+    note over D: Successful publication signals the receiver.\nThe ring owns each record until receiver transfer.
     R->D: consume bounded prefix with local admission callback
-    loop each FIFO head until refusal or allowance
-        D->R: borrow record
-        R->R: validate epoch/route/domain, reserve destination\nacquire credit and stage accepted work
+    D->R: borrow the published FIFO prefix
+    loop consecutive runs by storage domain
+        R->R: validate each record and reserve the run\nwithin unprotected staging capacity
+        alt head fits
+            R->R: acquire credits and commit the run
+        else no room for the head
+            R->R: stop here, leaving the head and suffix in DATA
+        end
     end
-    D->D: consume accepted prefix, publish cursor once\nadvance completed packet sequence
+    R-->D: return accepted count
+    opt nonempty accepted prefix
+        D->D: retire prefix, publish cursor once\nadvance completed packet sequence
+    end
     D-->R: accepted count; no completion claim remains
 @enduml
 ```

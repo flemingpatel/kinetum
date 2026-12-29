@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -38,6 +39,7 @@
 #include "src/common/execution_topology_ids.hpp"
 #include "src/common/protobuf_contract.hpp"
 #include "src/common/runtime_sizing.hpp"
+#include "src/provider/staging_progress.hpp"
 #include "src/common/status.hpp"
 #include "src/provider/provider_component_abi.h"
 #include "src/sdk/module_abi_text.hpp"
@@ -363,6 +365,12 @@ class provider_topology_compiler {
 	[[nodiscard]] status build_packet_graph_();
 
 	/**
+	 * @brief Resolve the reference and all physical inputs before constructing any provider.
+	 * @return OK for an exact mapping or the first ownership or steering failure.
+	 */
+	[[nodiscard]] status compile_receive_affinities_();
+
+	/**
 	 * @brief Compile and key every explicit storage transition.
 	 * @return OK on successful completion of this compilation phase, or its first contract failure.
 	 */
@@ -379,6 +387,9 @@ class provider_topology_compiler {
 	 * @return OK on successful completion of this compilation phase, or its first contract failure.
 	 */
 	[[nodiscard]] status compile_schedules_and_budgets_();
+
+	/** @return OK when every admission has a representable reserve in its actual staging role. */
+	[[nodiscard]] status compile_staging_reserves_();
 
 	/**
 	 * @brief Derive exact role and facility facts consumed by component factories.
@@ -412,6 +423,12 @@ class provider_topology_compiler {
 	 * @return Typed stream or stage-instance identity for that ordinal.
 	 */
 	[[nodiscard]] compiled_packet_path_endpoint public_endpoint_(uint32_t node) const noexcept;
+
+	/**
+	 * @param node Unified stream or executable stage index after canonical remapping.
+	 * @return Sole packet worker that owns this endpoint.
+	 */
+	[[nodiscard]] uint32_t endpoint_worker_(uint32_t node) const noexcept;
 
 	/**
 	 * @brief Validate destination access for one propagated storage domain.
@@ -502,7 +519,7 @@ status_or<compiled_provider_topology> provider_topology_compiler::run()
 	}
 	out_.source_plan_content_hash = plan_.content_hash();
 	using phase_function = status (provider_topology_compiler::*)();
-	static constexpr std::array<phase_function, 23> PHASES{
+	static constexpr std::array<phase_function, 25> PHASES{
 		&provider_topology_compiler::compile_pipeline_semantics_,
 		&provider_topology_compiler::compile_transition_topology_,
 		&provider_topology_compiler::compile_execution_regions_,
@@ -520,9 +537,11 @@ status_or<compiled_provider_topology> provider_topology_compiler::run()
 		&provider_topology_compiler::compile_stage_routes_and_controls_,
 		&provider_topology_compiler::compile_steering_,
 		&provider_topology_compiler::build_packet_graph_,
+		&provider_topology_compiler::compile_receive_affinities_,
 		&provider_topology_compiler::compile_storage_transitions_,
 		&provider_topology_compiler::compile_reachable_domains_,
 		&provider_topology_compiler::compile_schedules_and_budgets_,
+		&provider_topology_compiler::compile_staging_reserves_,
 		&provider_topology_compiler::validate_two_directional_consumption_,
 		&provider_topology_compiler::compile_component_facts_,
 		&provider_topology_compiler::compile_host_requirements_,
@@ -776,8 +795,8 @@ status provider_topology_compiler::compile_execution_regions_()
 			    !region_by_logical_stage_
 				     .emplace(logical_stage_id, static_cast<uint32_t>(region.region_id()))
 				     .second) {
-				return status::invalid_argument(
-					"region logical_stage_ids[] must be exact, unique, and in canonical topological order");
+				return status::invalid_argument("region logical_stage_ids[] must be exact, "
+								"unique, and in canonical topological order");
 			}
 			previous_rank = rank_it->second;
 			compiled.logical_stage_indices.push_back(logical_it->second);
@@ -1432,13 +1451,13 @@ status provider_topology_compiler::compile_stage_instances_()
 			const auto &storage = out_.storage_domains[storage_it->second];
 			const auto &execution = out_.execution_providers[execution_it->second];
 			if (!packet_storage_supports_execution(storage.capabilities, execution.capabilities)) {
-				return status::invalid_argument(
-					"active-origin storage domain lacks the execution provider's exact access shape");
+				return status::invalid_argument("active-origin storage domain lacks the "
+								"execution provider's exact access shape");
 			}
 			const auto &worker = out_.transition_topology.workers[worker_it->second];
 			if (storage.host_numa_node.has_value() && storage.host_numa_node.value() != worker.numa_node) {
-				return status::invalid_argument(
-					"active-origin storage domain disagrees with the owner worker's host NUMA node");
+				return status::invalid_argument("active-origin storage domain disagrees "
+								"with the owner worker's host NUMA node");
 			}
 			active_origin_storage_domain_index = storage_it->second;
 		}
@@ -1448,8 +1467,8 @@ status provider_topology_compiler::compile_stage_instances_()
 			    !kinetum::sdk::valid_module_abi_text(instance->context_instance_id()) ||
 			    instance->context_memory_capacity_bytes() == 0u ||
 			    instance->epoch_arena_capacity_bytes() == 0u) {
-				return status::invalid_argument(
-					"module stage instance lacks exact per-instance context ownership or memory capacity");
+				return status::invalid_argument("module stage instance lacks exact per-instance "
+								"context ownership or memory capacity");
 			}
 			if (instance->context_memory_capacity_bytes() >
 				    static_cast<uint64_t>(std::numeric_limits<std::size_t>::max()) ||
@@ -1475,8 +1494,8 @@ status provider_topology_compiler::compile_stage_instances_()
 		} else if (!instance->context_instance_id().empty() ||
 			   instance->context_memory_capacity_bytes() != 0u ||
 			   instance->epoch_arena_capacity_bytes() != 0u) {
-			return status::invalid_argument(
-				"platform stage instance must not declare mutable module context ownership or memory capacity");
+			return status::invalid_argument("platform stage instance must not declare mutable "
+							"module context ownership or memory capacity");
 		}
 
 		compiled_provider_stage_instance compiled;
@@ -2042,8 +2061,8 @@ status provider_topology_compiler::compile_stage_routes_and_controls_()
 				     static_cast<uint32_t>(compiled_active_stage_trigger::PULL_READY)) == 0u ||
 				    source.region_index != destination.region_index ||
 				    source.worker_index != destination.worker_index) {
-					return status::invalid_argument(
-						"PULL edge requires active endpoints, a PULL_READY source, and one owner worker");
+					return status::invalid_argument("PULL edge requires active endpoints, a "
+									"PULL_READY source, and one owner worker");
 				}
 				has_outbound_pull[source.logical_stage_index] = true;
 				destination.pull_source_stage_instance_indices.push_back(source_index);
@@ -2259,11 +2278,14 @@ status provider_topology_compiler::compile_steering_()
 			if (profile->symmetric() && !driver.capabilities.supports_symmetric_rss) {
 				return status::invalid_argument("I/O-driver contract does not support symmetric RSS");
 			}
-			if (profile->hash_fields_size() !=
-				    static_cast<int>(driver.capabilities.rss_hash_fields.size()) ||
-			    !std::equal(profile->hash_fields().begin(), profile->hash_fields().end(),
-					driver.capabilities.rss_hash_fields.begin()) ||
-			    profile->hash_key().size() > driver.capabilities.maximum_rss_key_bytes) {
+			const bool declared = std::any_of(driver.capabilities.rss_field_sequences.begin(),
+							  driver.capabilities.rss_field_sequences.end(),
+							  [&](const auto fields) {
+								  return std::equal(profile->hash_fields().begin(),
+										    profile->hash_fields().end(),
+										    fields.begin(), fields.end());
+							  });
+			if (!declared || profile->hash_key().size() > driver.capabilities.maximum_rss_key_bytes) {
 				return status::invalid_argument(
 					"RSS field sequence or key size exceeds the exact driver contract");
 			}
@@ -2385,6 +2407,120 @@ status provider_topology_compiler::build_packet_graph_()
 	return status::ok();
 }
 
+status provider_topology_compiler::compile_receive_affinities_()
+{
+	if (plan_.receive_affinities().empty()) {
+		return status::ok();
+	}
+	const auto streams = static_cast<uint32_t>(out_.io_streams.size());
+	std::vector<std::vector<uint32_t>> predecessors(outgoing_edge_indices_.size());
+	for (const auto &[from, to] : graph_edges_) {
+		predecessors[to].push_back(from);
+	}
+
+	std::string_view previous;
+	for (const auto &request : plan_.receive_affinities()) {
+		const auto it = logical_stage_by_id_.find(request.logical_stage_id());
+		if (it == logical_stage_by_id_.end() || request.logical_stage_id() <= previous ||
+		    request.reference_port().empty()) {
+			return status::invalid_argument(
+				"receive affinity requires known, ordered, unique stages and an input");
+		}
+		previous = request.logical_stage_id();
+		const auto &stage = out_.logical_stages[it->second];
+		if (stage.kind != compiled_stage_kind::MODULE ||
+		    stage.context_selection != compiled_module_context_selection::MODULE) {
+			return status::invalid_argument("receive affinity requires a selecting stage");
+		}
+
+		compiled_receive_affinity binding;
+		binding.reference_input = INVALID_COMPILED_PROVIDER_INDEX;
+		const auto lanes = out_.execution_lanes.size();
+		std::vector<uint32_t> by_lane(lanes, INVALID_COMPILED_PROVIDER_INDEX);
+		if (stage.stage_instance_indices.size() != lanes) {
+			return status::invalid_argument("incomplete receive affinity context set");
+		}
+		std::vector<uint8_t> visited(predecessors.size());
+		std::vector<uint32_t> walk;
+		for (const auto index : stage.stage_instance_indices) {
+			const auto &instance = out_.stage_instances[index];
+			if (!instance.module_context_index || instance.lane_index >= lanes ||
+			    by_lane[instance.lane_index] != INVALID_COMPILED_PROVIDER_INDEX) {
+				return status::invalid_argument("missing owner for a selecting stage");
+			}
+			const auto &ctx = out_.module_contexts[*instance.module_context_index];
+			if (ctx.module_context_count != lanes || ctx.module_context_ordinal >= lanes) {
+				return status::invalid_argument(
+					"receive affinity requires a complete stage context set");
+			}
+			by_lane[instance.lane_index] = ctx.module_context_index;
+			binding.contexts.push_back(ctx.module_context_index);
+			walk.push_back(streams + index);
+			visited[streams + index] = true;
+		}
+		std::map<uint32_t, std::vector<uint32_t>> by_port;
+		while (!walk.empty()) {
+			const auto node = walk.back();
+			walk.pop_back();
+			if (node < streams) {
+				const auto &rx = out_.io_streams[node];
+				if (rx.direction == compiled_io_stream_direction::RX) {
+					by_port[rx.port_index].push_back(node);
+				}
+				continue;
+			}
+			for (const auto upstream : predecessors[node]) {
+				if (!visited[upstream]) {
+					visited[upstream] = true;
+					walk.push_back(upstream);
+				}
+			}
+		}
+		for (const auto &[port, inputs] : by_port) {
+			if (out_.ports[port].logical_name == request.reference_port()) {
+				binding.reference_input = static_cast<uint32_t>(binding.inputs.size());
+			}
+			if (inputs.size() != lanes) {
+				return status::invalid_argument("incomplete per-lane coverage for a receive input");
+			}
+			compiled_receive_input input;
+			input.port_index = port;
+			input.locations.resize(lanes);
+			for (const auto i : inputs) {
+				const auto &rx = out_.io_streams[i];
+				if (!rx.steering_profile_index ||
+				    out_.steering_profiles[*rx.steering_profile_index].kind !=
+					    compiled_steering_kind::RSS ||
+				    rx.lane_index >= lanes || rx.driver_queue_id >= lanes ||
+				    input.locations[rx.driver_queue_id].context != INVALID_COMPILED_PROVIDER_INDEX) {
+					return status::invalid_argument("receive input lacks exact queue coverage");
+				}
+				const auto &ctx = out_.module_contexts[by_lane[rx.lane_index]];
+				input.locations[rx.driver_queue_id] = {ctx.module_context_ordinal,
+								       ctx.worker_index == rx.worker_index};
+			}
+			binding.inputs.push_back(std::move(input));
+		}
+		if (binding.reference_input == INVALID_COMPILED_PROVIDER_INDEX) {
+			return status::invalid_argument("receive reference is not an upstream RX input of this stage");
+		}
+		// Every incoming selector must be able to choose every declared owner.
+		for (const auto &source : out_.stage_instances) {
+			for (const auto &route : source.packet_routes) {
+				const auto &targets = route.destination_stage_instance_indices;
+				if (!targets.empty() &&
+				    out_.stage_instances[targets.front()].logical_stage_index == it->second &&
+				    targets.size() != lanes) {
+					return status::invalid_argument(
+						"receive affinity route lacks complete owner coverage");
+				}
+			}
+		}
+		out_.receive_affinities.push_back(std::move(binding));
+	}
+	return status::ok();
+}
+
 status_or<uint32_t>
 provider_topology_compiler::resolve_endpoint_node_(const kinetum::gluon::v1::PacketPathEndpoint &endpoint) const
 {
@@ -2417,6 +2553,14 @@ compiled_packet_path_endpoint provider_topology_compiler::public_endpoint_(uint3
 		return compiled_packet_path_endpoint{compiled_packet_path_endpoint_kind::IO_STREAM, node};
 	}
 	return compiled_packet_path_endpoint{compiled_packet_path_endpoint_kind::STAGE_INSTANCE, node - stream_count};
+}
+
+uint32_t provider_topology_compiler::endpoint_worker_(uint32_t node) const noexcept
+{
+	const auto endpoint = public_endpoint_(node);
+	return endpoint.kind == compiled_packet_path_endpoint_kind::IO_STREAM ?
+		       out_.io_streams[endpoint.endpoint_index].worker_index :
+		       out_.stage_instances[endpoint.endpoint_index].worker_index;
 }
 
 bool provider_topology_compiler::requires_same_domain_transition_(uint32_t from_node, uint32_t to_node) const noexcept
@@ -2496,20 +2640,22 @@ status provider_topology_compiler::compile_storage_transitions_()
 		if (!facilities_or.is_ok()) {
 			return facilities_or.error();
 		}
-		if (!packet_access_agents_include(out_.storage_domains[candidate.from_domain].capabilities.access_agents,
+		const auto &source_storage = out_.storage_domains[candidate.from_domain];
+		const auto &destination_storage = out_.storage_domains[candidate.to_domain];
+		if (!packet_access_agents_include(source_storage.capabilities.access_agents,
 						  projection->required_source_access_agents) ||
-		    !packet_access_agents_include(out_.storage_domains[candidate.to_domain].capabilities.access_agents,
+		    !packet_access_agents_include(destination_storage.capabilities.access_agents,
 						  projection->required_destination_access_agents)) {
 			return status::invalid_argument(
 				"storage transition domains lack contract-required access agents");
 		}
 		if (projection->requires_host_staging_numa != input.has_staging_numa_node()) {
-			return status::invalid_argument(
-				"storage transition staging_numa_node presence must exactly match its provider contract");
+			return status::invalid_argument("storage transition staging_numa_node presence "
+							"must exactly match its provider contract");
 		}
 		if (projection->requires_nonzero_staging_capacity != (input.staging_capacity() != 0)) {
-			return status::invalid_argument(
-				"storage transition staging_capacity presence must exactly match its provider contract");
+			return status::invalid_argument("storage transition staging_capacity presence "
+							"must exactly match its provider contract");
 		}
 		switch (projection->mode) {
 		case storage_transition_mode::ZERO_COPY_SHARE:
@@ -2522,23 +2668,18 @@ status provider_topology_compiler::compile_storage_transitions_()
 		case storage_transition_mode::BOUNDED_COPY:
 			if (candidate.from_domain == candidate.to_domain ||
 			    !is_nonzero_power_of_two(input.staging_capacity()) || input.staging_numa_node() < 0) {
-				return status::invalid_argument(
-					"bounded-copy transition requires distinct domains, power-of-two staging, and NUMA");
+				return status::invalid_argument("bounded-copy transition requires distinct "
+								"domains, power-of-two staging, and NUMA");
 			}
 			{
-				const uint32_t stream_count = static_cast<uint32_t>(out_.io_streams.size());
-				const uint32_t destination_worker =
-					candidate.to_node < stream_count ?
-						out_.io_streams[candidate.to_node].worker_index :
-						out_.stage_instances[candidate.to_node - stream_count].worker_index;
+				const auto destination_worker = endpoint_worker_(candidate.to_node);
 				const int32_t destination_numa =
 					out_.transition_topology.workers[destination_worker].numa_node;
-				const auto &destination_storage = out_.storage_domains[candidate.to_domain];
 				if (input.staging_numa_node() != destination_numa ||
 				    (destination_storage.host_numa_node.has_value() &&
 				     destination_storage.host_numa_node.value() != destination_numa)) {
-					return status::invalid_argument(
-						"bounded-copy staging, destination storage, and destination worker NUMA disagree");
+					return status::invalid_argument("bounded-copy staging, destination storage, "
+									"and destination worker NUMA disagree");
 				}
 			}
 			break;
@@ -2719,8 +2860,8 @@ status provider_topology_compiler::compile_reachable_domains_()
 			const uint64_t mask = uint64_t{1} << (domain % 64u);
 			const uint64_t other_terminal = (all_terminals[word] & ~own_terminal[word]) | repeated[word];
 			if (((bound[word] | other_terminal) & mask) == 0u) {
-				return status::invalid_argument(
-					"TX storage admission contains a domain with no bound or same-worker egress path");
+				return status::invalid_argument("TX storage admission contains a domain "
+								"with no bound or same-worker egress path");
 			}
 		}
 	}
@@ -2911,13 +3052,7 @@ status provider_topology_compiler::compile_schedules_and_budgets_()
 				"provider worker schedule disagrees with composed transition ownership");
 		}
 		for (const uint32_t domain : schedule.storage_domain_indices) {
-			const bool source_domain = std::binary_search(schedule.source_storage_domain_indices.begin(),
-								      schedule.source_storage_domain_indices.end(),
-								      domain);
-			const uint64_t capacity = source_domain && transition_worker.source_epoch_staging_capacity !=
-									   0u ?
-							  transition_worker.source_epoch_staging_capacity :
-							  common::runtime_sizing::INTER_REGION_DATA_RING_CAPACITY;
+			const auto capacity = schedule.staging_for(transition_worker, domain).capacity;
 			if (const auto add_status = add_count_checked(worker_staging[domain], capacity,
 								      "active worker staging credits");
 			    !add_status.is_ok()) {
@@ -3019,6 +3154,95 @@ status provider_topology_compiler::compile_schedules_and_budgets_()
 	return status::ok();
 }
 
+status provider_topology_compiler::compile_staging_reserves_()
+{
+	staging_progress graph;
+	using key = std::pair<uint32_t, uint32_t>;
+	std::map<key, std::size_t> staging_resources;
+	std::map<key, std::size_t> positions;
+	std::vector<staging_progress::admission> admissions;
+	const auto streams = static_cast<uint32_t>(out_.io_streams.size());
+	const auto add = [&](uint32_t worker, uint32_t domain, uint32_t *slots) {
+		auto [it, inserted] = staging_resources.try_emplace({worker, domain});
+		if (inserted) {
+			it->second = graph.add_resource();
+		}
+		const auto index = graph.add_position(it->second);
+		if (slots != nullptr) {
+			const auto &schedule = out_.worker_schedules[worker];
+			const auto capacity =
+				schedule.staging_for(out_.transition_topology.workers[worker], domain).capacity;
+			admissions.push_back({index, capacity, *slots});
+		}
+		return index;
+	};
+
+	// Create one position for each reachable endpoint/domain. A TX position
+	// can release immediately. RX reserves before its stream-to-stage copy.
+	for (auto &stage : out_.stage_instances) {
+		stage.admission_reserves.resize(stage.reachable_storage_domain_indices.size());
+		for (std::size_t i = 0; i < stage.admission_reserves.size(); ++i) {
+			const auto domain = stage.reachable_storage_domain_indices[i];
+			positions.emplace(key{streams + stage.stage_instance_index, domain},
+					  add(stage.worker_index, domain, &stage.admission_reserves[i]));
+		}
+	}
+	for (auto &stream : out_.io_streams) {
+		for (const auto domain : stream.storage_domain_indices()) {
+			auto *reserve = stream.direction == compiled_io_stream_direction::RX ?
+						&stream.admission_reserve :
+						nullptr;
+			positions.emplace(key{stream.io_stream_index, domain},
+					  add(stream.worker_index, domain, reserve));
+		}
+	}
+	for (const auto &[from, to] : graph_edges_) {
+		const auto &edge = compiled_graph_edges_[graph_edge_index_by_nodes_.at({from, to})];
+		const auto worker = endpoint_worker_(from);
+		const bool crosses = worker != endpoint_worker_(to);
+		const auto fifo = crosses ? graph.add_position(graph.add_resource()) : SIZE_MAX;
+		for (auto it = positions.lower_bound({from, 0u}); it != positions.end() && it->first.first == from;
+		     ++it) {
+			const auto domain = it->first.second;
+			const auto transition = edge.transition_by_source_domain.empty() ?
+							INVALID_COMPILED_TRANSITION :
+							edge.transition_by_source_domain[domain];
+			const auto result = transition == INVALID_COMPILED_TRANSITION ?
+						    domain :
+						    out_.storage_transitions[transition].to_storage_domain_index;
+			const auto target = positions.find({to, result});
+			if (target == positions.end()) {
+				return status::internal_error(
+					"packet continuation lacks a destination staging position");
+			}
+			auto current = it->second;
+			if (domain != result) {
+				// Copies run on the sender. A copied packet may still need a
+				// downstream DATA slot before it can release this reservation.
+				auto &reserve = out_.storage_transitions[transition].admission_reserve;
+				const auto copied = add(worker, result, &reserve);
+				graph.link(current, copied, true);
+				current = copied;
+			}
+			if (crosses) {
+				graph.link(current, fifo, true);
+				current = fifo;
+			}
+			graph.link(current, target->second, false);
+		}
+	}
+	if (const auto result = graph.compile(); !result.is_ok()) {
+		return result;
+	}
+	for (const auto &entry : admissions) {
+		if (!graph.reserve(entry)) {
+			return status::invalid_argument(
+				"staging capacity cannot preserve progress across storage and DATA transfers");
+		}
+	}
+	return status::ok();
+}
+
 status provider_topology_compiler::compile_component_facts_()
 {
 	std::vector<std::set<uint32_t>> storage_by_driver(out_.io_drivers.size());
@@ -3062,8 +3286,8 @@ status provider_topology_compiler::compile_component_facts_()
 			return status::internal_error("catalog process-facility row has no semantic fact compiler");
 		}
 		if (!out_.transition_topology.lifecycle_services.has_value()) {
-			return status::invalid_argument(
-				"DPDK process facility requires complete lifecycle-service topology for its exact main core");
+			return status::invalid_argument("DPDK process facility requires complete lifecycle-service "
+							"topology for its exact main core");
 		}
 		const auto &lifecycle = out_.transition_topology.lifecycle_services.value();
 		if (lifecycle.coordinator_service_index >= out_.transition_topology.runtime_services.size()) {
@@ -3125,8 +3349,8 @@ status provider_topology_compiler::compile_component_facts_()
 			}
 		}
 		if (dependent_worker_indices.empty()) {
-			return status::invalid_argument(
-				"DPDK process facility has no packet worker that depends on its exact driver or storage set");
+			return status::invalid_argument("DPDK process facility has no packet worker that "
+							"depends on its exact driver or storage set");
 		}
 		for (const uint32_t worker_index : dependent_worker_indices) {
 			if (worker_index >= out_.transition_topology.workers.size() ||
@@ -3278,6 +3502,20 @@ status provider_topology_compiler::validate_two_directional_consumption_()
 }
 
 }  // namespace
+
+compiled_provider_worker_schedule::staging_roles
+compiled_provider_worker_schedule::staging_for(const common::compiled_transition_worker &worker,
+					       uint32_t domain) const noexcept
+{
+	if (worker.worker_index != worker_index) {
+		std::terminate();
+	}
+	if (worker.source_epoch_staging_capacity != 0u &&
+	    std::binary_search(source_storage_domain_indices.begin(), source_storage_domain_indices.end(), domain)) {
+		return {worker.source_epoch_staging_capacity, true};
+	}
+	return {static_cast<uint32_t>(common::runtime_sizing::INTER_REGION_DATA_RING_CAPACITY), false};
+}
 
 status_or<compiled_provider_topology> compile_provider_topology(const kinetum::gluon::v1::DeploymentPlan &plan)
 try {

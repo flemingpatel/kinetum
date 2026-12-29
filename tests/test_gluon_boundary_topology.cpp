@@ -174,6 +174,24 @@ TEST(gluon_boundary_topology, same_worker_edge_emits_no_boundary)
 	EXPECT_EQ(plan.boundaries_size(), 0);
 }
 
+/** @brief Explicit capacities are paired, representable and meaningful only on real boundaries. */
+TEST(gluon_boundary_topology, admits_only_complete_capacity_requests)
+{
+	kinetum::gluon::v1::DeploymentBindings bindings;
+	bindings.set_boundary_data_capacity(256);
+	auto plan = make_two_stage_plan(0, 1, 1);
+	EXPECT_FALSE(lower_boundary_topology(plan, bindings).is_ok());
+	bindings.set_boundary_hold_capacity(3);
+	EXPECT_FALSE(lower_boundary_topology(plan, bindings).is_ok());
+	bindings.set_boundary_hold_capacity(128);
+	auto local = make_two_stage_plan(0, 0, 1);
+	EXPECT_FALSE(lower_boundary_topology(local, bindings).is_ok());
+	ASSERT_TRUE(lower_boundary_topology(plan, bindings).is_ok());
+	ASSERT_EQ(plan.boundaries_size(), 1);
+	EXPECT_EQ(plan.boundaries(0).data_ring_capacity(), 256u);
+	EXPECT_EQ(plan.boundaries(0).future_output_hold_capacity(), 128u);
+}
+
 /** @brief Cross-worker lowering emits exact directed ownership, capacity, and NUMA facts. */
 TEST(gluon_boundary_topology, cross_worker_edge_emits_exact_placement)
 {

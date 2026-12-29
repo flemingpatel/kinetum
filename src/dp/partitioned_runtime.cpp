@@ -49,6 +49,7 @@
 #include "src/dp/module/module_runtime_generation.hpp"
 #include "src/dp/packet_worker_kernel.hpp"
 #include "src/dp/local_packet.hpp"
+#include "src/dp/receive_affinity_binding.hpp"
 #include "src/dp/region_worker_launcher.hpp"
 #include "src/dp/runtime_telemetry_aggregator.hpp"
 #include "src/dp/runtime_telemetry_snapshot_source.hpp"
@@ -334,6 +335,79 @@ class partitioned_runtime::implementation final {
 		shutdown();
 	}
 
+	/**
+	 * @brief Resolve a driver operation once per requested port, even across stages.
+	 * @param request Compiled inputs of one selecting stage.
+	 * @param queries Generation's temporary cache in compiled port order.
+	 * @return OK after each requested driver factory reports success.
+	 */
+	[[nodiscard]] status resolve_receive_queries_(const provider::compiled_receive_affinity &request,
+						      std::span<kinetum_provider_receive_query> queries) const
+	{
+		for (const auto &input : request.inputs) {
+			if (input.port_index >= queries.size() || input.port_index >= topology_->ports.size()) {
+				return status::invalid_argument("invalid receive port");
+			}
+			auto &query = queries[input.port_index];
+			if (query.queue != nullptr) {
+				continue;
+			}
+			const auto &port = topology_->ports[input.port_index];
+			const auto *io = providers_->io_driver(port.io_driver_index);
+			if (io == nullptr || io->io_driver_index != port.io_driver_index ||
+			    io->bind_receive_query == nullptr ||
+			    io->bind_receive_query(io->state, input.port_index, &query) != 1u) {
+				return status::failed_precondition("driver cannot predict receive queue for " +
+								   port.logical_name);
+			}
+		}
+		return status::ok();
+	}
+
+	/** @return OK after transactional publication to all initialized contexts. */
+	[[nodiscard]] status bind_receive_affinities_()
+	{
+		const auto &requests = topology_->receive_affinities;
+		if (requests.empty()) {
+			return status::ok();
+		}
+		std::vector<kinetum_provider_receive_query> queries(topology_->ports.size());
+		std::vector<const kinetum_receive_affinity *> views(topology_->module_contexts.size(), nullptr);
+		receive_affinities_.reserve(requests.size());
+		for (const auto &request : requests) {
+			if (const auto result = resolve_receive_queries_(request, queries); !result.is_ok()) {
+				return result;
+			}
+			auto binding = std::make_unique<receive_affinity_binding>();
+			if (const auto result = binding->bind(request, queries); !result.is_ok()) {
+				return result;
+			}
+			for (const auto index : request.contexts) {
+				if (index >= views.size() || views[index] != nullptr) {
+					return status::invalid_argument(
+						"receive affinity repeats or exceeds its context set");
+				}
+				auto *context = modules_->modules().context(index);
+				if (context == nullptr || context->context_index != index ||
+				    context->image == nullptr || context->image->descriptor == nullptr ||
+				    context->packet_context.receive_affinity != nullptr ||
+				    (context->image->descriptor->flags & KINETUM_MOD_F_RECEIVE_AFFINITY) == 0u) {
+					return status::failed_precondition(
+						"module cannot borrow the requested receive view");
+				}
+				views[index] = &binding->view();
+			}
+			receive_affinities_.push_back(std::move(binding));
+		}
+		// All fallible work precedes publication. No worker or callback is running yet.
+		for (uint32_t i = 0; i < views.size(); ++i) {
+			if (views[i] != nullptr) {
+				modules_->modules().context(i)->packet_context.receive_affinity = views[i];
+			}
+		}
+		return status::ok();
+	}
+
 	/** @return OK after building all cold owners and publishing CONTROL_READY. */
 	[[nodiscard]] status complete_construction()
 	{
@@ -361,6 +435,9 @@ class partitioned_runtime::implementation final {
 		if (boundary_senders_.size() != worker_count || boundary_receivers_.size() != worker_count) {
 			return status::internal_error(
 				"packet runtime endpoint-policy cardinality does not equal compiled workers");
+		}
+		if (auto status = bind_receive_affinities_(); !status.is_ok()) {
+			return status;
 		}
 		kernels_.reserve(worker_count);
 		for (std::size_t worker_index = 0; worker_index < worker_count; ++worker_index) {
@@ -698,8 +775,8 @@ class partitioned_runtime::implementation final {
 				if (boundary_index >= compiled_boundaries.size() ||
 				    sender_slots[boundary_index] != UNASSIGNED_SLOT ||
 				    compiled_boundaries[boundary_index].sender_worker_index != worker_index) {
-					return status::failed_precondition(
-						"boundary sender slot coverage does not equal compiled worker ownership");
+					return status::failed_precondition("boundary sender slot coverage does "
+									   "not equal compiled worker ownership");
 				}
 				sender_slots[boundary_index] = slot;
 			}
@@ -708,8 +785,8 @@ class partitioned_runtime::implementation final {
 				if (boundary_index >= compiled_boundaries.size() ||
 				    receiver_slots[boundary_index] != UNASSIGNED_SLOT ||
 				    compiled_boundaries[boundary_index].receiver_worker_index != worker_index) {
-					return status::failed_precondition(
-						"boundary receiver slot coverage does not equal compiled worker ownership");
+					return status::failed_precondition("boundary receiver slot coverage does "
+									   "not equal compiled worker ownership");
 				}
 				receiver_slots[boundary_index] = slot;
 			}
@@ -872,7 +949,7 @@ class partitioned_runtime::implementation final {
 	}
 
 	// =============================================================================
-	// Construction-failure retirement
+	// Generation retirement
 	// =============================================================================
 
 	/** @brief Retire every owner created after provider materialization. */
@@ -898,6 +975,17 @@ class partitioned_runtime::implementation final {
 		if (modules_ != nullptr && !telemetry_channels_.empty()) {
 			modules_->unbind_telemetry_channels();
 		}
+		retire_packet_owners_();
+	}
+
+	/**
+	 * @brief Release packet resources after kernels and telemetry borrowers have retired.
+	 *
+	 * Module contexts borrow the receive views, which in turn borrow driver state.
+	 * A failed construction can own only a prefix of these resources.
+	 */
+	void retire_packet_owners_() noexcept
+	{
 		worker_telemetry_.clear();
 		telemetry_channels_.clear();
 		worker_commands_.reset();
@@ -910,6 +998,7 @@ class partitioned_runtime::implementation final {
 		endpoint_slabs_.clear();
 		worker_count_ = 0;
 		modules_.reset();
+		receive_affinities_.clear();
 		providers_.reset();
 	}
 
@@ -964,8 +1053,8 @@ class partitioned_runtime::implementation final {
 				}
 				if (plan_bound_or->serialized_bytes != validated.snapshot.serialized_bytes ||
 				    plan_bound_or->validation_hash != validated.snapshot.validation_hash) {
-					return status::data_loss(
-						"bootstrap snapshot is not the exact canonical plan-bound representation");
+					return status::data_loss("bootstrap snapshot is not the exact "
+								 "canonical plan-bound representation");
 				}
 				auto artifact_or = config_snapshot_artifact::create(validated.snapshot);
 				if (!artifact_or.is_ok()) {
@@ -2157,19 +2246,7 @@ class partitioned_runtime::implementation final {
 		worker_contexts_.clear();
 		kernels_.clear();
 		modules_->unbind_telemetry_channels();
-		worker_telemetry_.clear();
-		telemetry_channels_.clear();
-		worker_commands_.reset();
-		boundary_senders_.clear();
-		boundary_receivers_.clear();
-		future_output_hold_views_.clear();
-		future_output_holds_.clear();
-		boundary_views_.clear();
-		boundaries_.clear();
-		endpoint_slabs_.clear();
-		worker_count_ = 0;
-		modules_.reset();
-		providers_.reset();
+		retire_packet_owners_();
 	}
 
 	// =============================================================================
@@ -2298,7 +2375,9 @@ class partitioned_runtime::implementation final {
 	std::unique_ptr<epoch_transition_command_mailbox> command_mailbox_;    ///< Plan-sized command authority.
 	std::unique_ptr<worker_runtime_command_publication> worker_commands_;  ///< One-load worker command owner.
 	std::unique_ptr<provider::materialized_provider_runtime> providers_;   ///< Provider instances and code.
-	std::unique_ptr<module::module_runtime_generation> modules_;	       ///< Module and lifecycle generation.
+	/** Borrowed by module contexts, destroyed before their provider drivers. */
+	std::vector<std::unique_ptr<receive_affinity_binding>> receive_affinities_;
+	std::unique_ptr<module::module_runtime_generation> modules_;  ///< Module and lifecycle generation.
 	epoch_protocol_fault_latch protocol_faults_;  ///< Process-generation transition-safety fault authority.
 	std::vector<std::unique_ptr<worker_telemetry_channel>> telemetry_channels_;  ///< Poller-local bank channels.
 	std::vector<numa_owner<worker_runtime_telemetry>> worker_telemetry_;	     ///< Exact-NUMA worker banks.

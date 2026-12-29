@@ -37,8 +37,8 @@ Architecture
 Deployment Modes
 ----------------
 - **PASSTHROUGH**: Simple RX -> TX forwarding (baseline validation)
-- **PARSER_QOS**: One PCI worker forwarding through the IPv4 parser and QoS
-- **FAN_IN_EDGE_GATEWAY**: Two ingress RX/parse/ACL chains join at NAT, then QoS/TX (3 regions)
+- **PARSER_QOS**: PCI workers forwarding through the IPv4 parser and QoS
+- **FAN_IN_EDGE_GATEWAY**: Two ingress RX/parse/ACL chains join at NAT, then QoS/TX
 
 Test Types
 ----------
@@ -93,30 +93,20 @@ Version: admitted from the selected validation resources before execution
 
 from pathlib import Path
 
-from .config.types import (
-    CONSTANTS,
-    BackendConfig,
+from .config.limits import CONSTANTS
+from .config.run import BackendConfig, EpochConfig, PacketConfig, ProcessConfig, TestConfig, TrafficEndpointConfig
+from .config.profiles import (
     BackendProfile,
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
     DeploymentSpec,
-    EpochConfig,
-    PacketConfig,
     PortSpec,
-    ProcessConfig,
     StreamTopologyProfile,
-    TestConfig,
     TestType,
-    TestResult,
-    EpochTestResult,
-    StatsValidationResult,
-    TestSuiteResult,
-    TrafficEndpointConfig,
     TrafficDriverType,
-    PacketStats,
-    AnalysisResult,
 )
+from .results import TestResult, EpochTestResult, StatsValidationResult, TestSuiteResult, PacketStats, AnalysisResult
 
 
 VALIDATION_ROOT = Path(__file__).resolve().parent / "data"

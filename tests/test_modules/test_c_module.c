@@ -196,12 +196,33 @@ static uint64_t c_module_process(kinetum_batch_t *batch)
 	return forward_mask;
 }
 
+/**
+ * @brief Select a permitted context without requiring a receive-affinity view.
+ * @param batch Occupied packet lanes.
+ * @param targets Admitted context ordinals.
+ * @param selected Output ordinal for each accepted lane.
+ * @return Occupied prefix, or zero if no context is available.
+ */
+static uint64_t c_module_select(const kinetum_context_selection_batch *batch,
+				const kinetum_context_selection_targets *targets, uint32_t *selected)
+{
+	if (batch == NULL || batch->count > KINETUM_MAX_BURST || targets == NULL || targets->permitted_count == 0u ||
+	    targets->permitted_ordinals == NULL || selected == NULL) {
+		return 0u;
+	}
+	for (uint16_t i = 0; i < batch->count; ++i) {
+		selected[i] = targets->permitted_ordinals[0];
+	}
+	return KINETUM_FORWARD_MASK(batch->count);
+}
+
 /** @brief Exact plain-C passive module descriptor. */
 static const kinetum_module C_MODULE = {
 	.module_id = "kinetum.test.c",
 	.module_version = "1.0.0",
 	.abi_version = KINETUM_MODULE_ABI_VERSION,
-	.flags = KINETUM_MOD_F_LIVE_EPOCH_TRANSITION,
+	.flags = KINETUM_MOD_F_LIVE_EPOCH_TRANSITION | KINETUM_MOD_F_REPLICABLE_CONTEXTS |
+		 KINETUM_MOD_F_CONTEXT_SELECTION,
 	.mode = KINETUM_MODULE_PASSIVE,
 	.prepare_config = c_module_prepare,
 	.activate_config = c_module_activate,
@@ -213,7 +234,7 @@ static const kinetum_module C_MODULE = {
 	.init = c_module_init,
 	.fini = c_module_fini,
 	.health_check = NULL,
-	.select_contexts = NULL,
+	.select_contexts = c_module_select,
 };
 
 /**

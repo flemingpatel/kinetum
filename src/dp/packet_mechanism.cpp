@@ -417,7 +417,9 @@ template <bool active, typename packet_type>
 	batch.epoch_config = view.packet_config;
 	batch.ctx = view.context;
 	batch.now_ns = now_ns;
-	const uint64_t forward_mask = invoke_module_packet<active>(view, active_ctx, batch);
+	const uint64_t forward_mask = invoke_with_receive_view(view.context->receive_affinity, [&]() noexcept {
+		return invoke_module_packet<active>(view, active_ctx, batch);
+	});
 	if constexpr (active) {
 		if (KINETUM_UNLIKELY(active_ctx->now_ns != now_ns)) {
 			std::terminate();

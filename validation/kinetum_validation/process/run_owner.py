@@ -107,6 +107,8 @@ class ValidationRunOwner:
         ):
             raise RuntimeError("artifact directory name is not an owned atom")
         path = self.output_root / name
+        if path in self._owned_directories:
+            raise RuntimeError(f"artifact directory already exists: {path}")
         self._owned_directories.add(path)
         try:
             os.mkdir(name, mode=0o750, dir_fd=self._root_fd)

@@ -7,14 +7,20 @@ from unittest import mock
 from contextlib import redirect_stderr
 from pathlib import Path
 
-from kinetum_validation.config.types import (
-    CommitConfirmedTestResult, DeploymentMode, EpochTestResult, GuardrailsTestResult,
-    NatExchangeResult, PacketConfig, ProcessConfig, RollbackTestResult, StatsValidationResult,
-    TestConfig as ValidationConfig, TestResult as PacketTestResult, TestType as ValidationTestType,
+from kinetum_validation.results import (
+    CommitConfirmedTestResult,
+    EpochTestResult,
+    GuardrailsTestResult,
+    NatExchangeResult,
+    RollbackTestResult,
+    StatsValidationResult,
+    TestResult as PacketTestResult,
 )
+from kinetum_validation.config.profiles import DeploymentMode, TestType as ValidationTestType
+from kinetum_validation.config.run import PacketConfig, ProcessConfig, TestConfig as ValidationConfig
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
 from kinetum_validation.report.console import ConsoleReporter
-from kinetum_validation.config import logger
+from kinetum_validation import logger
 
 
 class ConsoleReporterTest(unittest.TestCase):

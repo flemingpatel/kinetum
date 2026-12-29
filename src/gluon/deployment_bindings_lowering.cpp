@@ -1109,8 +1109,8 @@ resolve_logical_port_hardware(const kinetum::hw::v1::HardwareInventory &hardware
 		for (const auto &nic : hardware.node().nics()) {
 			if (nic.pci_address().empty() || nic.max_mtu() == 0u || nic.numa_node() < 0 ||
 			    nic.driver() != kinetum::hw::v1::NIC_DRIVER_DPDK) {
-				return status::invalid_argument(
-					"hardware NIC rows require PCI identity, DPDK ownership, NUMA, and nonzero MTU");
+				return status::invalid_argument("hardware NIC rows require PCI identity, "
+								"DPDK ownership, NUMA, and nonzero MTU");
 			}
 			if (const auto pci_status = kinetum::provider::validate_pci_address(nic.pci_address());
 			    !pci_status.is_ok()) {
@@ -1372,6 +1372,10 @@ common::status lower_deployment_bindings(const kinetum::gluon::v1::DeploymentBin
 	}
 
 	auto candidate = plan;
+	*candidate.mutable_receive_affinities() = normalized_bindings.receive_affinities();
+	if (const auto result = kinetum::provider::canonicalize_receive_affinities(candidate); !result.is_ok()) {
+		return result;
+	}
 	std::unordered_set<std::string> facility_ids;
 	std::unordered_set<std::string> driver_ids;
 	std::unordered_set<std::string> storage_ids;

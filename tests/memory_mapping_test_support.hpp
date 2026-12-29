@@ -31,12 +31,13 @@ namespace kinetum::test
 
 /** @brief One kernel-reported VMA intersecting the inspected allocation. */
 struct memory_mapping_observation {
-	std::uintptr_t begin{0u};      ///< Inclusive VMA start, possibly before the allocation.
-	std::uintptr_t end{0u};	       ///< Exclusive VMA end, possibly after the allocation.
-	std::size_t anon_huge_kb{0u};  ///< PMD backing for this whole VMA, not smaller THPs.
-	bool hugepage_advice{false};   ///< Kernel hg flag, independent of actual backing.
-	bool flags_observed{false};    ///< VmFlags was read rather than inferred absent.
-	bool backing_observed{false};  ///< AnonHugePages was read rather than inferred zero.
+	std::uintptr_t begin{0u};	 ///< Inclusive VMA start, possibly before the allocation.
+	std::uintptr_t end{0u};		 ///< Exclusive VMA end, possibly after the allocation.
+	std::size_t anon_huge_kb{0u};	 ///< PMD backing for this whole VMA, not smaller THPs.
+	bool hugepage_requested{false};	 ///< Kernel hg flag.
+	bool hugepage_excluded{false};	 ///< Kernel nh flag.
+	bool flags_observed{false};	 ///< VmFlags was present.
+	bool backing_observed{false};	 ///< AnonHugePages was present.
 };
 
 /**
@@ -85,7 +86,8 @@ observe_memory_mapping(const void *data, std::size_t size, std::vector<memory_ma
 				std::istringstream fields(line.substr(8u));
 				std::string flag;
 				while (fields >> flag) {
-					entry.hugepage_advice = entry.hugepage_advice || flag == "hg";
+					entry.hugepage_requested = entry.hugepage_requested || flag == "hg";
+					entry.hugepage_excluded = entry.hugepage_excluded || flag == "nh";
 				}
 				entry.flags_observed = true;
 			} else if (line.starts_with("AnonHugePages:")) {
@@ -116,13 +118,13 @@ observe_memory_mapping(const void *data, std::size_t size, std::vector<memory_ma
 }
 
 /**
- * @brief Compare accepted huge-page advice over the complete live range.
+ * @brief Check that no large-page request remains on the published range.
  * @param data First usable byte whose allocation remains owned.
  * @param size Exact usable extent.
- * @param expected Required hg value for every covering VMA.
+ * @param expected Require nh after withdrawal, or neither flag for an unadvised range.
  * @return Success only when native evidence matches throughout the range.
  */
-[[nodiscard]] inline ::testing::AssertionResult has_hugepage_advice(const void *data, std::size_t size, bool expected)
+[[nodiscard]] inline ::testing::AssertionResult has_thp_exclusion(const void *data, std::size_t size, bool expected)
 {
 	std::vector<memory_mapping_observation> observations;
 	const auto observed = observe_memory_mapping(data, size, observations);
@@ -130,10 +132,10 @@ observe_memory_mapping(const void *data, std::size_t size, std::vector<memory_ma
 		return observed;
 	}
 	for (const auto &entry : observations) {
-		if (entry.hugepage_advice != expected) {
+		if (entry.hugepage_requested || entry.hugepage_excluded != expected) {
 			return ::testing::AssertionFailure()
-			       << "VMA [" << entry.begin << ", " << entry.end << ") hg=" << entry.hugepage_advice
-			       << ", expected " << expected;
+			       << "VMA [" << entry.begin << ", " << entry.end << ") hg=" << entry.hugepage_requested
+			       << ", nh=" << entry.hugepage_excluded << ", expected hg=0, nh=" << expected;
 		}
 	}
 	return ::testing::AssertionSuccess();

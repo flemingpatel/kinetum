@@ -21,6 +21,7 @@
 
 #include "qos_impl.hpp"
 #include <kinetum/kinetum_sdk.hpp>
+#include "src/modules/builtin_modules.hpp"
 
 namespace kinetum::modules
 {
@@ -54,7 +55,7 @@ class qos_module : public sdk::module_base<qos_module> {
 	 */
 	[[nodiscard]] static constexpr const char *module_id() noexcept
 	{
-		return "kinetum.qos";
+		return kinetum::modules::QOS.id;
 	}
 
 	/**

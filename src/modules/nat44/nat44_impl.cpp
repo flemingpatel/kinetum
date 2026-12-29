@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 // Canonical algo/ headers for hot-path optimization macros
@@ -376,7 +377,8 @@ nat_stats_snapshot nat44_table::get_stats() const noexcept
 
 bool nat44_table::allocate_and_insert_(const nat_pools_compiled &pools, uint64_t now_ns, uint8_t proto,
 				       uint32_t internal_ip, uint16_t internal_port, uint32_t remote_ip,
-				       uint16_t remote_port, nat_session *out) noexcept
+				       uint16_t remote_port, nat_session *out,
+				       const kinetum_receive_affinity *affinity) noexcept
 {
 	// The admitted module context gives this table one packet-worker owner.
 	if (!out || pools.pools.empty())
@@ -403,35 +405,65 @@ bool nat44_table::allocate_and_insert_(const nat_pools_compiled &pools, uint64_t
 
 	const uint32_t port_span = pool.owned_port_count;
 	const uint64_t start_ctr = alloc_counter_;
-	const uint64_t candidate_count = pool.total_public_ips > std::numeric_limits<uint64_t>::max() / port_span ?
-						 std::numeric_limits<uint64_t>::max() :
-						 pool.total_public_ips * port_span;
-	const uint32_t max_attempts =
-		static_cast<uint32_t>(std::min<uint64_t>(NAT_MAX_ALLOC_ATTEMPTS, candidate_count));
-
-	for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
-		const uint64_t ctr = start_ctr + attempt;
+	// At most 2^32 addresses and 2^16 ports. A policy change can shrink either range.
+	if (pool.total_public_ips > UINT64_MAX / port_span) {
+		++stats_.allocation_failures;
+		return false;
+	}
+	const uint64_t candidate_count = pool.total_public_ips * port_span;
+	const auto max_attempts = static_cast<uint32_t>(std::min<uint64_t>(NAT_MAX_ALLOC_ATTEMPTS, candidate_count));
+	const auto candidate_at = [&](uint64_t ctr) noexcept -> in_key {
 		const uint16_t cand_port = static_cast<uint16_t>(static_cast<uint64_t>(pool.first_owned_port) +
 								 (ctr % port_span) * partition_.count);
 
 		const uint64_t address_ordinal = (ctr / port_span) % pool.total_public_ips;
-		const auto range = std::lower_bound(pool.public_ranges.begin(), pool.public_ranges.end(),
-						    address_ordinal,
-						    [](const ip_range &candidate, uint64_t ordinal) noexcept {
-							    return candidate.cumulative_end <= ordinal;
-						    });
+		const auto range = std::partition_point(pool.public_ranges.begin(), pool.public_ranges.end(),
+							[address_ordinal](const ip_range &candidate) {
+								return candidate.cumulative_end <= address_ordinal;
+							});
 		if (KINETUM_UNLIKELY(range == pool.public_ranges.end())) {
-			++stats_.allocation_failures;
-			return false;
+			std::terminate();
 		}
 		const uint64_t prior_end = range == pool.public_ranges.begin() ? 0u : (range - 1)->cumulative_end;
 		const uint32_t cand_ip =
 			static_cast<uint32_t>(static_cast<uint64_t>(range->start) + address_ordinal - prior_end);
+		return in_key{proto, cand_ip, cand_port, remote_ip, remote_port};
+	};
+	std::optional<in_key> preferred;
+	if (affinity != nullptr) {
+		constexpr uint32_t PREFERENCE_LIMIT = 64;
+		const auto limit = std::min(max_attempts, PREFERENCE_LIMIT);
+		preferred_cursor_ %= candidate_count;
+		for (uint32_t trial = 0; trial < limit; ++trial) {
+			const auto candidate = candidate_at(preferred_cursor_);
+			if (++preferred_cursor_ == candidate_count) {
+				preferred_cursor_ = 0;
+			}
+			if (in_map_.contains(candidate)) {
+				continue;
+			}
+			const kinetum_flow_tuple4 reply{
+				remote_ip, candidate.public_ip, remote_port, candidate.public_port, proto, {}};
+			uint32_t input = 0;
+			for (; input < affinity->input_count; ++input) {
+				const auto arrival = affinity->locate(affinity->state, input, &reply);
+				if (arrival.on_receiver != 1u || arrival.context != partition_.ordinal) {
+					break;
+				}
+			}
+			if (input == affinity->input_count) {
+				preferred = candidate;
+				break;
+			}
+		}
+	}
 
-		const in_key ik{proto, cand_ip, cand_port, remote_ip, remote_port};
-
-		// Check for public-side collision (inbound key already in use)
-		if (in_map_.contains(ik)) {
+	// Preserve the complete ordinary allocation window on a locality miss.
+	const uint32_t extra = preferred.has_value() ? 1u : 0u;
+	for (uint32_t attempt = 0; attempt < max_attempts + extra; ++attempt) {
+		const bool use_preferred = attempt == 0u && preferred.has_value();
+		const auto ik = use_preferred ? *preferred : candidate_at(start_ctr + (attempt - extra));
+		if (!use_preferred && in_map_.contains(ik)) {
 			continue;
 		}
 
@@ -449,10 +481,10 @@ bool nat44_table::allocate_and_insert_(const nat_pools_compiled &pools, uint64_t
 		s.last_seen_ns = now_ns;
 		s.internal_ip = internal_ip;
 		s.remote_ip = remote_ip;
-		s.public_ip = cand_ip;
+		s.public_ip = ik.public_ip;
 		s.internal_port = internal_port;
 		s.remote_port = remote_port;
-		s.public_port = cand_port;
+		s.public_port = ik.public_port;
 		s.proto = proto;
 		s.occupied = true;
 
@@ -463,6 +495,9 @@ bool nat44_table::allocate_and_insert_(const nat_pools_compiled &pools, uint64_t
 			// Cuckoo table full after max displacement kicks - rollback
 			s.occupied = false;
 			free_indices_.release(idx);
+			if (use_preferred) {
+				continue;
+			}
 			++stats_.allocation_failures;
 			return false;
 		}
@@ -474,6 +509,9 @@ bool nat44_table::allocate_and_insert_(const nat_pools_compiled &pools, uint64_t
 			}
 			s.occupied = false;
 			free_indices_.release(idx);
+			if (use_preferred) {
+				continue;
+			}
 			++stats_.allocation_failures;
 			return false;
 		}
@@ -553,7 +591,7 @@ void nat44_table::maybe_gc_(uint64_t now_ns, uint64_t timeout_ns) noexcept
 
 bool nat44_table::translate(uint64_t now_ns, const nat_pools_compiled &pools, bool outbound, uint8_t proto,
 			    uint32_t src_ip, uint16_t src_port, uint32_t dst_ip, uint16_t dst_port, uint32_t *out_ip,
-			    uint16_t *out_port)
+			    uint16_t *out_port, const kinetum_receive_affinity *affinity)
 {
 	// LOCK-FREE HOT PATH
 	// - No mutex, no shared_mutex
@@ -587,7 +625,7 @@ bool nat44_table::translate(uint64_t now_ns, const nat_pools_compiled &pools, bo
 
 		// Create new session (lock-free)
 		nat_session ns{};
-		if (!allocate_and_insert_(pools, now_ns, proto, src_ip, src_port, dst_ip, dst_port, &ns)) {
+		if (!allocate_and_insert_(pools, now_ns, proto, src_ip, src_port, dst_ip, dst_port, &ns, affinity)) {
 			return false;
 		}
 

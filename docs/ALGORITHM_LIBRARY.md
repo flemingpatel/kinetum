@@ -132,8 +132,9 @@ the whole set:
 ### `aligned_atomic.hpp`
 
 `aligned_atomic<T>` owns one always-lock-free integral atomic on one complete
-cache line. Its ordinary load, store, add, and exchange methods preserve the
-caller's memory-order choice; `load_relaxed`, `store_relaxed`,
+cache line. Load, store, add, bitwise OR and exchange preserve the caller's
+memory order. `fetch_or` returns the preceding word, so multiple producers
+can signal different bits. `load_relaxed`, `store_relaxed`,
 `fetch_add_relaxed`, and `inc_relaxed` make owner-counter intent explicit.
 Cold move construction and assignment sample an unpublished source without
 changing it so a standard container can relocate a counter array. Relocation
@@ -484,8 +485,9 @@ The single-owner work-queue view composes one `work_queue_indices` arithmetic
 core from `work_queue_indices.hpp` over a power-of-two caller extent of at least
 two slots. The same internal core serves sliding-window history; the rate-limiter
 header does not include the queue implementation. `valid_capacity()`
-lets a cold storage owner check that extent before allocation. Scalar operations
-are O(1); `pop_batch()` consumes an available FIFO prefix across at most two
+lets a cold storage owner check that extent before allocation. The O(1)
+`front()` borrows the oldest value until the next mutation and returns null
+when empty. `pop_batch()` consumes an available FIFO prefix across at most two
 contiguous ranges and advances the cursor once. It requires nonthrowing move
 assignment and destruction into initialized, nonoverlapping output storage.
 `try_push_prefix(values, count)` copies all `count` values and advances the
@@ -520,8 +522,12 @@ element as a read-only borrow to a nonthrowing callback. Acceptance completes
 local ownership work before destruction; refusal retains that head and every
 later element. The callback may not retain the borrow, reenter the ring, or
 invoke foreign code. It requires nonthrowing destruction and performs O(n)
-work for at most `max_count` elements. No accepted elements means no cursor
-publication. Single-element push may use a throwing constructor because it
+work for at most `max_count` elements. On `spsc_ring_view`, `consume_batch()`
+offers the entire bounded prefix to one callback under the same borrowing
+rules. Indexed reads follow FIFO order across wrap. The callback returns
+the accepted count as `std::size_t` before those elements are destroyed.
+Zero acceptance leaves the cursor unchanged.
+Single-element push may use a throwing constructor because it
 publishes only after construction; pop still requires nonthrowing move.
 MPMC requires default construction and nonthrowing copy/move assignment because
 reserved cursors cannot roll back. Batch pointers may be null only at count zero.
@@ -643,6 +649,8 @@ which can include both cycle members and downstream nodes; it never overclaims
 exact cycle membership. One node record owns its successor list and indegree;
 there is no unused node-data or predecessor projection. Axiom uses this for
 cycle validation. Gluon consumes Axiom's canonical order for planning.
+The transition compiler checks executable packet paths and output CUT
+dependencies separately. A worker can appear twice on a valid path.
 
 ### `cuckoo.hpp`
 
@@ -762,7 +770,7 @@ wraparound per pool slot.
 | CP | `rcu_buffer.hpp`, `signal.hpp` | Published state, guardrails policy, and health correlation. |
 | DP runtime | `compact_index_set.hpp`, `platform.hpp`, `queue.hpp`, `timer_wheel.hpp`, `net.hpp`, `single_writer_snapshot.hpp`, `quiescence.hpp` | Pre-resolved storage membership, packet parsing, coherent epoch-credit publication, exact readers, source queues, active control mailboxes, and one runtime-capacity timer wheel per active worker. The immutable certificate composes exact owner publications with the reader domain; fixed Bootstrap starts no grace. Module and complete-snapshot stores separately compose `src/dp/epoch/exact_slot_table.hpp`; their epoch policy remains outside this public catalog. |
 | Host packet storage | `atomic_index_pool.hpp` | Caller-storage prefix acquisition and independent credit return on the exact storage-domain NUMA node. |
-| Ordered-CUT Boundary Protocol | `queue.hpp`, `platform.hpp`, `single_writer_snapshot.hpp` | `boundary_epoch_channel` composes one plan-sized receiver-NUMA DATA ring with per-worker exact-NUMA endpoint slabs: CUT lives with its receiver poller, ACK with its sender poller, and mutable endpoint state/publication with its owner. The channel alone owns successful DATA sequences, bounded pending control, and coherent observation. `worker_boundary_sender` composes exact sealing/gating with the ledger and sender-NUMA hold; `worker_boundary_receiver` composes exact CUT drain/fan-in/ACK policy without wrapping DATA receive; `worker_epoch_activation` preflights module stores and swappable queue roles before whole ledger promotion. Their disjoint event-edge policy publications and one-shot activation publication feed the immutable certificate; fixed Bootstrap publishes only baselines and keeps both endpoint policies OPEN. |
+| Ordered-CUT Boundary Protocol | `aligned_atomic.hpp`, `graph.hpp`, `queue.hpp`, `platform.hpp`, `single_writer_snapshot.hpp` | `boundary_epoch_channel` composes one plan-sized receiver-NUMA DATA ring with per-worker exact-NUMA endpoint slabs: CUT lives with its receiver poller, ACK with its sender poller, and mutable endpoint state/publication with its owner. The channel alone owns successful DATA sequences, bounded pending control, and coherent observation. `worker_boundary_sender` composes exact sealing/gating with the ledger and sender-NUMA hold; `worker_boundary_receiver` composes exact CUT drain/fan-in/ACK policy without wrapping DATA receive; `worker_epoch_activation` preflights module stores and swappable queue roles before whole ledger promotion. Their disjoint event-edge policy publications and one-shot activation publication feed the immutable certificate; fixed Bootstrap publishes only baselines and keeps both endpoint policies OPEN. |
 | ACL module | `cidr.hpp`, `hash.hpp`, `simd_classify.hpp`, `platform.hpp`, `prefetch.hpp` | Rule parsing, FNV constants, SIMD batch path, and hot-path hints. |
 | NAT44 module | `bounded_index_pool.hpp`, `net.hpp`, `hash.hpp`, `cuckoo.hpp`, `platform.hpp`, `prefetch.hpp` | Fixed slab-index recycling, packet edits, FNV constants, session maps, and hot-path hints. |
 | QoS module | `bounded_index_pool.hpp`, `net.hpp`, `cuckoo.hpp`, `ratelimit.hpp`, `hash.hpp`, `platform.hpp`, `prefetch.hpp` | Fixed slab-index recycling, bounded packet facts, semantic flow keys, exact byte credit, and hot-path hints. |

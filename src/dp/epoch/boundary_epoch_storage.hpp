@@ -33,6 +33,7 @@
 #include <memory>
 #include <type_traits>
 
+#include <kinetum/algo/aligned_atomic.hpp>
 #include <kinetum/algo/platform.hpp>
 #include <kinetum/algo/queue.hpp>
 #include <kinetum/algo/single_writer_snapshot.hpp>
@@ -274,9 +275,26 @@ class boundary_epoch_worker_slab final {
 		claim_state policy_state{claim_state::UNCLAIMED};   ///< Linear role-correct policy lifetime.
 	};
 
+	/** @brief Hints shared by at most 64 incoming channels. Neither word carries ownership. */
+	struct arrival_group {
+		algo::aligned_atomic<uint64_t> announced;	     ///< Release-OR by producers after publication.
+		alignas(algo::CACHE_LINE_SIZE) uint64_t pending{0};  ///< Private to the sole receiver.
+	};
+	static_assert(sizeof(arrival_group) == 2 * algo::CACHE_LINE_SIZE);
+
+	/**
+	 * @param count Exact number of inbound endpoints.
+	 * @return Required arrival words, rounded up without overflowing the count.
+	 */
+	[[nodiscard]] static constexpr std::size_t arrival_count_(std::size_t count) noexcept
+	{
+		return count / 64u + static_cast<std::size_t>(count % 64u != 0u);
+	}
+
 	/** @brief Checked offsets for every array in one mapping. */
 	struct storage_layout {
 		numa_layout allocation;			///< Sole checked allocation geometry.
+		std::size_t arrivals_offset{0};		///< Receiver-local arrival groups.
 		std::size_t sender_slots_offset{0};	///< First sender-slot byte.
 		std::size_t receiver_slots_offset{0};	///< First receiver-slot byte.
 		std::size_t sender_claims_offset{0};	///< First sender-claim byte.
@@ -484,6 +502,7 @@ class boundary_epoch_worker_slab final {
 	std::size_t storage_bytes_{0};		  ///< Exact usable mapping extent.
 	numa_memory_region region_;		  ///< Sole prefaulted worker-local mapping.
 	sender_slot *sender_slots_{nullptr};	  ///< Placement-constructed sender slots.
+	arrival_group *arrivals_{nullptr};	  ///< Placement-constructed arrival groups.
 	receiver_slot *receiver_slots_{nullptr};  ///< Placement-constructed receiver slots.
 	slot_claim *sender_claims_{nullptr};	  ///< Cold sender-slot lifetime records.
 	slot_claim *receiver_claims_{nullptr};	  ///< Cold receiver-slot lifetime records.

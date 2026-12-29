@@ -628,7 +628,7 @@ TEST(epoch_transition_certificate, single_worker_graph_separates_execution_and_r
 	ASSERT_TRUE(receiver->begin_transition(TEST_TRANSITION_GENERATION, TEST_FROM_EPOCH, TEST_TO_EPOCH));
 	ledger->advance_source_epoch(TEST_TO_EPOCH);
 	ASSERT_TRUE(receiver->activation_ready());
-	ASSERT_TRUE(sender->try_seal_after_old_work_drained());
+	ASSERT_TRUE(sender->all_cuts_published());
 	ASSERT_TRUE(activation->activate(TEST_TRANSITION_GENERATION, TEST_FROM_EPOCH, TEST_TO_EPOCH, 1u).is_ok());
 	receiver->acknowledge_activation(TEST_TRANSITION_GENERATION, TEST_TO_EPOCH);
 	receiver->complete_receiver_transition(TEST_TRANSITION_GENERATION);

@@ -6,14 +6,10 @@
  * @brief Complete transaction proofs for provider graph materialization.
  * @author Fleming Patel
  *
- * These tests compile one facility-free graph for recoverable rollback, one
- * exact five-role graph for process-facility dependency and fail-stop proofs,
- * and one facility-only worker topology. One hardened seven-contract/five-role
- * component is admitted through the signed installed-provider path before the
- * production materializer is invoked. Exact event bytes prove recoverable
- * factory failure, reverse dependency rollback, cold publication, explicit
- * packet-I/O activation, reverse successful retirement, post-facility
- * fail-stop, and unclassifiable foreign worker-registration fail-stop.
+ * A signed seven-contract component serves facility-free, five-role and
+ * facility-only graphs through the production materializer. Its event bytes
+ * distinguish factory rollback, receive-query binding, packet-I/O activation,
+ * reverse retirement and fail-stop after facility or worker registration.
  */
 
 #include <gtest/gtest.h>
@@ -64,7 +60,7 @@ using common::status_or;
 
 /** Environment key carrying the fixture-owned event descriptor. */
 constexpr char TRACE_FD_ENVIRONMENT[] = "KINETUM_TEST_MATERIALIZER_TRACE_FD";
-/** Environment key selecting a factory role or exact driver activation failure. */
+/** Environment key selecting a factory, receive-query or driver activation failure. */
 constexpr char FAIL_ROLE_ENVIRONMENT[] = "KINETUM_TEST_MATERIALIZER_FAIL_ROLE";
 /** Environment key injecting diagnostic residue into a successful callback. */
 constexpr char SUCCESS_DIAGNOSTIC_ENVIRONMENT[] = "KINETUM_TEST_MATERIALIZER_SUCCESS_DIAGNOSTIC";
@@ -93,14 +89,14 @@ class scoped_materializer_injection final {
 	/**
 	 * @brief Install one event descriptor and optional exact failing role.
 	 *
-	 * @param failing_role Empty for success; S/I/E/T for a factory failure or A0/A1 for driver activation.
+	 * @param failing_role Empty for success, S/I/E/T for a factory, Q to omit the query, A0/A1 for activation.
 	 * @param success_diagnostic Empty for the ordinary contract, otherwise one
 	 *        exact callback identity selected to return forbidden residue.
 	 */
 	explicit scoped_materializer_injection(std::string_view failing_role, std::string_view success_diagnostic = {})
 	{
 		if (!failing_role.empty() && failing_role != "S" && failing_role != "I" && failing_role != "E" &&
-		    failing_role != "T" && failing_role != "A0" && failing_role != "A1") {
+		    failing_role != "T" && failing_role != "Q" && failing_role != "A0" && failing_role != "A1") {
 			throw std::invalid_argument("materializer injection role is outside the exact test set");
 		}
 		if (!success_diagnostic.empty() && success_diagnostic != "host-proof" &&
@@ -327,11 +323,10 @@ struct materialization_compiled_fixture {
  * @brief Author one catalog-valid DPDK facility/driver/storage graph.
  *
  * The base helper supplies complete CPU execution, logical-port, stream, and
- * queue intent. This function replaces only the I/O and storage contracts with
- * exact DPDK records and adds the required cross-worker storage transition.
+ * queue intent. The caller supplies placement-specific storage transitions.
  *
- * @param pipeline Exact three-stage materializer pipeline.
- * @return Complete five-role deployment intent, or a malformed-fixture status.
+ * @param pipeline Materializer pipeline with one input and one output.
+ * @return DPDK deployment bindings, or a malformed-fixture status.
  */
 [[nodiscard]] status_or<gluon::v1::DeploymentBindings>
 make_dpdk_materialization_bindings(const kinetum::axiom::v1::Pipeline &pipeline)
@@ -384,8 +379,6 @@ make_dpdk_materialization_bindings(const kinetum::axiom::v1::Pipeline &pipeline)
 			}
 		}
 	}
-	test::add_zero_copy_stage_transition_binding(bindings, "rx_to_parse", "rx", "lane_0", "parse", "lane_0",
-						     DPDK_STORAGE_ID);
 	return bindings;
 }
 
@@ -407,6 +400,8 @@ make_dpdk_materialization_bindings(const kinetum::axiom::v1::Pipeline &pipeline)
 	if (!bindings_or.is_ok()) {
 		return bindings_or.error();
 	}
+	test::add_zero_copy_stage_transition_binding(*bindings_or, "rx_to_parse", "rx", "lane_0", "parse", "lane_0",
+						     DPDK_STORAGE_ID);
 
 	gluon::planner_options options;
 	options.regions = 2;
@@ -617,6 +612,88 @@ class provider_runtime_materialization_test : public ::testing::Test {
 							     TEST_RUNTIME_GENERATION);
 	}
 
+	/**
+	 * @brief Admit the fixture's signed component and bind its mailbox to the compiled generation.
+	 * @param plan Canonical planner output.
+	 * @param topology Exact topology compiled from the plan.
+	 * @param images Module images required by the pipeline.
+	 * @return Complete construction input or the first admission error.
+	 */
+	[[nodiscard]] status_or<dp::packet_runtime_generation_input>
+	runtime_input(const gluon::v1::DeploymentPlan &plan, const compiled_provider_topology &topology,
+		      std::vector<dp::module::module_image_spec> images)
+	{
+		auto mailbox = dp::epoch_transition_command_mailbox::create(topology.transition_topology);
+		if (!mailbox.is_ok()) {
+			return mailbox.error();
+		}
+		auto admitted = admit_installed_provider_runtime(topology, provider_fixture_.root(),
+								 provider_fixture_.runtime_image(),
+								 test::PROVIDER_TEST_PUBLIC_KEY,
+								 provider_fixture_.file_policy());
+		if (!admitted.is_ok()) {
+			return admitted.error();
+		}
+		return dp::packet_runtime_generation_input::create(plan, topology, std::move(mailbox).value(),
+								   std::move(admitted).value(), std::move(images),
+								   TEST_RUNTIME_GENERATION);
+	}
+
+	/**
+	 * @brief Request one receive view shared by two contexts on a two-lane RSS plan.
+	 * @param image Selecting module whose descriptor determines whether borrowing is legal.
+	 * @return Ready construction input or an error before any provider is materialized.
+	 */
+	[[nodiscard]] status_or<dp::packet_runtime_generation_input>
+	receive_input(const dp::module::module_image_spec &image)
+	{
+		constexpr uint64_t CONTEXT_BYTES = uint64_t{64} * 1024u * 1024u;
+		constexpr uint64_t EPOCH_BYTES = uint64_t{2} * 1024u * 1024u;
+		auto pipeline = test::packet_runtime_fixture_detail::make_pipeline(image.module_id);
+		pipeline.mutable_stages(2)->mutable_module()->set_context_selection(
+			axiom::v1::MODULE_CONTEXT_SELECTION_MODULE);
+		auto bindings = make_dpdk_materialization_bindings(pipeline);
+		if (!bindings.is_ok()) {
+			return bindings.error();
+		}
+		for (auto &stream : *bindings->mutable_io_stream_bindings()) {
+			auto *second = stream.add_queues();
+			second->CopyFrom(stream.queues(0));
+			second->set_driver_queue_id(1u);
+			if (stream.direction() == gluon::v1::IO_STREAM_DIRECTION_RX) {
+				auto *steering = stream.mutable_steering();
+				steering->set_kind(gluon::v1::TRAFFIC_STEERING_KIND_RSS);
+				steering->add_hash_fields("ipv4");
+				steering->add_hash_fields("udp");
+				steering->set_hash_key("0123456789abcdef0123456789abcdef01234567");
+			}
+		}
+		for (uint32_t lane = 0; lane < 2u; ++lane) {
+			const auto source = "lane_" + std::to_string(lane);
+			test::add_module_context_resource_binding(*bindings, "module", source, CONTEXT_BYTES,
+								  EPOCH_BYTES);
+			test::add_zero_copy_stage_transition_binding(*bindings, "share_" + source, "parse", source,
+								     "module", "lane_" + std::to_string(1u - lane),
+								     DPDK_STORAGE_ID);
+		}
+		auto *request = bindings->add_receive_affinities();
+		request->set_logical_stage_id("module");
+		request->set_reference_port("wan0");
+		gluon::planner_options options;
+		options.regions = 1;
+		options.reserved_cores = 1;
+		options.deployment_bindings = std::move(bindings).value();
+		auto plan = gluon::plan(pipeline, make_dpdk_materialization_hardware(), options);
+		if (!plan.is_ok()) {
+			return plan.error();
+		}
+		auto topology = compile_provider_topology(*plan);
+		if (!topology.is_ok()) {
+			return topology.error();
+		}
+		return runtime_input(*plan, *topology, {image});
+	}
+
 	test::provider_component_test_fixture provider_fixture_;  ///< Signed fixed installation authority.
 	std::optional<materialization_compiled_fixture> recoverable_compiled_;	///< Facility-free graph authority.
 	std::optional<materialization_compiled_fixture> complete_compiled_;	///< Exact five-role graph authority.
@@ -721,6 +798,49 @@ TEST_F(provider_runtime_materialization_test, complete_five_role_graph_activates
 	EXPECT_EQ(retired_events_or.value(), "ADteisf");
 }
 
+/** @brief Both lanes share one cold query and retire without activating packet I/O. */
+TEST_F(provider_runtime_materialization_test, receive_affinity_binds_once_before_control_ready)
+{
+	scoped_materializer_injection injection("");
+	auto input = receive_input({"kinetum.nat44", KINETUM_NAT44_MODULE_PATH});
+	ASSERT_TRUE(input.is_ok()) << input.error().message();
+	auto created = dp::partitioned_runtime::create(std::move(input).value());
+	ASSERT_TRUE(created.is_ok()) << created.error().message();
+	auto runtime = std::move(created).value();
+	dp::runtime_status_snapshot observed{};
+	EXPECT_EQ(runtime->status_publication().try_read(observed), dp::publication_read_result::AVAILABLE);
+	EXPECT_EQ(observed.readiness, dp::runtime_readiness::CONTROL_READY);
+	EXPECT_EQ(observed.runtime_generation, TEST_RUNTIME_GENERATION);
+	runtime->shutdown();
+	runtime.reset();
+	auto events = injection.drain();
+	ASSERT_TRUE(events.is_ok()) << events.error().message();
+	EXPECT_EQ(*events, "FSIETTQtteisf");
+}
+
+/** @brief Missing driver and module capabilities fail at their own checks and retire every provider. */
+TEST_F(provider_runtime_materialization_test, receive_affinity_requires_both_driver_and_module_support)
+{
+	for (const bool missing_driver_query : {true, false}) {
+		SCOPED_TRACE(missing_driver_query);
+		scoped_materializer_injection injection(missing_driver_query ? "Q" : "");
+		auto input = missing_driver_query ? receive_input({"kinetum.nat44", KINETUM_NAT44_MODULE_PATH}) :
+						    receive_input({"kinetum.test.c", KINETUM_TEST_C_MODULE_PATH});
+		ASSERT_TRUE(input.is_ok()) << input.error().message();
+		EXPECT_DEATH(
+			{
+				auto created = dp::partitioned_runtime::create(std::move(input).value());
+				// A return must fail this test even if a live owner's destructor would terminate.
+				std::_Exit(0);
+			},
+			missing_driver_query ? "driver cannot predict receive queue for wan0" :
+					       "module cannot borrow the requested receive view");
+		auto events = injection.drain();
+		ASSERT_TRUE(events.is_ok()) << events.error().message();
+		EXPECT_EQ(*events, missing_driver_query ? "FSIETTtteisf" : "FSIETTQtteisf");
+	}
+}
+
 /** @brief Successful I/O activation with diagnostic residue cannot be reclassified as recoverable. */
 TEST_F(provider_runtime_materialization_test, io_activation_success_rejects_diagnostic_residue)
 {
@@ -790,18 +910,7 @@ TEST_F(provider_runtime_materialization_test, launch_failure_retains_uncertain_i
 	for (const std::string_view failure : {"A0", "A1"}) {
 		SCOPED_TRACE(failure);
 		scoped_materializer_injection injection(failure);
-		auto mailbox_or =
-			kinetum::dp::epoch_transition_command_mailbox::create(topology_or->transition_topology);
-		ASSERT_TRUE(mailbox_or.is_ok()) << mailbox_or.error().message();
-		auto admitted_or = admit_installed_provider_runtime(*topology_or, provider_fixture_.root(),
-								    provider_fixture_.runtime_image(),
-								    test::PROVIDER_TEST_PUBLIC_KEY,
-								    provider_fixture_.file_policy());
-		ASSERT_TRUE(admitted_or.is_ok()) << admitted_or.error().message();
-		auto input_or = kinetum::dp::packet_runtime_generation_input::create(*plan_or, *topology_or,
-										     std::move(mailbox_or).value(),
-										     std::move(admitted_or).value(), {},
-										     TEST_RUNTIME_GENERATION);
+		auto input_or = runtime_input(*plan_or, *topology_or, {});
 		ASSERT_TRUE(input_or.is_ok()) << input_or.error().message();
 		EXPECT_DEATH(
 			{

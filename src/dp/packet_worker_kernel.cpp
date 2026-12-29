@@ -70,8 +70,6 @@ namespace
 // Worker identities and cold lookup helpers
 // =============================================================================
 
-/** Fixed bound on worker-local pending packet ownership. */
-constexpr std::size_t LOCAL_STAGING_CAPACITY = kinetum::common::runtime_sizing::INTER_REGION_DATA_RING_CAPACITY;
 /** Maximum records passed through one packet callback. */
 constexpr std::size_t MAX_BURST = kinetum::common::runtime_sizing::PACKET_MAX_BURST_SIZE;
 /** Absence sentinel for a pre-resolved runtime table ordinal. */
@@ -243,6 +241,7 @@ class packet_worker_kernel::implementation final {
 	/** @brief Cold-proved logical destination and its complete permitted context set. */
 	template <template <typename> class sequence>
 	struct route_group_record {
+		const kinetum_receive_affinity *receive_affinity{nullptr};  ///< Borrowed immutable stage mapping.
 		uint16_t logical_stage_index{provider::INVALID_COMPILED_STAGE_INSTANCE_INDEX};	///< Logical successor.
 		uint32_t direct_target_ordinal{INVALID_RUNTIME_ORDINAL};  ///< Same-lane or explicit PULL target.
 		kinetum_select_contexts_fn select_contexts{nullptr};  ///< Declared selector; null for direct routes.
@@ -278,8 +277,9 @@ class packet_worker_kernel::implementation final {
 		sequence<uint32_t> fanout_group_ordinals;	  ///< Authored logical branch order.
 		sequence<priority_route> priority_routes;	  ///< Compiler-established evaluation order.
 		membership_type reachable_storage_domains;	  ///< O(1) executable-domain gate.
-		sequence<uint32_t> execution_keys;		  ///< Pre-resolved EXECUTE key by storage domain.
-		sequence<uint32_t> boundary_send_keys;		  ///< Post-transition sender key by carried domain.
+		sequence<uint32_t> admission_reserves;	///< Precomputed protection per reachable storage domain.
+		sequence<uint32_t> execution_keys;	///< Pre-resolved EXECUTE key by storage domain.
+		sequence<uint32_t> boundary_send_keys;	///< Post-transition sender key by carried domain.
 		/** @param target Explicit logical successor selected by the callback.
 		 * @return Bound group ordinal, or the invalid ordinal for a foreign target.
 		 */
@@ -313,7 +313,7 @@ class packet_worker_kernel::implementation final {
 	 */
 	struct alignas(kinetum::algo::CACHE_LINE_SIZE) execution_scratch {
 		std::array<packet_record *, MAX_BURST> rx_records{};	  ///< Exact provider RX prefix.
-		std::array<packet_record *, MAX_BURST> local_records{};	  ///< One key's dequeued ownership prefix.
+		std::array<packet_record *, MAX_BURST> local_records{};	  ///< DATA admission or subsequent key service.
 		std::array<packet_record *, MAX_BURST> module_records{};  ///< Compatible module input prefix.
 		module_batch_scratch module{};				  ///< Sole packet ABI projection.
 		kinetum_context_selection_batch selection{};		  ///< Read-only selector flow projection.
@@ -331,6 +331,8 @@ class packet_worker_kernel::implementation final {
 
 	/** @brief One exact worker-owned RX queue and stream-to-stage edge. */
 	struct rx_stream_runtime {
+		rx_request_sizes requests;			  ///< Queue capacities admitted for both epoch roles.
+		uint32_t admission_reserve{0};			  ///< Protection before RX storage conversion.
 		uint32_t input_ordinal{INVALID_RUNTIME_ORDINAL};  ///< Index in this worker's RX bindings.
 		uint32_t telemetry_ordinal{UINT32_MAX};		  ///< Pre-resolved owner-local stream counter row.
 		uint32_t local_target{INVALID_RUNTIME_ORDINAL};	  ///< Sole local successor needing no conversion.
@@ -380,6 +382,7 @@ class packet_worker_kernel::implementation final {
 		const kinetum_provider_storage_transition_operations *operations{nullptr};  ///< Burst target.
 
 		packet_work_phase retry_phase{packet_work_phase::STAGE_DELIVER};  ///< Unaccepted suffix state.
+		uint32_t admission_reserve{0};			  ///< Protected slots at the copy destination.
 		uint32_t retry_key{INVALID_RUNTIME_ORDINAL};	  ///< Exact source-domain continuation key.
 		uint32_t completed_key{INVALID_RUNTIME_ORDINAL};  ///< Destination-domain key; absent for direct TX.
 		transition_post_action post_action{transition_post_action::LOCAL_EXECUTE};  ///< Accepted prefix state.
@@ -419,15 +422,17 @@ class packet_worker_kernel::implementation final {
 	struct tx_batch_record {
 		local_packet **local_prefix{};	///< Private TX prefix for this stream's bound receipt inputs.
 		std::array<packet_private, MAX_BURST> metadata{};  ///< Epoch/stage and suffix-integrity snapshots.
-		/** @param a Original receipt. @param b Candidate receipt.
+		/**
+		 * @param a Original receipt.
+		 * @param b Candidate receipt.
 		 * @return Whether every byte after the timestamp matches.
 		 */
 		[[nodiscard]] static bool equal_body(const packet_private &a, const packet_private &b) noexcept
 		{
 			static_assert(offsetof(packet_private, timestamp_ns) == 0u);
-			constexpr auto offset = sizeof(a.timestamp_ns);
-			return std::memcmp(reinterpret_cast<const std::byte *>(&a) + offset,
-					   reinterpret_cast<const std::byte *>(&b) + offset, sizeof(a) - offset) == 0;
+			constexpr auto OFFSET = sizeof(a.timestamp_ns);
+			return std::memcmp(reinterpret_cast<const std::byte *>(&a) + OFFSET,
+					   reinterpret_cast<const std::byte *>(&b) + OFFSET, sizeof(a) - OFFSET) == 0;
 		}
 		/** @brief Materialize saved receipts before appending a nonmatching lane. */
 		void expand() noexcept
@@ -472,6 +477,12 @@ class packet_worker_kernel::implementation final {
 		local_work_staging *staging{nullptr};  ///< Stable active/future role owner.
 	};
 
+	/** @brief NUMA-local projection shared by epoch and shutdown propagation. */
+	struct cut_group {
+		std::span<const uint32_t> inputs;   ///< Incoming dependencies in receiver order.
+		std::span<const uint32_t> outputs;  ///< Nonempty ordinal group in sender order.
+	};
+
 	/**
 	 * @brief Complete frozen tables and scratch borrowed from the kernel's one allocation.
 	 *
@@ -496,6 +507,7 @@ class packet_worker_kernel::implementation final {
 		std::span<tx_batch> tx_batches;				  ///< Mutable transmit groups.
 		std::span<rx_stream_runtime *> rx_inputs;		  ///< Direct RX admission projection.
 		std::span<tx_stream_runtime *> tx_flush_schedule;	  ///< Direct TX flush projection.
+		std::span<const cut_group> cuts;			  ///< Immutable output dependencies.
 		std::span<boundary_epoch_channel *> inbound_boundaries;	  ///< Shared inbound channel identities.
 		std::span<packet_record *> fanout_clones;		  ///< Mutable clone prefix.
 		execution_scratch *scratch{nullptr};			  ///< Exact local callback and packet scratch.
@@ -528,8 +540,9 @@ class packet_worker_kernel::implementation final {
 	 * The sole worker calls this after Bootstrap binding and once after grouped
 	 * packet work each turn. Work is fixed in the compiled endpoint count and
 	 * performs no allocation, lock, clock read, formatting, or retry loop.
+	 * @param force Publish both directions at transition and lifetime edges.
 	 */
-	void publish_boundary_transport_() noexcept;
+	void publish_boundary_transport_(bool force) noexcept;
 	/** @brief Dispatch one bounded returned telemetry-bank prefix to exact owners. */
 	void service_telemetry_returns_() noexcept;
 	/**
@@ -572,10 +585,11 @@ class packet_worker_kernel::implementation final {
 	 */
 	[[nodiscard]] uint32_t record_storage_domain_(const packet_record *record) const noexcept;
 	/**
-	 * @param storage_domain_index Exact local queue's global storage-domain index.
+	 * @param staging Worker-local staging for the selected domain, or null if absent.
+	 * @param protected_slots Lower bound for free slots after this admission.
 	 * @return true when one owner-local publication slot was reserved.
 	 */
-	[[nodiscard]] bool reserve_local_slot_(uint32_t storage_domain_index) noexcept;
+	[[nodiscard]] static bool reserve_local_slot_(local_work_staging *staging, uint32_t protected_slots) noexcept;
 	/**
 	 * @brief Publish one packet through a previously retained local reservation.
 	 *
@@ -639,10 +653,11 @@ class packet_worker_kernel::implementation final {
 	/**
 	 * @brief Admit one bounded DATA prefix without bypassing its FIFO head.
 	 * @param boundary Exact receiver-owned input channel.
+	 * @param draining Inspect the FIFO directly during shutdown or an epoch transition.
 	 * @param allowance Positive remainder of this input's bounded opportunity.
 	 * @return Transferred records and whether the input yielded on an empty ring.
 	 */
-	[[nodiscard]] algo::service_result drain_one_boundary_(boundary_epoch_channel &boundary,
+	[[nodiscard]] algo::service_result drain_one_boundary_(boundary_epoch_channel &boundary, bool draining,
 							       uint16_t allowance) noexcept;
 	/**
 	 * @brief Service each active domain's original ready prefix within its 64-record budget.
@@ -931,6 +946,7 @@ class packet_worker_kernel::implementation final {
 	std::span<rx_stream_runtime *> rx_inputs_;		      ///< Immutable ordinal-to-RX-operation projection.
 	numa_owner<worker_input_scheduler> input_scheduler_;	      ///< Sole fair admission order on worker NUMA.
 	std::span<tx_stream_runtime *> tx_flush_schedule_;	      ///< Fixed bounded TX flush order.
+	std::span<const cut_group> cuts_;			      ///< Output dependencies on the worker node.
 	std::span<boundary_epoch_channel *> inbound_boundaries_;      ///< Exact receiver channels.
 	execution_scratch *scratch_{nullptr};		      ///< Scratch in the same mapping as the implementation.
 	std::span<packet_record *> fanout_clones_;	      ///< Cold-sized per-packet clone scratch.
@@ -947,7 +963,9 @@ class packet_worker_kernel::implementation final {
 	source_kernel_kind source_kernel_{source_kernel_kind::NO_SOURCES};  ///< Once-selected source loop.
 	receive_burst_function homogeneous_receive_burst_{nullptr};	    ///< Sole homogeneous callback target.
 	bool outbound_closed_{false};					    ///< Exact-once shutdown publication.
-	bool run_started_{false};					    ///< Sole owner entered the loop once.
+	bool sent_boundary_work_{false};	     ///< A send attempt can change backpressure even on refusal.
+	bool received_boundary_work_{false};	     ///< Successful dequeue since the last publication.
+	bool run_started_{false};		     ///< Sole owner entered the loop once.
 	bool run_finished_{false};		     ///< Complete drain and final flush succeeded.
 	uint64_t cached_turn_time_ns_{0};	     ///< Sole turn timestamp for packet callbacks and active services.
 	std::size_t module_telemetry_cursor_{0};     ///< Bounded round-robin context publication cursor.
@@ -1188,6 +1206,7 @@ packet_worker_kernel::implementation::implementation(construction &source, const
 	, rx_inputs_(views.rx_inputs)
 	, input_scheduler_(std::move(source.input_scheduler_))
 	, tx_flush_schedule_(views.tx_flush_schedule)
+	, cuts_(views.cuts)
 	, inbound_boundaries_(views.inbound_boundaries)
 	, scratch_(views.scratch)
 	, fanout_clones_(views.fanout_clones)
@@ -1236,6 +1255,7 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 		std::size_t fanout{0u};			  ///< Authored fan-out order.
 		std::size_t priorities{0u};		  ///< Compiled condition order.
 		std::size_t domains{0u};		  ///< Exact reachable-domain words.
+		std::size_t reserves{0u};		  ///< Domain-indexed reserves.
 		std::size_t execute_keys{0u};		  ///< Pre-resolved input keys.
 		std::size_t send_keys{0u};		  ///< Pre-resolved send keys.
 		std::vector<std::size_t> target_domains;  ///< One transition-map offset per target.
@@ -1266,6 +1286,8 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 	std::size_t tx_batches_offset = 0u;
 	std::size_t rx_order_offset = 0u;
 	std::size_t tx_order_offset = 0u;
+	std::size_t cuts_offset = 0u;
+	std::vector<std::pair<std::size_t, std::size_t>> cut_offsets(worker_->cut_groups.size());
 	std::size_t inbound_offset = 0u;
 	std::size_t fanout_offset = 0u;
 	/** @brief Report geometry overflow before any final kernel mapping exists. */
@@ -1290,9 +1312,17 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 	    !layout.append<published_tx_batch>(tx_batches_.size(), tx_batches_offset) ||
 	    !layout.append<rx_stream_runtime *>(rx_inputs_.size(), rx_order_offset) ||
 	    !layout.append<published_stream *>(tx_flush_schedule_.size(), tx_order_offset) ||
+	    !layout.append<cut_group>(worker_->cut_groups.size(), cuts_offset) ||
 	    !layout.append<boundary_epoch_channel *>(inbound_boundaries_.size(), inbound_offset) ||
 	    !layout.append<packet_record *>(fanout_clones_.size(), fanout_offset)) {
 		return overflow();
+	}
+	for (std::size_t i = 0; i < cut_offsets.size(); ++i) {
+		const auto &group = worker_->cut_groups[i];
+		if (!layout.append<uint32_t>(group.inputs.size(), cut_offsets[i].first) ||
+		    !layout.append<uint32_t>(group.outputs.size(), cut_offsets[i].second)) {
+			return overflow();
+		}
 	}
 	std::vector<stage_layout> stage_layouts(stages_.size());
 	std::vector<stream_layout> stream_layouts(tx_streams_.size());
@@ -1310,6 +1340,7 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 		    !layout.append<uint64_t>(algo::compact_index_set_view::storage_word_count(
 						     stage.reachable_storage_domains.value_limit()),
 					     placement.domains) ||
+		    !layout.append<uint32_t>(stage.admission_reserves.size(), placement.reserves) ||
 		    !layout.append<uint32_t>(stage.execution_keys.size(), placement.execute_keys) ||
 		    !layout.append<uint32_t>(stage.boundary_send_keys.size(), placement.send_keys)) {
 			return overflow();
@@ -1397,6 +1428,12 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 		}
 		return destination;
 	};
+	auto cuts = numa_layout::storage<cut_group>(region, cuts_offset, cut_offsets.size());
+	for (std::size_t i = 0; i < cuts.size(); ++i) {
+		const auto &group = worker_->cut_groups[i];
+		std::construct_at(&cuts[i], cut_group{copy(group.inputs, cut_offsets[i].first),
+						      copy(group.outputs, cut_offsets[i].second)});
+	}
 	execution_views views{
 		.local_scratch = numa_layout::storage<local_packet *>(region, local_scratch_offset, local_capacity),
 		.inputs = copy(packet_inputs_, inputs_offset),
@@ -1417,6 +1454,7 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 		.rx_inputs = numa_layout::storage<rx_stream_runtime *>(region, rx_order_offset, rx_inputs_.size()),
 		.tx_flush_schedule =
 			numa_layout::storage<published_stream *>(region, tx_order_offset, tx_flush_schedule_.size()),
+		.cuts = cuts,
 		.inbound_boundaries = copy(inbound_boundaries_, inbound_offset),
 		.fanout_clones = copy(fanout_clones_, fanout_offset),
 		.scratch = std::construct_at(numa_layout::storage<execution_scratch>(region, scratch_offset).data()),
@@ -1442,6 +1480,7 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 			const auto &entry = source.groups[group];
 			const auto &arrays = placement.group_arrays[group];
 			const published_group group_view{
+				.receive_affinity = entry.receive_affinity,
 				.logical_stage_index = entry.logical_stage_index,
 				.direct_target_ordinal = entry.direct_target_ordinal,
 				.select_contexts = entry.select_contexts,
@@ -1486,6 +1525,7 @@ common::status_or<numa_owner<packet_worker_kernel>> packet_worker_kernel::implem
 			.fanout_group_ordinals = copy(source.fanout_group_ordinals, placement.fanout),
 			.priority_routes = copy(source.priority_routes, placement.priorities),
 			.reachable_storage_domains = domains,
+			.admission_reserves = copy(source.admission_reserves, placement.reserves),
 			.execution_keys = copy(source.execution_keys, placement.execute_keys),
 			.boundary_send_keys = copy(source.boundary_send_keys, placement.send_keys),
 		};
@@ -2140,10 +2180,7 @@ common::status packet_worker_kernel::implementation::construction::initialize_wo
 		auto &rows = keys[domain];
 		std::sort(rows.begin(), rows.end());
 		rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
-		const bool source_domain = std::binary_search(schedule_->source_storage_domain_indices.begin(),
-							      schedule_->source_storage_domain_indices.end(), domain);
-		const bool future = source_domain && worker_->source_epoch_staging_capacity != 0u;
-		const std::size_t capacity = future ? worker_->source_epoch_staging_capacity : LOCAL_STAGING_CAPACITY;
+		const auto [capacity, future] = schedule_->staging_for(*worker_, domain);
 		auto &local = payloads[domain];
 		local.reserve(rows.size());
 		for (const auto &key : rows) {
@@ -2206,9 +2243,20 @@ common::status packet_worker_kernel::implementation::construction::initialize_wo
 		return found != rows.end() && *found == expected ? static_cast<uint32_t>(found - rows.begin()) :
 								   INVALID_RUNTIME_ORDINAL;
 	};
+	std::vector<rx_domain_binding> rx_bindings(rx_inputs_.empty() ? 0u : topology_.storage_domains.size());
 	for (auto *stream : rx_inputs_) {
-		stream->delivery_key = key_index(stream->storage_domain_index, stream->stage_instance_index,
-						 packet_work_phase::RX_DELIVER);
+		const auto domain = stream->storage_domain_index;
+		const auto *staging = local_staging_(domain);
+		if (staging == nullptr || domain >= rx_bindings.size()) {
+			return invalid();
+		}
+		auto requests = rx_bindings[domain].bind(*worker_, topology_.storage_domains[domain], *stream->facts,
+							 *stream->operations, *staging);
+		if (!requests.is_ok()) {
+			return requests.error();
+		}
+		stream->requests = requests.value();
+		stream->delivery_key = key_index(domain, stream->stage_instance_index, packet_work_phase::RX_DELIVER);
 		if (stream->delivery_key == INVALID_RUNTIME_ORDINAL) {
 			return invalid();
 		}
@@ -2402,8 +2450,8 @@ common::status packet_worker_kernel::implementation::construction::initialize_bo
 	    boundary_receiver->worker_index() != worker_index_ ||
 	    boundary_receiver->runtime_generation() != providers_.runtime_generation() ||
 	    boundary_receiver->size() != worker_->inbound_boundary_indices.size()) {
-		return common::status::failed_precondition(
-			"packet runtime boundary endpoint-policy ownership does not equal compiled topology cardinality");
+		return common::status::failed_precondition("packet runtime boundary endpoint-policy ownership "
+							   "does not equal compiled topology cardinality");
 	}
 	boundaries_by_index_ = boundaries;
 	for (std::size_t index = 0; index < boundaries.size(); ++index) {
@@ -2434,6 +2482,24 @@ common::status packet_worker_kernel::implementation::construction::initialize_bo
 		}
 	}
 
+	std::vector<uint8_t> claimed(boundary_sender->size());
+	for (const auto &group : worker_->cut_groups) {
+		if (group.outputs.empty() || std::any_of(group.inputs.begin(), group.inputs.end(), [&](uint32_t input) {
+			    return input >= boundary_receiver->size();
+		    })) {
+			return common::status::failed_precondition("CUT group has no output or an invalid input");
+		}
+		for (const uint32_t output : group.outputs) {
+			if (output >= claimed.size() || claimed[output]) {
+				return common::status::failed_precondition(
+					"CUT group repeats or exceeds sender ownership");
+			}
+			claimed[output] = 1;
+		}
+	}
+	if (std::find(claimed.begin(), claimed.end(), 0) != claimed.end()) {
+		return common::status::failed_precondition("CUT groups omit an output");
+	}
 	inbound_boundaries_.reserve(worker_->inbound_boundary_indices.size());
 	for (std::size_t receiver_ordinal = 0u; receiver_ordinal < worker_->inbound_boundary_indices.size();
 	     ++receiver_ordinal) {
@@ -2756,6 +2822,7 @@ common::status packet_worker_kernel::implementation::construction::initialize_tr
 		batch.owned = true;
 		batch.facts = &facts;
 		batch.operations = operations;
+		batch.admission_reserve = facts.admission_reserve;
 		transition_flush_schedule_.push_back(&batch);
 		transition_lookup_.push_back({
 			.from_kind = facts.from_endpoint.kind,
@@ -2799,7 +2866,7 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 		    facts.worker_index != worker_index_ ||
 		    facts.stage_instance_index >= topology_.stage_instances.size() ||
 		    !owns_storage_domain_(facts.rx_storage_domain_index) || !facts.tx_storage_domain_indices.empty() ||
-		    !kinetum_provider_rx_operations_are_valid(operations) || operations->maximum_burst == 0 ||
+		    operations == nullptr || operations->receive_burst == nullptr ||
 		    operations->maximum_burst > MAX_BURST || facts.port_index >= topology_.ports.size() ||
 		    operations->logical_port != topology_.ports[facts.port_index].logical_port_id) {
 			return common::status::failed_precondition(
@@ -2814,6 +2881,7 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 			return common::status::failed_precondition("I/O stream lacks its exact worker telemetry row");
 		}
 		stream.storage_domain_index = facts.rx_storage_domain_index;
+		stream.admission_reserve = facts.admission_reserve;
 		rx_inputs_.push_back(&stream);
 	}
 
@@ -2906,6 +2974,19 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 				"worker stage lacks its exact owner-local telemetry row");
 		}
 		stage.facts = &facts;
+		if (facts.admission_reserves.size() != facts.reachable_storage_domain_indices.size()) {
+			return common::status::failed_precondition(
+				"stage admission reserves do not cover the reachable domains");
+		}
+		stage.admission_reserves.resize(topology_.storage_domains.size());
+		for (std::size_t i = 0; i < facts.admission_reserves.size(); ++i) {
+			const auto domain = facts.reachable_storage_domain_indices[i];
+			if (domain >= stage.admission_reserves.size()) {
+				return common::status::failed_precondition(
+					"stage admission references a foreign domain");
+			}
+			stage.admission_reserves[domain] = facts.admission_reserves[i];
+		}
 		stage.logical = &logical;
 		stage.region_id = topology_.execution_regions[facts.region_index].region_id;
 		stage.target_by_stage_instance.assign(topology_.stage_instances.size(), INVALID_RUNTIME_ORDINAL);
@@ -3067,7 +3148,7 @@ void packet_worker_kernel::implementation::bind_bootstrap_epoch(uint64_t bootstr
 		record_telemetry_return_need_(owner->service_telemetry_cadence(now_ns));
 	}
 	observed_command_ = baseline_command;
-	publish_boundary_transport_();
+	publish_boundary_transport_(true);
 }
 
 // =============================================================================
@@ -3230,12 +3311,14 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 					"selected route lacks its admitted selector or population");
 			}
 			if (group.select_contexts == nullptr) {
+				group.receive_affinity = loaded->packet_context.receive_affinity;
 				group.select_contexts = descriptor->select_contexts;
 				group.context_count = context.module_context_count;
 				group.target_by_context_ordinal.assign(group.context_count, INVALID_RUNTIME_ORDINAL);
 				group.permitted_bitmap.assign(
 					(static_cast<std::size_t>(group.context_count) + 63u) / 64u, 0u);
-			} else if (group.select_contexts != descriptor->select_contexts ||
+			} else if (group.receive_affinity != loaded->packet_context.receive_affinity ||
+				   group.select_contexts != descriptor->select_contexts ||
 				   group.context_count != context.module_context_count) {
 				return common::status::failed_precondition(
 					"selected route mixes context populations or selectors");
@@ -3255,6 +3338,10 @@ common::status packet_worker_kernel::implementation::construction::initialize_st
 				"logical route lacks its exact same-lane destination");
 		}
 		std::sort(group.permitted_ordinals.begin(), group.permitted_ordinals.end());
+		if (group.receive_affinity && group.permitted_ordinals.size() != group.context_count) {
+			return common::status::failed_precondition(
+				"locality selection requires the complete context population");
+		}
 		stage.group_by_logical_stage[logical_index] = static_cast<uint32_t>(stage.groups.size());
 		stage.groups.push_back(std::move(group));
 	}
@@ -3484,10 +3571,10 @@ uint32_t packet_worker_kernel::implementation::record_storage_domain_(const pack
 	return validate_record_(record, domain) ? domain : provider::INVALID_COMPILED_PROVIDER_INDEX;
 }
 
-bool packet_worker_kernel::implementation::reserve_local_slot_(uint32_t storage_domain_index) noexcept
+bool packet_worker_kernel::implementation::reserve_local_slot_(local_work_staging *staging,
+							       uint32_t protected_slots) noexcept
 {
-	auto *staging = local_staging_(storage_domain_index);
-	return staging != nullptr && staging->reserve_active();
+	return staging != nullptr && staging->reserve_active(1u, protected_slots);
 }
 
 void packet_worker_kernel::implementation::commit_local_reservation_(uint32_t storage_domain_index, uint32_t key,
@@ -3529,11 +3616,11 @@ algo::service_result packet_worker_kernel::implementation::poll_one_rx_(rx_strea
 	const auto poll_role = [&]<bool future>() noexcept {
 		std::size_t available = 0u;
 		if constexpr (future) {
-			available = staging->future_available();
+			available = staging->future_available(stream.admission_reserve);
 		} else {
-			available = staging->active_available();
+			available = staging->active_available(stream.admission_reserve);
 		}
-		const std::size_t requested = std::min<std::size_t>(available, allowance);
+		const uint16_t requested = stream.requests.fit(allowance, available);
 		if (requested == 0u) {
 			return algo::service_result{0u, algo::service_disposition::RETAINED};
 		}
@@ -3550,19 +3637,18 @@ algo::service_result packet_worker_kernel::implementation::poll_one_rx_(rx_strea
 		uint64_t received_bytes = 0u;
 		const auto &input = packet_inputs_[stream.input_ordinal];
 		if (input.representation != worker_packet_representation::FULL_RECORD) {
-			result = release_batches_[input.domain].local->receive(
-				input,
-				{.epoch = source_epoch,
-				 .timestamp = cached_time,
-				 .key = stream.delivery_key,
-				 .capacity = static_cast<uint16_t>(requested),
-				 .future = future},
-				received_bytes);
+			const local_packet_pool::admission claim{
+				.epoch = source_epoch,
+				.timestamp = cached_time,
+				.key = stream.delivery_key,
+				.capacity = requested,
+				.future = future,
+			};
+			result = release_batches_[input.domain].local->receive(input, claim, received_bytes);
 		} else {
-			result = receive_burst(stream.operations->state, scratch_->rx_records.data(),
-					       static_cast<uint16_t>(requested));
+			result = receive_burst(stream.operations->state, scratch_->rx_records.data(), requested);
 			const uint16_t received = result.transferred_count;
-			if (kinetum_packet_rx_burst_result_is_valid(result, static_cast<uint16_t>(requested)) == 0u) {
+			if (kinetum_packet_rx_burst_result_is_valid(result, requested) == 0u) {
 				std::terminate();
 			}
 			if (!std::all_of(scratch_->rx_records.data() + received,
@@ -3633,8 +3719,14 @@ algo::service_result packet_worker_kernel::implementation::poll_one_rx_(rx_strea
 }
 
 algo::service_result packet_worker_kernel::implementation::drain_one_boundary_(boundary_epoch_channel &boundary,
+									       bool draining,
 									       uint16_t allowance) noexcept
 {
+	// A CUT or terminal closure may be observed between DATA publication and
+	// the arrival hint. Control progress must inspect the actual FIFO.
+	if (!draining && !boundary.receive_ready()) {
+		return {0u, algo::service_disposition::YIELDED};
+	}
 	bool capacity_refused = false;
 	const uint64_t generation = providers_.runtime_generation();
 	const uint64_t active_epoch = epoch_ledger_->active_epoch();
@@ -3645,16 +3737,8 @@ algo::service_result packet_worker_kernel::implementation::drain_one_boundary_(b
 		std::terminate();
 	}
 	const auto &stage = stages_[destination];
-	uint32_t expected_domain = provider::INVALID_COMPILED_PROVIDER_INDEX;
-	const packet_storage_domain_operations *operations = nullptr;
-	const auto result = boundary.receive_data(allowance, [&](packet_record *record) noexcept {
-		const uint32_t domain = record->storage.domain_index;
-		if (domain != expected_domain) {
-			operations = domain < topology_.storage_domains.size() && domain < release_batches_.size() ?
-					     release_batches_[domain].operations :
-					     nullptr;
-			expected_domain = domain;
-		}
+	const auto validate = [&](const packet_record *record, const packet_storage_domain_operations *operations,
+				  uint32_t domain) noexcept {
 		if (!packet_record_matches_storage(record, operations, domain, generation)) {
 			std::terminate();
 		}
@@ -3674,23 +3758,68 @@ algo::service_result packet_worker_kernel::implementation::drain_one_boundary_(b
 					       record->metadata.epoch);
 			std::terminate();
 		}
-		if (domain == provider::INVALID_COMPILED_PROVIDER_INDEX ||
-		    record->metadata.current_stage_instance != source ||
-		    record->metadata.next_stage_instance != destination ||
-		    !stage.reachable_storage_domains.contains(domain)) {
+		if (record->metadata.current_stage_instance != source ||
+		    record->metadata.next_stage_instance != destination) {
 			std::terminate();
 		}
-		if (!reserve_local_slot_(domain)) {
-			capacity_refused = true;
-			return false;
+	};
+
+	// Input service finishes before any local key borrows this same worker scratch.
+	auto &records = scratch_->local_records;
+	const auto admit = [&](const boundary_epoch_channel::data_prefix &input) noexcept {
+		std::size_t first = 0u;
+		while (first < input.size()) {
+			auto *head = input[first];
+			if (head == nullptr) {
+				std::terminate();
+			}
+			const uint32_t domain = head->storage.domain_index;
+			if (domain >= topology_.storage_domains.size() || domain >= release_batches_.size() ||
+			    !stage.reachable_storage_domains.contains(domain) ||
+			    domain >= stage.admission_reserves.size() || domain >= stage.execution_keys.size()) {
+				std::terminate();
+			}
+			const auto *operations = release_batches_[domain].operations;
+			validate(head, operations, domain);
+			auto *staging = local_staging_(domain);
+			const auto key = stage.execution_keys[domain];
+			if (staging == nullptr || key == INVALID_RUNTIME_ORDINAL) {
+				std::terminate();
+			}
+			const auto measure = [&](std::size_t limit) noexcept {
+				records[0] = head;
+				std::size_t length = 1u;
+				while (length < limit) {
+					auto *next = input[first + length];
+					if (next == nullptr) {
+						std::terminate();
+					}
+					if (next->storage.domain_index != domain) {
+						break;
+					}
+					validate(next, operations, domain);
+					records[length++] = next;
+				}
+				return length;
+			};
+			const auto count = staging->reserve_active_prefix(input.size() - first,
+									  stage.admission_reserves[domain], measure);
+			if (count == 0u) {
+				capacity_refused = true;
+				break;
+			}
+			// Receiving ownership precedes FIFO retirement and completed sequence progress.
+			epoch_ledger_->acquire(active_epoch, count);
+			const std::span<packet_record *const> run(records.data(), count);
+			for (auto *record : run) {
+				promote_next_stage_(*record);
+			}
+			staging->commit_active_prefix(key, run);
+			first += count;
 		}
-		// Establish the receiving owner before the core consumes the pointer
-		// and the channel records completed sequence progress.
-		epoch_ledger_->acquire(record->metadata.epoch);
-		promote_next_stage_(*record);
-		commit_local_reservation_(domain, stage.execution_keys[domain], record);
-		return true;
-	});
+		return first;
+	};
+	const auto result = boundary.receive_data(allowance, admit);
 	if (KINETUM_UNLIKELY(result.sequence_exhausted)) {
 		record_protocol_fault_(epoch_protocol_fault_code::SEQUENCE_EXHAUSTED,
 				       epoch_protocol_fault_disposition::TERMINATE, boundary_index, UINT32_MAX,
@@ -3700,6 +3829,12 @@ algo::service_result packet_worker_kernel::implementation::drain_one_boundary_(b
 	}
 	if (result.transferred_count > allowance) {
 		std::terminate();
+	}
+	if (result.transferred_count != 0u) {
+		received_boundary_work_ = true;
+	}
+	if (!capacity_refused && result.transferred_count < allowance) {
+		boundary.yield_receive();
 	}
 	return {static_cast<uint16_t>(result.transferred_count),
 		capacity_refused || result.transferred_count == allowance ? algo::service_disposition::RETAINED :
@@ -4276,8 +4411,11 @@ void packet_worker_kernel::implementation::flush_stage_outputs_() noexcept
 			.permitted_count = static_cast<uint32_t>(group.permitted_ordinals.size()),
 			.permitted_ordinals = group.permitted_ordinals.data(),
 			.permitted_bitmap = group.permitted_bitmap.data(),
+			.receive_affinity = group.receive_affinity,
 		};
-		selected = group.select_contexts(&batch, &targets, scratch_->selected_contexts.data());
+		selected = invoke_with_receive_view(targets.receive_affinity, [&]() noexcept {
+			return group.select_contexts(&batch, &targets, scratch_->selected_contexts.data());
+		});
 		if ((selected & ~occupied) != 0u || batch.count != count ||
 		    std::any_of(std::begin(batch.padding), std::end(batch.padding),
 				[](uint8_t value) { return value != 0u; }) ||
@@ -4389,7 +4527,7 @@ void packet_worker_kernel::implementation::dispatch_fanout_(packet_record *recor
 	const auto *operations = record->storage.operations;
 	for (std::size_t index = 1; index < target_count; ++index) {
 		fanout_clones_[index - 1u] = nullptr;
-		if (!reserve_local_slot_(reserved_domain)) {
+		if (!reserve_local_slot_(local_staging_(reserved_domain), stage.admission_reserves[reserved_domain])) {
 			telemetry_->record_fanout_overflow();
 			continue;
 		}
@@ -4533,6 +4671,7 @@ void packet_worker_kernel::implementation::send_boundary_(std::span<packet_recor
 			++end;
 		}
 		const auto prefix = records.subspan(first, end - first);
+		sent_boundary_work_ = true;
 		const std::size_t accepted = boundary_sender_->try_send(sender_ordinal, prefix);
 		if (accepted > prefix.size()) {
 			std::terminate();
@@ -4613,7 +4752,8 @@ bool packet_worker_kernel::implementation::queue_transition_(uint32_t transition
 		std::terminate();
 	}
 	const uint32_t destination_domain = batch.facts->to_storage_domain_index;
-	if (destination_domain != reserved_domain && !reserve_local_slot_(destination_domain)) {
+	if (destination_domain != reserved_domain &&
+	    !reserve_local_slot_(local_staging_(destination_domain), batch.admission_reserve)) {
 		commit_local_reservation_(reserved_domain, batch.retry_key, record);
 		return false;
 	}
@@ -5011,12 +5151,19 @@ bool packet_worker_kernel::implementation::inbound_closed_and_empty_() const noe
 	return true;
 }
 
-void packet_worker_kernel::implementation::publish_boundary_transport_() noexcept
+void packet_worker_kernel::implementation::publish_boundary_transport_(bool force) noexcept
 {
 	if (KINETUM_UNLIKELY(boundary_sender_ == nullptr)) {
 		std::terminate();
 	}
-	boundary_sender_->publish_transport();
+	if (force || sent_boundary_work_) {
+		boundary_sender_->publish_transport();
+		sent_boundary_work_ = false;
+	}
+	if (!force && !received_boundary_work_) {
+		return;
+	}
+	received_boundary_work_ = false;
 	for (auto *boundary : inbound_boundaries_) {
 		if (KINETUM_UNLIKELY(boundary == nullptr)) {
 			std::terminate();
@@ -5124,8 +5271,22 @@ void packet_worker_kernel::implementation::close_outbound_boundaries_() noexcept
 	if (outbound_closed_ || boundary_sender_ == nullptr) {
 		std::terminate();
 	}
-	boundary_sender_->close_for_shutdown();
-	outbound_closed_ = true;
+	bool complete = true;
+	for (const auto &group : cuts_) {
+		if (boundary_sender_->closed(group.outputs.front())) {
+			continue;
+		}
+		const bool terminal = std::all_of(group.inputs.begin(), group.inputs.end(), [this](uint32_t i) {
+			const auto *channel = inbound_boundaries_[i];
+			return channel->sender_closed() && channel->empty();
+		});
+		if (terminal) {
+			boundary_sender_->close_for_shutdown(group.outputs);
+		} else {
+			complete = false;
+		}
+	}
+	outbound_closed_ = complete;
 }
 
 // =============================================================================
@@ -5170,7 +5331,7 @@ uint32_t packet_worker_kernel::implementation::emit_active_origins_(void *state,
 	}
 	const std::size_t requested =
 		std::min<std::size_t>({static_cast<std::size_t>(batch->count), static_cast<std::size_t>(budget),
-				       MAX_BURST, staging->active_available()});
+				       MAX_BURST, staging->active_available(stage.admission_reserves[domain])});
 	if (requested == 0u) {
 		return 0u;
 	}
@@ -5252,14 +5413,19 @@ bool packet_worker_kernel::implementation::publish_active_retained_(void *state,
 		std::terminate();
 	}
 	if (drop) {
-		if (!owner->reserve_local_slot_(domain)) {
-			return false;
+		// A retained record owns a credit but no staging slot. Its terminal
+		// release must progress even when every input slot is occupied.
+		if (!owner->validate_record_(record, domain)) {
+			std::terminate();
 		}
+		const auto *operations = owner->release_batches_[domain].operations;
+		owner->epoch_ledger_->retire(record->metadata.epoch);
+		operations->release_burst(operations->state, &record, 1u);
 		owner->telemetry_->record_stage_drop(stage.telemetry_ordinal);
-		owner->release_record_(record, domain);
+		owner->telemetry_->record_drop();
 		return true;
 	}
-	if (!owner->reserve_local_slot_(domain)) {
+	if (!reserve_local_slot_(owner->local_staging_(domain), stage.admission_reserves[domain])) {
 		return false;
 	}
 	record->metadata.module_next_stage = next_stage;
@@ -5286,7 +5452,7 @@ bool packet_worker_kernel::implementation::publish_active_recirculated_(void *st
 	    domain >= stage.execution_keys.size() || stage.execution_keys[domain] == INVALID_RUNTIME_ORDINAL) {
 		std::terminate();
 	}
-	if (!owner->reserve_local_slot_(domain)) {
+	if (!reserve_local_slot_(owner->local_staging_(domain), stage.admission_reserves[domain])) {
 		return false;
 	}
 	record->metadata.next_stage = INVALID_STAGE_ID;
@@ -5323,7 +5489,7 @@ KINETUM_COLD KINETUM_NOINLINE bool packet_worker_kernel::implementation::consume
 	case worker_runtime_command_kind::STOP:
 		// Do not consume STOP into the pointer-equality fast state. Shutdown is
 		// level-triggered: every later drain turn must continue suppressing RX
-		// until the complete worker DAG is empty. Re-entering this cold branch is
+		// until all producers have closed and drained. Re-entering this cold branch is
 		// shutdown-only and leaves fixed RUN execution unchanged.
 		return true;
 	case worker_runtime_command_kind::TRANSITION:
@@ -5376,18 +5542,17 @@ void packet_worker_kernel::implementation::service_transition_after_packet_work_
 		active_scheduler_->activation_ready(boundary_receiver_->transition_generation(),
 						    boundary_receiver_->transition_from_epoch(),
 						    boundary_receiver_->transition_to_epoch());
-	if (!boundary_sender_->outbound_sealed()) {
-		// Zero old credit is stable only after every inbound sequence cut is
-		// drained. Sealing earlier could admit a late old inbound record after
-		// this worker had already forbidden old outbound DATA.
-		if (!receiver_activation_ready || !active_scheduler_ready) {
-			return;
-		}
-		if (!boundary_sender_->try_seal_after_old_work_drained()) {
-			std::terminate();
+	// A later old arrival may still execute locally. The compiled walk proves
+	// that it cannot reach a sealed output. Activation still waits for all inputs.
+	if (epoch_ledger_->active_epoch() == boundary_sender_->transition_from_epoch() &&
+	    !boundary_sender_->all_cuts_published()) {
+		worker_boundary_sender::cut_batch batch;
+		for (const auto &group : cuts_) {
+			const bool ready = active_scheduler_ready && boundary_receiver_->cuts_drained(group.inputs);
+			boundary_sender_->publish_cuts(group.outputs, ready, batch);
 		}
 	}
-	if (boundary_sender_->all_cuts_published() && receiver_activation_ready && active_scheduler_ready) {
+	if (receiver_activation_ready && active_scheduler_ready && boundary_sender_->all_cuts_published()) {
 		const uint64_t generation = boundary_receiver_->transition_generation();
 		const uint64_t from_epoch = boundary_receiver_->transition_from_epoch();
 		const uint64_t to_epoch = boundary_receiver_->transition_to_epoch();
@@ -5465,8 +5630,13 @@ void packet_worker_kernel::implementation::run_loop_(poll_source_type poll_sourc
 				module_telemetry_sweep_queued_ = false;
 			}
 		}
-		/** @brief Service bounded inputs and dispatch, then flush every staged operation. */
-		const auto service_queued_work = [&]() noexcept {
+		// Service scheduled work before inputs. Flush staged operations before evaluating cuts.
+		const auto service_queued_work = [&](bool draining) noexcept {
+			if constexpr (has_async_scheduler) {
+				active_scheduler_->service_turn_async(cached_time);
+			} else if constexpr (has_active_scheduler) {
+				active_scheduler_->service_turn_synchronous(cached_time);
+			}
 			input_scheduler_->service([&](const worker_input_endpoint &input,
 						      uint16_t allowance) noexcept -> algo::service_result {
 				switch (input.kind) {
@@ -5476,7 +5646,8 @@ void packet_worker_kernel::implementation::run_loop_(poll_source_type poll_sourc
 					}
 					return poll_source(input.ordinal, allowance, cached_time);
 				case worker_input_kind::BOUNDARY:
-					return drain_one_boundary_(*inbound_boundaries_[input.ordinal], allowance);
+					return drain_one_boundary_(*inbound_boundaries_[input.ordinal], draining,
+								   allowance);
 				}
 				std::terminate();
 			});
@@ -5496,21 +5667,11 @@ void packet_worker_kernel::implementation::run_loop_(poll_source_type poll_sourc
 				std::terminate();
 			}
 			boundary_receiver_->service_control();
-			boundary_sender_->service_control();
-			if constexpr (has_async_scheduler) {
-				active_scheduler_->service_turn_async(cached_time);
-			} else if constexpr (has_active_scheduler) {
-				active_scheduler_->service_turn_synchronous(cached_time);
-			}
-			service_queued_work();
+			boundary_sender_->service_acks();
+			service_queued_work(true);
 			service_transition_after_packet_work_(cached_time);
 		} else {
-			if constexpr (has_async_scheduler) {
-				active_scheduler_->service_turn_async(cached_time);
-			} else if constexpr (has_active_scheduler) {
-				active_scheduler_->service_turn_synchronous(cached_time);
-			}
-			service_queued_work();
+			service_queued_work(stopping);
 		}
 		if (!stopping) {
 			const auto telemetry_result = telemetry_->service_turn(cached_time);
@@ -5520,9 +5681,15 @@ void packet_worker_kernel::implementation::run_loop_(poll_source_type poll_sourc
 			}
 		}
 		epoch_ledger_->publish();
-		publish_boundary_transport_();
+		publish_boundary_transport_(transition_active || stopping);
 
-		if (stopping && local_work_empty_() && inbound_closed_and_empty_()) {
+		if (stopping && local_work_empty_() && !boundary_sender_->transition_active()) {
+			if (!outbound_closed_) {
+				close_outbound_boundaries_();
+			}
+			if (!outbound_closed_ || !inbound_closed_and_empty_()) {
+				continue;
+			}
 			if (!epoch_ledger_->empty()) {
 				std::terminate();
 			}
@@ -5537,7 +5704,6 @@ void packet_worker_kernel::implementation::run_loop_(poll_source_type poll_sourc
 			    })) {
 				continue;
 			}
-			close_outbound_boundaries_();
 			final_flush_tx_();
 			if (!local_work_empty_()) {
 				std::terminate();

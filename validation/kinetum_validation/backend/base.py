@@ -10,7 +10,8 @@ capture, timestamp ownership, and rate-control policy live in traffic drivers.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from ..config.types import BackendConfig
+
+from ..config.run import BackendConfig
 
 
 class Backend(ABC):

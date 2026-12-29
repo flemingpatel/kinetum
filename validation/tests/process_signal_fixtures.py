@@ -12,10 +12,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from kinetum_validation import __main__ as validation_cli
-from kinetum_validation.config.types import ProcessConfig, TestConfig
+from kinetum_validation.config.run import ProcessConfig, TestConfig
 from kinetum_validation.orchestrator import TestOrchestrator
 from kinetum_validation.process.supervisor import AsyncProcessSupervisor
-from kinetum_validation.traffic.native_tap import NativeTapTrafficDriver
+from kinetum_validation.traffic.tap.driver import NativeTapTrafficDriver
 from tests.trex_process_fixtures import run_endpoint
 
 
@@ -114,10 +114,10 @@ async def harness(root: Path, phase: str, child_exit: int) -> int:
 
             with (
                 patch(
-                    'kinetum_validation.traffic.native_tap.require_system_executable',
+                    'kinetum_validation.traffic.tap.driver.require_system_executable',
                     return_value='/fixture/tcpdump',
                 ),
-                patch('kinetum_validation.traffic.native_tap.asyncio.create_subprocess_exec', new=capture_process),
+                patch('kinetum_validation.traffic.tap.driver.asyncio.create_subprocess_exec', new=capture_process),
             ):
                 await traffic.start_capture(root / 'capture.pcap', 'udp')
         return True

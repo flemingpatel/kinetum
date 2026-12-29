@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from ..config.logger import log_info
+from ..logger import log_info
 from .base import Backend
 
 

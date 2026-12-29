@@ -56,7 +56,8 @@ common::status_or<boundary_epoch_worker_slab::storage_layout>
 boundary_epoch_worker_slab::compute_layout_(std::size_t sender_slot_count, std::size_t receiver_slot_count)
 {
 	storage_layout layout{};
-	if (!layout.allocation.append<sender_slot>(sender_slot_count, layout.sender_slots_offset) ||
+	if (!layout.allocation.append<arrival_group>(arrival_count_(receiver_slot_count), layout.arrivals_offset) ||
+	    !layout.allocation.append<sender_slot>(sender_slot_count, layout.sender_slots_offset) ||
 	    !layout.allocation.append<receiver_slot>(receiver_slot_count, layout.receiver_slots_offset) ||
 	    !layout.allocation.append<slot_claim>(sender_slot_count, layout.sender_claims_offset) ||
 	    !layout.allocation.append<slot_claim>(receiver_slot_count, layout.receiver_claims_offset)) {
@@ -136,6 +137,13 @@ boundary_epoch_worker_slab::boundary_epoch_worker_slab(uint32_t worker_index, in
 		return;
 	}
 
+	arrivals_ = numa_layout::storage<arrival_group>(region_, layout.arrivals_offset,
+							arrival_count_(receiver_slot_count_))
+			    .data();
+	for (std::size_t i = 0; i < arrival_count_(receiver_slot_count_); ++i) {
+		new (&arrivals_[i]) arrival_group();
+	}
+	static_assert(std::is_trivially_destructible_v<arrival_group>);
 	sender_slots_ =
 		numa_layout::storage<sender_slot>(region_, layout.sender_slots_offset, sender_slot_count_).data();
 	receiver_slots_ =
@@ -277,6 +285,8 @@ bool boundary_epoch_worker_slab::receiver_slot_claimable_(std::size_t slot_index
 	return !sealed_ && slot_index < receiver_slot_count_ &&
 	       receiver_claims_[slot_index].channel_state == claim_state::UNCLAIMED &&
 	       receiver_claims_[slot_index].policy_state == claim_state::UNCLAIMED &&
+	       (arrivals_[slot_index / 64u].announced.load_relaxed() & (UINT64_C(1) << (slot_index % 64u))) == 0 &&
+	       (arrivals_[slot_index / 64u].pending & (UINT64_C(1) << (slot_index % 64u))) == 0 &&
 	       receiver_slots_[slot_index].pristine();
 }
 

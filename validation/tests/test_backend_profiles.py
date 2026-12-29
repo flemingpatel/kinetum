@@ -15,31 +15,22 @@ from unittest import mock
 from textwrap import dedent
 from pathlib import Path
 
-from kinetum_validation.config.types import (
-    BackendConfig,
+from kinetum_validation.config.run import BackendConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import (
     BackendType,
     DEPLOYMENT_SPECS,
     DeploymentMode,
-    ProcessConfig,
     StreamTopologyProfile,
     StorageProfile,
-    TestConfig as ValidationConfig,
     TrafficDriverType,
 )
-from kinetum_validation.engine.plan_metadata import (
-    decode_resolved_mac_address,
-    parse_plan_topology,
-)
-from kinetum_validation.engine.json_contract import (
-    JsonContractError,
-    validate_run_metadata,
-)
+from kinetum_validation.plan_metadata import decode_resolved_mac_address, parse_plan_topology
+from kinetum_validation.json_fields import JsonContractError
+from kinetum_validation.evidence.metadata import validate_run_metadata
 from kinetum_validation.orchestrator import TestOrchestrator as ValidationOrchestrator
-from kinetum_validation.traffic import (
-    NativeTapTrafficDriver,
-    TRexTrafficDriver,
-    make_traffic_driver,
-)
+from kinetum_validation.traffic.tap.driver import NativeTapTrafficDriver
+from kinetum_validation.traffic.trex.driver import TRexTrafficDriver
+from kinetum_validation.traffic.factory import make_traffic_driver
 from tests.traffic_fixtures import complete_trex_identity
 
 
@@ -102,7 +93,7 @@ class TestBackendProfiles(unittest.TestCase):
         profile = spec.backend_profile(BackendType.DPDK_TAP)
 
         self.assertEqual(
-            profile.bindings_file_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED),
+            profile.binding_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED).filename,
             "fan_in_edge_gateway_tap_bindings.pbtxt",
         )
         self.assertEqual(profile.hw_file, "hardware_inventory_tap.pbtxt")
@@ -119,7 +110,7 @@ class TestBackendProfiles(unittest.TestCase):
         profile = spec.backend_profile(BackendType.DPDK_PCI)
 
         self.assertEqual(
-            profile.bindings_file_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED),
+            profile.binding_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED).filename,
             "fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt",
         )
         self.assertEqual(profile.hw_file, "hardware_inventory_cloudlab_d430.pbtxt")
@@ -138,14 +129,14 @@ class TestBackendProfiles(unittest.TestCase):
         self.assertEqual([port.runtime_mac for port in profile.ports], ["", "", ""])
         self.assertTrue(all(not port.tap_iface for port in profile.ports))
 
-    def test_fan_in_pci_profile_exposes_rx_rss_2_bindings(self):
+    def test_fan_in_pci_profile_exposes_rx_rss_6_bindings(self):
         """Fan-in PCI profile should expose the explicit RX RSS topology."""
         spec = DEPLOYMENT_SPECS[DeploymentMode.FAN_IN_EDGE_GATEWAY]
         profile = spec.backend_profile(BackendType.DPDK_PCI)
 
         self.assertEqual(
-            profile.bindings_file_for(StreamTopologyProfile.RX_RSS_2, StorageProfile.SHARED),
-            "fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt",
+            profile.binding_for(StreamTopologyProfile.RX_RSS_6, StorageProfile.SHARED).filename,
+            "fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt",
         )
 
     def test_unsupported_stream_topology_fails_closed(self):
@@ -154,7 +145,7 @@ class TestBackendProfiles(unittest.TestCase):
         profile = spec.backend_profile(BackendType.DPDK_TAP)
 
         with self.assertRaisesRegex(ValueError, "has no bindings for stream topology"):
-            profile.bindings_file_for(StreamTopologyProfile.RX_RSS_2, StorageProfile.SHARED)
+            profile.binding_for(StreamTopologyProfile.RX_RSS_6, StorageProfile.SHARED)
 
     def test_separate_storage_profiles_select_complete_d430_bindings(self):
         """Queue topology and storage selection resolve one exact authored file."""
@@ -165,13 +156,13 @@ class TestBackendProfiles(unittest.TestCase):
                 "fan_in_edge_gateway_cloudlab_d430_per_rx_queue_bindings.pbtxt",
             ),
             (
-                StreamTopologyProfile.RX_RSS_2,
-                "fan_in_edge_gateway_cloudlab_d430_rx_rss_2_per_rx_queue_bindings.pbtxt",
+                StreamTopologyProfile.RX_RSS_6,
+                "fan_in_edge_gateway_cloudlab_d430_rx_rss_6_per_rx_queue_bindings.pbtxt",
             ),
         )
         for topology, filename in cases:
             with self.subTest(topology=topology):
-                self.assertEqual(profile.bindings_file_for(topology, StorageProfile.PER_RX_QUEUE), filename)
+                self.assertEqual(profile.binding_for(topology, StorageProfile.PER_RX_QUEUE).filename, filename)
                 config = ValidationConfig(
                     process=TEST_PROCESS_CONFIG,
                     backend=_profile_config(DeploymentMode.FAN_IN_EDGE_GATEWAY, BackendType.DPDK_PCI),
@@ -185,13 +176,13 @@ class TestBackendProfiles(unittest.TestCase):
         """An unavailable profile combination rejects instead of changing storage intent."""
         profile = DEPLOYMENT_SPECS[DeploymentMode.FAN_IN_EDGE_GATEWAY].backend_profile(BackendType.DPDK_TAP)
         with self.assertRaisesRegex(ValueError, "storage profile per_rx_queue"):
-            profile.bindings_file_for(StreamTopologyProfile.DEFAULT, StorageProfile.PER_RX_QUEUE)
+            profile.binding_for(StreamTopologyProfile.DEFAULT, StorageProfile.PER_RX_QUEUE)
 
     def test_passthrough_uses_public_pci_example_and_shared_inventory(self):
         """The two-port profile resolves both the graph and PCI binding from the public example."""
         spec = DEPLOYMENT_SPECS[DeploymentMode.PASSTHROUGH]
         profile = spec.backend_profile(BackendType.DPDK_PCI)
-        binding = profile.bindings_file_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED)
+        binding = profile.binding_for(StreamTopologyProfile.DEFAULT, StorageProfile.SHARED).filename
         self.assertEqual(spec.input_location(profile, binding), ("examples", "passthrough"))
         self.assertEqual(spec.input_location(profile, profile.hw_file), ("examples", "fan_in_edge_gateway"))
         self.assertEqual(spec.input_location(profile, spec.pipeline_file), ("examples", "passthrough"))
@@ -262,10 +253,10 @@ class TestTrafficDrivers(unittest.TestCase):
             Path("/var/tmp/kinetum-validation/bin/kinetum_tap_analyzer"),
         )
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "kinetum_validation.traffic.native_tap.require_system_executable",
+            "kinetum_validation.traffic.tap.driver.require_system_executable",
             return_value="/usr/bin/tcpdump",
         ), mock.patch(
-            "kinetum_validation.traffic.native_tap.asyncio.create_subprocess_exec",
+            "kinetum_validation.traffic.tap.driver.asyncio.create_subprocess_exec",
             side_effect=OSError("injected spawn failure"),
         ):
             with self.assertRaisesRegex(OSError, "injected spawn failure"):
@@ -455,7 +446,7 @@ class TestRunMetadata(unittest.TestCase):
                     runtime_root=runtime_root,
                     validation_root=validation_root,
                 ),
-                stream_topology=StreamTopologyProfile.RX_RSS_2,
+                stream_topology=StreamTopologyProfile.RX_RSS_6,
                 output_dir=Path(tmpdir),
                 dry_run=True,
             )
@@ -498,7 +489,8 @@ class TestRunMetadata(unittest.TestCase):
                 encoding="utf-8",
             )
             orch._apply_resolved_plan_ports(plan_file)  # pylint: disable=protected-access
-            orch._save_run_metadata(  # pylint: disable=protected-access
+            orch.artifacts.save_run_metadata(
+                orch.config, orch._release_metadata,  # pylint: disable=protected-access
                 plan_file, bundle_root, None
             )
 
@@ -508,9 +500,9 @@ class TestRunMetadata(unittest.TestCase):
             self.assertIn('"timestamp_source": "trex_port_stats"', metadata)
             self.assertIn('"rate_control_source": "trex_stl_rate_control"', metadata)
             self.assertIn('"latency_source": null', metadata)
-            self.assertIn('"stream_topology": "rx_rss_2"', metadata)
+            self.assertIn('"stream_topology": "rx_rss_6"', metadata)
             self.assertIn(f'"bundle_root": "{bundle_root}"', metadata)
-            self.assertIn("fan_in_edge_gateway_cloudlab_d430_rx_rss_2_bindings.pbtxt", metadata)
+            self.assertIn("fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt", metadata)
             self.assertIn('"peer_iface": "enp6s0f1np1"', metadata)
             self.assertIn('"traffic_port_id": 2', metadata)
             self.assertIn('"traffic_role": "rx"', metadata)

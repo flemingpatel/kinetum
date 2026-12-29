@@ -13,17 +13,74 @@
  * packet, staging, and epoch ownership remain with the worker kernel.
  */
 
+#include <algorithm>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <type_traits>
 
+#include <kinetum/algo/bits.hpp>
 #include <kinetum/algo/bounded_service_order.hpp>
 
 #include "src/common/status_or.hpp"
 #include "src/dp/numa_layout.hpp"
+#include "src/dp/packet.hpp"
+
+namespace kinetum::provider
+{
+struct compiled_provider_io_stream;
+struct compiled_packet_storage_domain;
+}  // namespace kinetum::provider
+
+namespace kinetum::common
+{
+struct compiled_transition_worker;
+}  // namespace kinetum::common
 
 namespace kinetum::dp
 {
+
+class packet_epoch_input_staging;
+
+/** @brief Legal receive capacities for one immutable queue binding. Bit n - 1 admits n packets. */
+struct rx_request_sizes {
+	uint64_t mask{0};  ///< Zero until the worker binds the queue.
+
+	/**
+	 * @param allowance Remaining service quantum for this visit.
+	 * @param available Slots left after protecting downstream progress.
+	 * @return Largest legal request that fits both bounds, or zero to retain the opportunity.
+	 */
+	[[nodiscard]] constexpr uint16_t fit(uint16_t allowance, std::size_t available) const noexcept
+	{
+		const auto limit = std::min<std::size_t>(allowance, available);
+		return static_cast<uint16_t>(std::bit_width(mask & algo::bitmask(static_cast<int>(limit))));
+	}
+};
+
+/** @brief Cold proof shared by the RX streams of one worker and storage domain. */
+class rx_domain_binding final {
+    public:
+	/**
+	 * @brief Check the queue against its peers and both physical roles before activation.
+	 * @param worker Compiled owner of the RX streams.
+	 * @param domain Original RX storage before any delivery conversion.
+	 * @param stream Compiled stream, borrowed until construction completes.
+	 * @param queue Materialized operations for this stream.
+	 * @param staging Actual worker-owned role capacities.
+	 * @return The stream's legal request sizes or the conflicting binding.
+	 */
+	[[nodiscard]] common::status_or<rx_request_sizes> bind(const common::compiled_transition_worker &worker,
+							       const provider::compiled_packet_storage_domain &domain,
+							       const provider::compiled_provider_io_stream &stream,
+							       const packet_rx_burst_operations &queue,
+							       const packet_epoch_input_staging &staging);
+
+    private:
+	const provider::compiled_provider_io_stream *first_{nullptr};  ///< First stream bound to this domain.
+	uint16_t multiple_{0};					       ///< Required request multiple for its peers.
+};
 
 /** @brief Closed namespaces of pre-resolved packet-worker inputs. */
 enum class worker_input_kind : uint8_t {

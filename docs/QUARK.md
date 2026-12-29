@@ -116,8 +116,8 @@ compiler. Its transition topology already proves:
 - exact worker identity/index and CPU ownership;
 - exact runtime-service identity, kind, ordering, and cardinality;
 - worker/service and service/service CPU disjointness;
-- source/sink, boundary, participant-DAG, lifecycle-NUMA, and transition-policy
-  structure.
+- exact source, sink and boundary ownership, acyclic packet routes and
+  output CUT dependencies, lifecycle NUMA and transition policy.
 
 Quark consumes the resulting compact workers and services. It does not walk
 logical regions to recreate those facts.

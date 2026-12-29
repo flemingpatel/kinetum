@@ -13,22 +13,34 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from kinetum_validation.config.types import (
-    BackendConfig, BackendType, DEPLOYMENT_SPECS, DeploymentMode, PacketConfig, ProcessConfig,
-    TestConfig as ValidationConfig, TestType as ValidationTestType,
+from kinetum_validation.config.run import BackendConfig, PacketConfig, ProcessConfig, TestConfig as ValidationConfig
+from kinetum_validation.config.profiles import (
+    BackendType,
+    DEPLOYMENT_SPECS,
+    DeploymentMode,
+    TestType as ValidationTestType,
 )
-from kinetum_validation.engine.json_contract import PROTOCOL_FAULT_CODES
-from kinetum_validation.engine.plan_metadata import parse_plan_topology
-from kinetum_validation.minimum_frame import (
-    _dut_observation, _reconcile, check_recorded_trial, packet_rates, run_minimum_frame,
+from kinetum_validation.evidence.transitions import PROTOCOL_FAULT_CODES
+from kinetum_validation.plan_metadata import parse_plan_topology
+from kinetum_validation.evidence.minimum_frame import (
+    _dut_observation,
+    _reconcile,
+    check_recorded_trial,
+    packet_rates,
 )
-from kinetum_validation.process.kinetumctl import ApplyConfigResult
-from kinetum_validation.process.telemetry import (
-    LocalPacketEgress, PortStatsResult, StatsResult, StorageDomainStatsResult, StreamStatsResult,
-    WorkerPacketBinding, WorkerPacketInput,
+from kinetum_validation.scenarios.minimum_frame import run_minimum_frame
+from kinetum_validation.control.mutations import ApplyConfigResult
+from kinetum_validation.control.telemetry import (
+    LocalPacketEgress,
+    PortStatsResult,
+    StatsResult,
+    StorageDomainStatsResult,
+    StreamStatsResult,
+    WorkerPacketBinding,
+    WorkerPacketInput,
 )
-from kinetum_validation.scenario_context import ScenarioContext
-from kinetum_validation.traffic.trex import TRexTrafficDriver
+from kinetum_validation.scenarios.context import ScenarioContext
+from kinetum_validation.traffic.trex.driver import TRexTrafficDriver
 from kinetum_validation.traffic.udp import internet_checksum
 from .traffic_fixtures import complete_trex_identity
 
@@ -160,7 +172,7 @@ async def _record_trial(root: Path, deployment: DeploymentMode, missed: int = 2)
     host = {"default_routes": [{"interface": "eno1", "gateway_hex": "0100000A", "metric": 0}],
             "pci_network_drivers": {"0000:01:00.0": "vfio-pci"}}
     with patch.object(driver, "_invoke_remote", side_effect=exchange), patch(
-        "kinetum_validation.minimum_frame._host_observation", return_value=host,
+        "kinetum_validation.scenarios.minimum_frame._host_observation", return_value=host,
     ):
         row = await run_minimum_frame(context)
     if row.tx_count is None:

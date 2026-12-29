@@ -384,7 +384,8 @@ TEST(provider_component_abi, factory_and_host_proof_layout_are_exact)
 	EXPECT_EQ(offsetof(kinetum_provider_process_facility_operations, join_runtime_service), 40u);
 	EXPECT_EQ(offsetof(kinetum_provider_process_facility_operations, generation), 48u);
 	EXPECT_EQ(offsetof(kinetum_provider_process_facility_operations, facility_index), 56u);
-	EXPECT_EQ(sizeof(kinetum_provider_io_driver_operations), 64u);
+	EXPECT_EQ(sizeof(kinetum_provider_io_driver_operations), 128u);
+	EXPECT_EQ(offsetof(kinetum_provider_io_driver_operations, bind_receive_query), 64u);
 	EXPECT_EQ(offsetof(kinetum_provider_io_driver_operations, activate_packet_io), 8u);
 	EXPECT_EQ(offsetof(kinetum_provider_io_driver_operations, deactivate_packet_io), 16u);
 	EXPECT_EQ(offsetof(kinetum_provider_io_driver_operations, rx_queues), 24u);
@@ -750,10 +751,14 @@ TEST(provider_component_abi, compiled_fact_trees_enforce_closed_c_shape_before_f
 	execution.stage_instance_count = 0;
 	EXPECT_EQ(kinetum_provider_execution_facts_are_valid(&execution), 0u);
 
+	constexpr kinetum_provider_endpoint_fact SOURCE{
+		.kind = KINETUM_PROVIDER_ENDPOINT_STAGE_INSTANCE, .padding = {0}, .endpoint_index = 0};
+	constexpr kinetum_provider_endpoint_fact TARGET{
+		.kind = KINETUM_PROVIDER_ENDPOINT_IO_STREAM, .padding = {0}, .endpoint_index = 0};
 	kinetum_provider_storage_transition_facts transition{
 		.transition_index = 0,
-		.from_endpoint = {.kind = KINETUM_PROVIDER_ENDPOINT_STAGE_INSTANCE, .padding = {0}, .endpoint_index = 0},
-		.to_endpoint = {.kind = KINETUM_PROVIDER_ENDPOINT_IO_STREAM, .padding = {0}, .endpoint_index = 0},
+		.from_endpoint = SOURCE,
+		.to_endpoint = TARGET,
 		.from_storage_domain_index = 0,
 		.to_storage_domain_index = 1,
 		.staging_capacity = 64,
@@ -1041,6 +1046,7 @@ TEST(provider_component_abi, native_queues_require_complete_optional_storage_and
 	rx.receive_burst = abi_test_receive;
 	rx.maximum_burst = 1u;
 	rx.logical_port = 0u;
+	rx.request_multiple = 1u;
 	ASSERT_EQ(kinetum_provider_rx_operations_are_valid(&rx), 1u);
 	rx.native_storage = &native;
 	EXPECT_EQ(kinetum_provider_rx_operations_are_valid(&rx), 0u);
@@ -1078,6 +1084,7 @@ TEST(provider_component_abi, every_role_operation_record_is_validated_before_pub
 		.receive_burst = abi_test_receive,
 		.maximum_burst = 64,
 		.logical_port = 1,
+		.request_multiple = 8,
 		.padding = {0},
 		.receive_native = nullptr,
 		.native_storage = nullptr,
@@ -1106,6 +1113,8 @@ TEST(provider_component_abi, every_role_operation_record_is_validated_before_pub
 		.tx_queue_count = 1,
 		.io_driver_index = 0,
 		.padding = {0},
+		.bind_receive_query = nullptr,
+		.tail_padding = {0},
 	};
 	kinetum_provider_execution_operations execution{
 		.state = &state,
@@ -1133,6 +1142,33 @@ TEST(provider_component_abi, every_role_operation_record_is_validated_before_pub
 	rx.maximum_burst = 0;
 	EXPECT_EQ(kinetum_provider_operations_match_role(KINETUM_PROVIDER_ROLE_IO_DRIVER, &driver), 0u);
 	rx.maximum_burst = 64;
+	for (const auto multiple : {uint16_t{0}, uint16_t{3}, uint16_t{65}}) {
+		SCOPED_TRACE(multiple);
+		rx.request_multiple = multiple;
+		EXPECT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 0u);
+	}
+	rx.request_multiple = 8u;
+	rx.padding[1] = 1u;
+	EXPECT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 0u);
+	rx.padding[1] = 0u;
+	ASSERT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 1u);
+	for (auto &byte : driver.tail_padding) {
+		byte = 1u;
+		EXPECT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 0u);
+		byte = 0u;
+	}
+	const auto bind_query = [](void *, uint32_t, kinetum_provider_receive_query *) noexcept -> uint8_t {
+		return 0u;
+	};
+	driver.bind_receive_query = bind_query;
+	ASSERT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 1u);
+	driver.rx_queues = nullptr;
+	driver.rx_queue_count = 0u;
+	EXPECT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 0u);
+	driver.bind_receive_query = nullptr;
+	ASSERT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 1u);
+	driver.rx_queues = &rx;
+	driver.rx_queue_count = 1u;
 	driver.activate_packet_io = nullptr;
 	EXPECT_EQ(kinetum_provider_io_driver_operations_are_valid(&driver), 0u);
 	driver.activate_packet_io = abi_test_io_lifecycle;

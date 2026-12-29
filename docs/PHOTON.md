@@ -734,6 +734,9 @@ membership and hashes every other runtime artifact. Native installation and
 Candidate archives have neither the signature nor final payload manifest and
 are deliberately not installable.
 
+Use the runtime and example from the same revision. For a binding from
+a newer checkout, [build and install the matching runtime from source](GETTING_STARTED.md#build-packages-from-source).
+
 The release channel authenticates archive delivery. Choose the runtime entry
 for the target architecture. That package-specific POSIX-sh script checks the
 host match, verifies its bound archive digest, and invokes the native installer
@@ -766,10 +769,10 @@ Continue only after the installation transaction exits successfully:
 /opt/kinetum/bin/kinetum_pack \
   --axiom /path/to/fan_in_edge_gateway.axiom.pbtxt \
   --hw /path/to/hardware_inventory_cloudlab_d430.pbtxt \
-  --bindings /path/to/fan_in_edge_gateway_cloudlab_d430_bindings.pbtxt \
+  --bindings /path/to/fan_in_edge_gateway_cloudlab_d430_rx_rss_6_bindings.pbtxt \
   --modules-dir /opt/kinetum/lib/modules \
   --bootstrap-snapshot /path/to/config_snapshot.pbtxt \
-  --regions 3 \
+  --regions 1 \
   --out /var/lib/kinetum/bundles/fan_in_edge_v1
 
 # Optional handoff check; pack already self-verified the completed output.
@@ -785,6 +788,9 @@ sudo /opt/kinetum/bin/kinetum_photon \
 The working directory has no effect on child identity. The default durable
 store is `/var/lib/kinetum/config`; use an explicit absolute
 `--config-store-dir` when a deployment owns another location.
+A different binding or region assignment needs a new bundle and a fresh
+store. Keep the old store with its matching plan for rollback. A same-plan
+restart recovers durable policy but drops in-memory sessions.
 
 Inspect the default files with:
 
